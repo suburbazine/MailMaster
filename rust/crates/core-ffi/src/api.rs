@@ -989,13 +989,23 @@ pub async fn stream_sync_account_folder(
             }
             ImapStreamChunk::Folders(folders) => {
                 folders_count = folders.len() as u32;
+                let mut live_names = Vec::with_capacity(folders.len());
                 for f in &folders {
                     let fid = format!("{}:{}", acc.id, f.imap_name);
                     let _ = store.upsert_folder(&fid, &acc.id, &f.imap_name, &f.display_name, &f.role, 0, 0);
+                    live_names.push(f.imap_name.clone());
                 }
+                let pruned = store
+                    .prune_missing_folders(&acc.id, &live_names)
+                    .unwrap_or(0);
+                let status_text = if pruned > 0 {
+                    format!("Synced {folders_count} folders (removed {pruned} deleted)")
+                } else {
+                    format!("Synced {folders_count} folders")
+                };
                 let _ = sink.add(SyncStreamEventDto {
                     event_kind: "folders".into(),
-                    status_text: Some(format!("Synced {folders_count} folders")),
+                    status_text: Some(status_text),
                     message: None,
                     folders_count,
                     headers_synced,
@@ -1369,12 +1379,15 @@ pub async fn sync_account_folder(
     )
     .await?;
 
+    let mut live_names = Vec::with_capacity(folders.len());
     for f in &folders {
         let fid = format!("{}:{}", acc.id, f.imap_name);
         store
             .upsert_folder(&fid, &acc.id, &f.imap_name, &f.display_name, &f.role, 0, 0)
             .map_err(|e| e.to_string())?;
+        live_names.push(f.imap_name.clone());
     }
+    let _ = store.prune_missing_folders(&acc.id, &live_names);
 
     let folder_id = format!("{}:{}", acc.id, folder_name);
     let own_domain = acc

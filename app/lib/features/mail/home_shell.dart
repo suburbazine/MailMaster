@@ -263,11 +263,21 @@ class _HomeShellState extends State<HomeShell> {
             break;
           case 'folders':
             final updatedFolders = await rust_api.listAccountFolders(accountId: acc.id);
-            if (!mounted) return;
+            if (!mounted || _activeAccount?.id != acc.id) return;
+            final activeStillExists = updatedFolders.any(
+              (f) => f.imapName == _activeFolderImapName,
+            );
             setState(() {
               _folders = updatedFolders;
               _syncStatusText = event.statusText;
             });
+            if (!activeStillExists && updatedFolders.isNotEmpty) {
+              final fallback = updatedFolders.firstWhere(
+                (f) => f.imapName.toUpperCase() == 'INBOX',
+                orElse: () => updatedFolders.first,
+              );
+              await _selectAccount(acc, folder: fallback.imapName, autoSync: true);
+            }
             break;
           case 'message':
             final msg = event.message;

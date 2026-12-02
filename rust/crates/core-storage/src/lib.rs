@@ -730,6 +730,104 @@ impl EncryptedStore {
         Ok(out)
     }
 
+    /// Prune cached folders for `account_id` that no longer exist in the authoritative
+    /// `live_imap_names` list returned by an IMAP `LIST "" "*"` response.
+    ///
+    /// Safety guarantees:
+    /// - No-op if `live_imap_names` is empty (protects cached folders against broken/empty responses).
+    /// - Preserves `INBOX` if a partial server response omitted `INBOX` altogether.
+    /// - Atomically deletes stale `messages_fts` entries and `folders` rows (cascading `messages`
+    ///   and `attachments` via `PRAGMA foreign_keys = ON` + `PRAGMA secure_delete = ON`), then
+    ///   securely shreds any orphaned encrypted raw `.eml` and attachment blobs from the vault.
+    pub fn prune_missing_folders(
+        &self,
+        account_id: &str,
+        live_imap_names: &[String],
+    ) -> Result<usize, StorageError> {
+        if live_imap_names.is_empty() {
+            return Ok(0);
+        }
+        let live_set: std::collections::HashSet<&str> =
+            live_imap_names.iter().map(|s| s.as_str()).collect();
+        let has_inbox = live_imap_names
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("INBOX"));
+
+        let (pruned_count, blobs_to_shred) = {
+            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            let existing = db.query(
+                "SELECT id, imap_name FROM folders WHERE account_id = ?1",
+                &[account_id.into()],
+            )?;
+            let mut stale_ids = Vec::new();
+            for row in existing {
+                let fid = row.get_text(0)?;
+                let imap_name = row.get_text(1)?;
+                let is_live = live_set.contains(imap_name.as_str())
+                    || (!has_inbox && imap_name.eq_ignore_ascii_case("INBOX"));
+                if !is_live {
+                    stale_ids.push(fid);
+                }
+            }
+            if stale_ids.is_empty() {
+                return Ok(0);
+            }
+
+            let mut blobs = Vec::new();
+            db.exec_batch("BEGIN IMMEDIATE;")?;
+            let tx_res = (|| -> Result<(), StorageError> {
+                for fid in &stale_ids {
+                    let raw_rows = db.query(
+                        "SELECT raw_eml_blob_id FROM messages WHERE folder_id = ?1 AND raw_eml_blob_id IS NOT NULL",
+                        &[fid.as_str().into()],
+                    )?;
+                    for r in raw_rows {
+                        if let Some(blob_id) = r.get_opt_text(0)? {
+                            if !blob_id.is_empty() {
+                                blobs.push(blob_id);
+                            }
+                        }
+                    }
+                    let att_rows = db.query(
+                        r#"SELECT a.blob_id
+                           FROM attachments a
+                           JOIN messages m ON m.id = a.message_id
+                           WHERE m.folder_id = ?1"#,
+                        &[fid.as_str().into()],
+                    )?;
+                    for r in att_rows {
+                        let blob_id = r.get_text(0)?;
+                        if !blob_id.is_empty() {
+                            blobs.push(blob_id);
+                        }
+                    }
+                    db.execute(
+                        "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                        &[fid.as_str().into()],
+                    )?;
+                    db.execute("DELETE FROM folders WHERE id = ?1", &[fid.as_str().into()])?;
+                }
+                Ok(())
+            })();
+
+            match tx_res {
+                Ok(()) => {
+                    db.exec_batch("COMMIT;")?;
+                    (stale_ids.len(), blobs)
+                }
+                Err(e) => {
+                    let _ = db.exec_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        };
+
+        for blob_id in blobs_to_shred {
+            let _ = self.vault.shred(&blob_id);
+        }
+        Ok(pruned_count)
+    }
+
     /// Look up `(account_id, imap_folder_name, imap_uid)` for on-demand full body download.
     pub fn get_message_imap_locator(
         &self,
@@ -1522,6 +1620,88 @@ mod tests {
             .expect("upsert evt");
         assert_eq!(reopened.list_calendars("acc-1").expect("cals").len(), 1);
         assert_eq!(reopened.list_calendar_events("acc-1").expect("evts").len(), 1);
+
+        // Verify prune_missing_folders removes server-deleted folders, cascades messages/FTS5,
+        // shreds orphaned encrypted blobs, guards against empty/partial responses, and isolates accounts.
+        let stale_blob = reopened
+            .store_quarantine_blob("raw_eml", b"From: spam@example.invalid\r\n\r\nstale spam")
+            .expect("stale blob");
+        reopened
+            .upsert_folder("acc-1:spam", "acc-1", "spam", "spam", "junk", 1, 1)
+            .expect("stale spam folder");
+        reopened
+            .upsert_folder("acc-1:INBOX.Trash", "acc-1", "INBOX.Trash", "Trash", "trash", 0, 0)
+            .expect("stale inbox.trash folder");
+        reopened
+            .upsert_message(
+                "m-stale-1",
+                "acc-1",
+                "acc-1:spam",
+                301,
+                "PRUNE_ME_CANARY_8841",
+                "Spammer",
+                "spam@example.invalid",
+                None,
+                "[]",
+                "[]",
+                1_796_250_000,
+                "stale",
+                "PRUNE_ME_CANARY_8841 body",
+                "[]",
+                Some(&stale_blob.blob_id),
+                false,
+                false,
+                false,
+                0,
+                "high",
+                "{}",
+                Some(9.5),
+            )
+            .expect("stale msg");
+        assert_eq!(
+            reopened.search_messages("PRUNE_ME_CANARY_8841", 10).expect("fts before").len(),
+            1
+        );
+
+        // Separate account's folder must never be touched when pruning acc-1
+        let mut acc2 = updated.clone();
+        acc2.id = "acc-2".into();
+        acc2.email = "second@example.com".into();
+        acc2.username = "second@example.com".into();
+        reopened
+            .upsert_account(&acc2, AccountSecretsInput::default())
+            .expect("acc2");
+        reopened
+            .upsert_folder("acc-2:spam", "acc-2", "spam", "spam", "junk", 0, 0)
+            .expect("acc2 spam");
+
+        // Empty server response is a safe no-op
+        assert_eq!(reopened.prune_missing_folders("acc-1", &[]).expect("empty prune"), 0);
+        assert_eq!(reopened.list_folders("acc-1").expect("folders before").len(), 4);
+
+        // Partial response missing INBOX still preserves INBOX while pruning stale duplicates
+        let pruned = reopened
+            .prune_missing_folders("acc-1", &["Sent".to_owned()])
+            .expect("prune");
+        assert_eq!(pruned, 2);
+        let remaining_names: Vec<String> = reopened
+            .list_folders("acc-1")
+            .expect("folders after")
+            .into_iter()
+            .map(|f| f.imap_name)
+            .collect();
+        assert_eq!(remaining_names, vec!["INBOX".to_owned(), "Sent".to_owned()]);
+        assert!(reopened.list_folder_messages("acc-1:spam", 10).expect("stale msgs").is_empty());
+        assert!(
+            reopened
+                .search_messages("PRUNE_ME_CANARY_8841", 10)
+                .expect("fts after")
+                .is_empty()
+        );
+        assert!(reopened.read_quarantine_blob(&stale_blob.blob_id, "raw_eml").is_err());
+        // Live INBOX message & FTS5 entry + acc-2's folder remain intact
+        assert_eq!(reopened.search_messages("CANARY", 10).expect("live fts").len(), 1);
+        assert_eq!(reopened.list_folders("acc-2").expect("acc2 folders").len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
