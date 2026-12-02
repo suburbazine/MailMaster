@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme.dart';
 import '../../src/rust/api.dart' as rust_api;
+import '../mail/spam_reporting_dialogs.dart';
 
 /// Dedicated Mailcow Operations & Security Dashboard:
 /// - Live Server Diagnostics (TLS 1.3 / IMAPS / SMTPS / ManageSieve) — zero pre-populated hostnames
@@ -177,6 +178,12 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                     ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.radar_rounded, size: 18),
                 label: const Text('Probe Live Server'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => SpamReportingSettingsDialog.show(context),
+                icon: const Icon(Icons.report_gmailerrorred_rounded, size: 16, color: MailMasterTheme.warnAmber),
+                label: const Text('Spam Feedback'),
               ),
             ],
           ),

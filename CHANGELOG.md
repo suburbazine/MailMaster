@@ -2,6 +2,19 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.1] - 2026-12-02
+
+### Added
+- **Provider-Accurate Spam & Ham Training (`[Gmail]/Spam`, RFC 6154 `\Junk`, and `Not Spam` / `Learn Ham`):**
+  - IMAP folder discovery now prioritizes RFC 6154 `SPECIAL-USE` attributes (`\Junk`, `\Sent`, `\Drafts`, `\Trash`, `\Archive`), and Gmail accounts default directly to `[Gmail]/Spam` (preventing bogus `Junk` label creation).
+  - Added **Not Spam** (`Learn Ham`) and **Not Spam + Whitelist Sender** actions when viewing messages in Spam/Junk to move false positives back to `INBOX` and retrain Gmail / Mailcow Rspamd.
+- **Opt-In Automated External Spam Feedback (`SpamReportingSettingsDialog` + `core-protocols/spam_report.rs`):**
+  - **SpamCop:** Submits intact raw RFC 5322 `.eml` (`message/rfc822`) from `EncryptedBlobVault` to your personal SpamCop submit address.
+  - **RFC 5965 ARF:** Builds standards-compliant `multipart/report; report-type=feedback-report` abuse reports with trusted `Source-IP`, `Authentication-Results`, and optional recipient header redaction.
+  - **AbuseIPDB v2:** Reports verified public originating spammer IPs using an XChaCha20-Poly1305 sealed API key (strictly blocking private/loopback/RFC 1918 IPs).
+- **One-Click Block Sender / Block Domain / Server-Wide Mailcow Blacklist:**
+  - Enhanced **Report Spam** dialog offers immediate blocking via Mailcow's `/api/v1/add/mailbox-policy` and `/api/v1/add/domain-policy` APIs alongside encrypted local auto-spam rules for all IMAP/Gmail accounts.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

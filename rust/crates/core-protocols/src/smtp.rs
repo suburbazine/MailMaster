@@ -5,6 +5,7 @@
 //! (immune to mobile IPv6/NAT64 `libetpan` bugs and zero LAN/cellular IP leakage).
 
 use crate::tls::{connect_implicit_tls, ensure_crypto_provider, TlsHandshakeInfo};
+use lettre::address::Envelope;
 use lettre::message::header::ContentType;
 use lettre::message::{MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
@@ -202,6 +203,61 @@ pub async fn send_email(
         .send(msg)
         .await
         .map_err(|e| format!("SMTP send failed: {e}"))?;
+    Ok(resp.message().collect::<Vec<_>>().join(" "))
+}
+
+/// Send a pre-constructed raw RFC 5322 / RFC 5965 MIME payload (used for SpamCop `message/rfc822`
+/// and RFC 5965 ARF `multipart/report; report-type=feedback-report` submissions).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_raw_rfc5322(
+    host: &str,
+    port: u16,
+    tls_mode: &str,
+    username: &str,
+    auth: &SmtpAuth,
+    envelope_from: &str,
+    envelope_to: &str,
+    raw_bytes: &[u8],
+) -> Result<String, String> {
+    ensure_crypto_provider();
+    let from_addr = envelope_from
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid SMTP envelope From '{envelope_from}': {e}"))?;
+    let to_addr = envelope_to
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid SMTP envelope To '{envelope_to}': {e}"))?;
+    let envelope = Envelope::new(Some(from_addr), vec![to_addr])
+        .map_err(|e| format!("Invalid SMTP envelope: {e}"))?;
+
+    let tls_params = TlsParameters::new(host.to_owned())
+        .map_err(|e| format!("Failed configuring SMTP TLS parameters: {e}"))?;
+    let tls = if tls_mode == "starttls" || port == 587 {
+        Tls::Required(tls_params)
+    } else {
+        Tls::Wrapper(tls_params)
+    };
+
+    let mut transport_builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+        .port(port)
+        .tls(tls)
+        .hello_name(ClientId::Domain("mailmaster.client".into()))
+        .timeout(Some(Duration::from_secs(25)));
+
+    transport_builder = match auth {
+        SmtpAuth::Password(pw) => transport_builder
+            .credentials(Credentials::new(username.to_owned(), pw.clone())),
+        SmtpAuth::OAuth2 { access_token } => transport_builder
+            .credentials(Credentials::new(username.to_owned(), access_token.clone()))
+            .authentication(vec![Mechanism::Xoauth2]),
+    };
+
+    let mailer = transport_builder.build();
+    let resp = mailer
+        .send_raw(&envelope, raw_bytes)
+        .await
+        .map_err(|e| format!("SMTP raw send failed: {e}"))?;
     Ok(resp.message().collect::<Vec<_>>().join(" "))
 }
 

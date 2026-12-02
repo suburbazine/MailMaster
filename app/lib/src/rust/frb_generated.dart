@@ -73,7 +73,7 @@ class MailMasterBridge
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 362373731;
+  int get rustContentHash => -1315640643;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -157,6 +157,8 @@ abstract class MailMasterBridgeApi extends BaseApi {
 
   Future<String> crateApiGetServiceBookmarksJson();
 
+  Future<SpamReportConfigDto> crateApiGetSpamReportConfig();
+
   Future<int> crateApiGetSyncWindowDays();
 
   Future<EngineHealthDto> crateApiHealthCheck();
@@ -227,6 +229,12 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required int count,
   });
 
+  Future<String> crateApiMarkMessagesAsNotSpam({
+    required String accountId,
+    required List<String> messageIds,
+    required bool whitelistSender,
+  });
+
   Future<int> crateApiMoveMessagesToFolder({
     required String accountId,
     required List<String> messageIds,
@@ -291,6 +299,13 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required List<String> messageIds,
   });
 
+  Future<String> crateApiReportMessagesAsSpamWithOptions({
+    required String accountId,
+    required List<String> messageIds,
+    required String blockMode,
+    bool? sendExternalReports,
+  });
+
   Future<String> crateApiRespondToCalendarInvite({
     required String messageId,
     required String partstat,
@@ -344,6 +359,12 @@ abstract class MailMasterBridgeApi extends BaseApi {
   });
 
   Future<MailRuleDto> crateApiSaveMailRule({required MailRuleDto rule});
+
+  Future<SpamReportConfigDto> crateApiSaveSpamReportConfig({
+    required SpamReportConfigDto config,
+    String? abuseipdbApiKey,
+    required bool clearAbuseipdbKey,
+  });
 
   Future<List<MessageSummaryDto>> crateApiSearchEncryptedMessages({
     required String query,
@@ -1017,7 +1038,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
-  Future<int> crateApiGetSyncWindowDays() {
+  Future<SpamReportConfigDto> crateApiGetSpamReportConfig() {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -1026,6 +1047,33 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
             generalizedFrbRustBinding,
             serializer,
             funcId: 19,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_spam_report_config_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiGetSpamReportConfigConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiGetSpamReportConfigConstMeta =>
+      const TaskConstMeta(debugName: "get_spam_report_config", argNames: []);
+
+  @override
+  Future<int> crateApiGetSyncWindowDays() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 20,
             port: port_,
           );
         },
@@ -1052,7 +1100,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -1086,7 +1134,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -1120,7 +1168,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 23,
             port: port_,
           );
         },
@@ -1152,7 +1200,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -1185,7 +1233,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1218,7 +1266,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1247,7 +1295,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1281,7 +1329,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 28,
             port: port_,
           );
         },
@@ -1319,7 +1367,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 29,
             port: port_,
           );
         },
@@ -1353,7 +1401,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 29,
+            funcId: 30,
             port: port_,
           );
         },
@@ -1383,7 +1431,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 31,
             port: port_,
           );
         },
@@ -1419,7 +1467,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 32,
             port: port_,
           );
         },
@@ -1450,7 +1498,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1483,7 +1531,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1520,7 +1568,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 35,
             port: port_,
           );
         },
@@ -1555,7 +1603,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1577,6 +1625,43 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<String> crateApiMarkMessagesAsNotSpam({
+    required String accountId,
+    required List<String> messageIds,
+    required bool whitelistSender,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_list_String(messageIds, serializer);
+          sse_encode_bool(whitelistSender, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 37,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiMarkMessagesAsNotSpamConstMeta,
+        argValues: [accountId, messageIds, whitelistSender],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiMarkMessagesAsNotSpamConstMeta =>
+      const TaskConstMeta(
+        debugName: "mark_messages_as_not_spam",
+        argNames: ["accountId", "messageIds", "whitelistSender"],
+      );
+
+  @override
   Future<int> crateApiMoveMessagesToFolder({
     required String accountId,
     required List<String> messageIds,
@@ -1592,7 +1677,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1625,7 +1710,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1660,7 +1745,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 40,
             port: port_,
           );
         },
@@ -1711,7 +1796,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1784,7 +1869,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1843,7 +1928,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1878,7 +1963,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1909,7 +1994,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1944,7 +2029,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 46,
             port: port_,
           );
         },
@@ -1979,7 +2064,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 47,
             port: port_,
           );
         },
@@ -2001,6 +2086,50 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<String> crateApiReportMessagesAsSpamWithOptions({
+    required String accountId,
+    required List<String> messageIds,
+    required String blockMode,
+    bool? sendExternalReports,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_list_String(messageIds, serializer);
+          sse_encode_String(blockMode, serializer);
+          sse_encode_opt_box_autoadd_bool(sendExternalReports, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 48,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiReportMessagesAsSpamWithOptionsConstMeta,
+        argValues: [accountId, messageIds, blockMode, sendExternalReports],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiReportMessagesAsSpamWithOptionsConstMeta =>
+      const TaskConstMeta(
+        debugName: "report_messages_as_spam_with_options",
+        argNames: [
+          "accountId",
+          "messageIds",
+          "blockMode",
+          "sendExternalReports",
+        ],
+      );
+
+  @override
   Future<String> crateApiRespondToCalendarInvite({
     required String messageId,
     required String partstat,
@@ -2014,7 +2143,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 46,
+            funcId: 49,
             port: port_,
           );
         },
@@ -2049,7 +2178,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 50,
             port: port_,
           );
         },
@@ -2088,7 +2217,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 51,
             port: port_,
           );
         },
@@ -2125,7 +2254,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 49,
+            funcId: 52,
             port: port_,
           );
         },
@@ -2188,7 +2317,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 53,
             port: port_,
           );
         },
@@ -2256,7 +2385,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 54,
             port: port_,
           );
         },
@@ -2290,7 +2419,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 55,
             port: port_,
           );
         },
@@ -2320,7 +2449,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 56,
             port: port_,
           );
         },
@@ -2339,6 +2468,43 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       const TaskConstMeta(debugName: "save_mail_rule", argNames: ["rule"]);
 
   @override
+  Future<SpamReportConfigDto> crateApiSaveSpamReportConfig({
+    required SpamReportConfigDto config,
+    String? abuseipdbApiKey,
+    required bool clearAbuseipdbKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_spam_report_config_dto(config, serializer);
+          sse_encode_opt_String(abuseipdbApiKey, serializer);
+          sse_encode_bool(clearAbuseipdbKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 57,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_spam_report_config_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSaveSpamReportConfigConstMeta,
+        argValues: [config, abuseipdbApiKey, clearAbuseipdbKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSaveSpamReportConfigConstMeta =>
+      const TaskConstMeta(
+        debugName: "save_spam_report_config",
+        argNames: ["config", "abuseipdbApiKey", "clearAbuseipdbKey"],
+      );
+
+  @override
   Future<List<MessageSummaryDto>> crateApiSearchEncryptedMessages({
     required String query,
     required int limit,
@@ -2352,7 +2518,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 58,
             port: port_,
           );
         },
@@ -2385,7 +2551,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2430,7 +2596,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 60,
             port: port_,
           );
         },
@@ -2484,7 +2650,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 61,
             port: port_,
           );
         },
@@ -2518,7 +2684,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 62,
             port: port_,
           );
         },
@@ -2549,7 +2715,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 63,
             port: port_,
           );
         },
@@ -2590,7 +2756,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 60,
+              funcId: 64,
               port: port_,
             );
           },
@@ -2634,7 +2800,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 61,
+              funcId: 65,
               port: port_,
             );
           },
@@ -2675,7 +2841,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 66,
             port: port_,
           );
         },
@@ -2708,7 +2874,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 67,
             port: port_,
           );
         },
@@ -2745,7 +2911,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 68,
             port: port_,
           );
         },
@@ -2899,6 +3065,14 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   MessageSummaryDto dco_decode_box_autoadd_message_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_message_summary_dto(raw);
+  }
+
+  @protected
+  SpamReportConfigDto dco_decode_box_autoadd_spam_report_config_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_spam_report_config_dto(raw);
   }
 
   @protected
@@ -3341,6 +3515,24 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  SpamReportConfigDto dco_decode_spam_report_config_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    return SpamReportConfigDto(
+      spamcopEnabled: dco_decode_bool(arr[0]),
+      spamcopSubmitEmail: dco_decode_String(arr[1]),
+      arfEnabled: dco_decode_bool(arr[2]),
+      arfRecipientEmail: dco_decode_String(arr[3]),
+      arfRedactRecipient: dco_decode_bool(arr[4]),
+      abuseipdbEnabled: dco_decode_bool(arr[5]),
+      hasAbuseipdbApiKey: dco_decode_bool(arr[6]),
+      autoReportOnSpam: dco_decode_bool(arr[7]),
+    );
+  }
+
+  @protected
   SyncOutcomeDto dco_decode_sync_outcome_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -3575,6 +3767,14 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_message_summary_dto(deserializer));
+  }
+
+  @protected
+  SpamReportConfigDto sse_decode_box_autoadd_spam_report_config_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_spam_report_config_dto(deserializer));
   }
 
   @protected
@@ -4231,6 +4431,31 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  SpamReportConfigDto sse_decode_spam_report_config_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_spamcopEnabled = sse_decode_bool(deserializer);
+    var var_spamcopSubmitEmail = sse_decode_String(deserializer);
+    var var_arfEnabled = sse_decode_bool(deserializer);
+    var var_arfRecipientEmail = sse_decode_String(deserializer);
+    var var_arfRedactRecipient = sse_decode_bool(deserializer);
+    var var_abuseipdbEnabled = sse_decode_bool(deserializer);
+    var var_hasAbuseipdbApiKey = sse_decode_bool(deserializer);
+    var var_autoReportOnSpam = sse_decode_bool(deserializer);
+    return SpamReportConfigDto(
+      spamcopEnabled: var_spamcopEnabled,
+      spamcopSubmitEmail: var_spamcopSubmitEmail,
+      arfEnabled: var_arfEnabled,
+      arfRecipientEmail: var_arfRecipientEmail,
+      arfRedactRecipient: var_arfRedactRecipient,
+      abuseipdbEnabled: var_abuseipdbEnabled,
+      hasAbuseipdbApiKey: var_hasAbuseipdbApiKey,
+      autoReportOnSpam: var_autoReportOnSpam,
+    );
+  }
+
+  @protected
   SyncOutcomeDto sse_decode_sync_outcome_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_foldersSynced = sse_decode_u_32(deserializer);
@@ -4456,6 +4681,15 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_message_summary_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_spam_report_config_dto(
+    SpamReportConfigDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_spam_report_config_dto(self, serializer);
   }
 
   @protected
@@ -4940,6 +5174,22 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     sse_encode_u_32(self.movedCount, serializer);
     sse_encode_u_32(self.flaggedCount, serializer);
     sse_encode_String(self.summary, serializer);
+  }
+
+  @protected
+  void sse_encode_spam_report_config_dto(
+    SpamReportConfigDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.spamcopEnabled, serializer);
+    sse_encode_String(self.spamcopSubmitEmail, serializer);
+    sse_encode_bool(self.arfEnabled, serializer);
+    sse_encode_String(self.arfRecipientEmail, serializer);
+    sse_encode_bool(self.arfRedactRecipient, serializer);
+    sse_encode_bool(self.abuseipdbEnabled, serializer);
+    sse_encode_bool(self.hasAbuseipdbApiKey, serializer);
+    sse_encode_bool(self.autoReportOnSpam, serializer);
   }
 
   @protected

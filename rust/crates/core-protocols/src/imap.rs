@@ -956,9 +956,35 @@ async fn list_folders_on_session(
         .map_err(|e| format!("IMAP LIST stream error: {e}"))?
     {
         let imap_name = name.name().to_owned();
+        let attrs_lower: Vec<String> = name
+            .attributes()
+            .iter()
+            .map(|a| format!("{a:?}").to_ascii_lowercase())
+            .collect();
+        // Skip non-selectable container nodes (e.g., Gmail's `[Gmail]` parent folder)
+        if attrs_lower.iter().any(|a| a.contains("noselect")) && !imap_name.eq_ignore_ascii_case("INBOX") {
+            continue;
+        }
         let lower = imap_name.to_ascii_lowercase();
+        // Prefer RFC 6154 SPECIAL-USE attributes (\Junk, \Sent, \Drafts, \Trash, \Archive)
+        // so Gmail's `[Gmail]/Spam` (including non-English locales) always maps to `junk`.
+        let attr_role = if attrs_lower.iter().any(|a| a.contains("junk")) {
+            Some("junk")
+        } else if attrs_lower.iter().any(|a| a.contains("sent")) {
+            Some("sent")
+        } else if attrs_lower.iter().any(|a| a.contains("draft")) {
+            Some("drafts")
+        } else if attrs_lower.iter().any(|a| a.contains("trash")) {
+            Some("trash")
+        } else if attrs_lower.iter().any(|a| a.contains("archive") || a.contains("all")) {
+            Some("archive")
+        } else {
+            None
+        };
         let role = if lower == "inbox" {
             "inbox"
+        } else if let Some(r) = attr_role {
+            r
         } else if lower.contains("sent") {
             "sent"
         } else if lower.contains("draft") {

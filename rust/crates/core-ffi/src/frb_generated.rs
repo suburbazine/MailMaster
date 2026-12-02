@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 362373731;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1315640643;
 
 // Section: executor
 
@@ -710,6 +710,38 @@ fn wire__crate__api__get_service_bookmarks_json_impl(
         },
     )
 }
+fn wire__crate__api__get_spam_report_config_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_spam_report_config",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::get_spam_report_config()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__get_sync_window_days_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1324,6 +1356,49 @@ fn wire__crate__api__mailcow_rspamd_history_json_impl(
         },
     )
 }
+fn wire__crate__api__mark_messages_as_not_spam_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "mark_messages_as_not_spam",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_message_ids = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_whitelist_sender = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::mark_messages_as_not_spam(
+                            api_account_id,
+                            api_message_ids,
+                            api_whitelist_sender,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__move_messages_to_folder_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1747,6 +1822,51 @@ fn wire__crate__api__report_messages_as_spam_impl(
         },
     )
 }
+fn wire__crate__api__report_messages_as_spam_with_options_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "report_messages_as_spam_with_options",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_message_ids = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_block_mode = <String>::sse_decode(&mut deserializer);
+            let api_send_external_reports = <Option<bool>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::report_messages_as_spam_with_options(
+                            api_account_id,
+                            api_message_ids,
+                            api_block_mode,
+                            api_send_external_reports,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__respond_to_calendar_invite_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2085,6 +2205,45 @@ fn wire__crate__api__save_mail_rule_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::save_mail_rule(api_rule)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__save_spam_report_config_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "save_spam_report_config",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_config = <crate::api::SpamReportConfigDto>::sse_decode(&mut deserializer);
+            let api_abuseipdb_api_key = <Option<String>>::sse_decode(&mut deserializer);
+            let api_clear_abuseipdb_key = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::save_spam_report_config(
+                        api_config,
+                        api_abuseipdb_api_key,
+                        api_clear_abuseipdb_key,
+                    )?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -3312,6 +3471,30 @@ impl SseDecode for crate::api::RuleExecutionDto {
     }
 }
 
+impl SseDecode for crate::api::SpamReportConfigDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_spamcopEnabled = <bool>::sse_decode(deserializer);
+        let mut var_spamcopSubmitEmail = <String>::sse_decode(deserializer);
+        let mut var_arfEnabled = <bool>::sse_decode(deserializer);
+        let mut var_arfRecipientEmail = <String>::sse_decode(deserializer);
+        let mut var_arfRedactRecipient = <bool>::sse_decode(deserializer);
+        let mut var_abuseipdbEnabled = <bool>::sse_decode(deserializer);
+        let mut var_hasAbuseipdbApiKey = <bool>::sse_decode(deserializer);
+        let mut var_autoReportOnSpam = <bool>::sse_decode(deserializer);
+        return crate::api::SpamReportConfigDto {
+            spamcop_enabled: var_spamcopEnabled,
+            spamcop_submit_email: var_spamcopSubmitEmail,
+            arf_enabled: var_arfEnabled,
+            arf_recipient_email: var_arfRecipientEmail,
+            arf_redact_recipient: var_arfRedactRecipient,
+            abuseipdb_enabled: var_abuseipdbEnabled,
+            has_abuseipdb_api_key: var_hasAbuseipdbApiKey,
+            auto_report_on_spam: var_autoReportOnSpam,
+        };
+    }
+}
+
 impl SseDecode for crate::api::SyncOutcomeDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3421,67 +3604,76 @@ fn pde_ffi_dispatcher_primary_impl(
         16 => wire__crate__api__get_message_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
         17 => wire__crate__api__get_message_detail_impl(port, ptr, rust_vec_len, data_len),
         18 => wire__crate__api__get_service_bookmarks_json_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__get_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__list_account_address_books_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__list_account_calendars_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__list_calendar_events_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__list_contacts_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
-        33 => {
+        19 => wire__crate__api__get_spam_report_config_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__get_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__list_account_address_books_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__list_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__list_calendar_events_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__list_contacts_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
+        34 => {
             wire__crate__api__mailcow_list_quarantine_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        34 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        38 => {
+        35 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__mark_messages_as_not_spam_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        40 => {
             wire__crate__api__oauth_complete_callback_flow_impl(port, ptr, rust_vec_len, data_len)
         }
-        39 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__promote_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__respond_to_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
-        47 => {
-            wire__crate__api__run_all_mail_rules_on_folder_impl(port, ptr, rust_vec_len, data_len)
-        }
-        48 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
+        41 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__promote_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__report_messages_as_spam_with_options_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        49 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__save_calendar_event_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__save_contact_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
-        58 => {
+        49 => wire__crate__api__respond_to_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
+        50 => {
+            wire__crate__api__run_all_mail_rules_on_folder_impl(port, ptr, rust_vec_len, data_len)
+        }
+        51 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        52 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__save_calendar_event_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__save_contact_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__save_spam_report_config_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
+        62 => {
             wire__crate__api__set_sender_allow_remote_images_impl(port, ptr, rust_vec_len, data_len)
         }
-        59 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        60 => {
+        63 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
+        64 => {
             wire__crate__api__stream_search_account_server_impl(port, ptr, rust_vec_len, data_len)
         }
-        61 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3991,6 +4183,33 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::RuleExecutionDto>
     for crate::api::RuleExecutionDto
 {
     fn into_into_dart(self) -> crate::api::RuleExecutionDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::SpamReportConfigDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.spamcop_enabled.into_into_dart().into_dart(),
+            self.spamcop_submit_email.into_into_dart().into_dart(),
+            self.arf_enabled.into_into_dart().into_dart(),
+            self.arf_recipient_email.into_into_dart().into_dart(),
+            self.arf_redact_recipient.into_into_dart().into_dart(),
+            self.abuseipdb_enabled.into_into_dart().into_dart(),
+            self.has_abuseipdb_api_key.into_into_dart().into_dart(),
+            self.auto_report_on_spam.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::SpamReportConfigDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::SpamReportConfigDto>
+    for crate::api::SpamReportConfigDto
+{
+    fn into_into_dart(self) -> crate::api::SpamReportConfigDto {
         self
     }
 }
@@ -4555,6 +4774,20 @@ impl SseEncode for crate::api::RuleExecutionDto {
         <u32>::sse_encode(self.moved_count, serializer);
         <u32>::sse_encode(self.flagged_count, serializer);
         <String>::sse_encode(self.summary, serializer);
+    }
+}
+
+impl SseEncode for crate::api::SpamReportConfigDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.spamcop_enabled, serializer);
+        <String>::sse_encode(self.spamcop_submit_email, serializer);
+        <bool>::sse_encode(self.arf_enabled, serializer);
+        <String>::sse_encode(self.arf_recipient_email, serializer);
+        <bool>::sse_encode(self.arf_redact_recipient, serializer);
+        <bool>::sse_encode(self.abuseipdb_enabled, serializer);
+        <bool>::sse_encode(self.has_abuseipdb_api_key, serializer);
+        <bool>::sse_encode(self.auto_report_on_spam, serializer);
     }
 }
 

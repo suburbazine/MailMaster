@@ -6,6 +6,7 @@ pub mod imap;
 pub mod oauth2;
 pub mod remote_media;
 pub mod smtp;
+pub mod spam_report;
 pub mod tls;
 
 use base64::Engine;

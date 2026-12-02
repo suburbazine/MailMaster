@@ -70,6 +70,11 @@ abstract class MailMasterBridgeApiImplPlatform
   MessageSummaryDto dco_decode_box_autoadd_message_summary_dto(dynamic raw);
 
   @protected
+  SpamReportConfigDto dco_decode_box_autoadd_spam_report_config_dto(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
@@ -186,6 +191,9 @@ abstract class MailMasterBridgeApiImplPlatform
   RuleExecutionDto dco_decode_rule_execution_dto(dynamic raw);
 
   @protected
+  SpamReportConfigDto dco_decode_spam_report_config_dto(dynamic raw);
+
+  @protected
   SyncOutcomeDto dco_decode_sync_outcome_dto(dynamic raw);
 
   @protected
@@ -256,6 +264,11 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   MessageSummaryDto sse_decode_box_autoadd_message_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SpamReportConfigDto sse_decode_box_autoadd_spam_report_config_dto(
     SseDeserializer deserializer,
   );
 
@@ -400,6 +413,11 @@ abstract class MailMasterBridgeApiImplPlatform
   RuleExecutionDto sse_decode_rule_execution_dto(SseDeserializer deserializer);
 
   @protected
+  SpamReportConfigDto sse_decode_spam_report_config_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SyncOutcomeDto sse_decode_sync_outcome_dto(SseDeserializer deserializer);
 
   @protected
@@ -491,6 +509,12 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_box_autoadd_message_summary_dto(
     MessageSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_spam_report_config_dto(
+    SpamReportConfigDto self,
     SseSerializer serializer,
   );
 
@@ -677,6 +701,12 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_rule_execution_dto(
     RuleExecutionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_spam_report_config_dto(
+    SpamReportConfigDto self,
     SseSerializer serializer,
   );
 

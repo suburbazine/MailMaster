@@ -13,6 +13,7 @@ import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
 import 'compose_dialog.dart';
 import 'message_viewer.dart';
+import 'spam_reporting_dialogs.dart';
 
 enum _InboxFilter { all, unread, starred, attachments, highRisk }
 
@@ -617,11 +618,28 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  bool get _isInSpamFolder {
+    final lower = _activeFolderImapName.toLowerCase();
+    if (lower.contains('junk') || lower.contains('spam')) return true;
+    return _folders.any((f) => f.imapName == _activeFolderImapName && f.role == 'junk');
+  }
+
   Future<void> _reportSpamIds(List<String> ids) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
+    final choice = await ReportSpamActionDialog.show(
+      context,
+      account: acc,
+      messageCount: ids.length,
+    );
+    if (choice == null || !mounted) return;
     try {
-      final msg = await rust_api.reportMessagesAsSpam(accountId: acc.id, messageIds: ids);
+      final msg = await rust_api.reportMessagesAsSpamWithOptions(
+        accountId: acc.id,
+        messageIds: ids,
+        blockMode: choice.blockMode,
+        sendExternalReports: choice.sendExternalReports,
+      );
       await _reloadActiveFolderFromVault();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -629,6 +647,26 @@ class _HomeShellState extends State<HomeShell> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Report spam failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _markNotSpamIds(List<String> ids, {bool whitelistSender = false}) async {
+    final acc = _activeAccount;
+    if (acc == null || ids.isEmpty) return;
+    try {
+      final msg = await rust_api.markMessagesAsNotSpam(
+        accountId: acc.id,
+        messageIds: ids,
+        whitelistSender: whitelistSender,
+      );
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Not spam failed: $e')),
       );
     }
   }
@@ -1176,12 +1214,14 @@ class _HomeShellState extends State<HomeShell> {
             child: _selectedMessageId != null
                 ? MessageViewer(
                     messageId: _selectedMessageId!,
+                    isInSpamFolder: _isInSpamFolder,
                     activeAccountEmail: _activeAccount?.email,
                     folders: _folders,
                     onReply: _replyToDetail,
                     onReplyAll: _replyAllToDetail,
                     onForward: _forwardDetail,
                     onReportSpam: (d) => _reportSpamIds([d.id]),
+                    onNotSpam: (d, wl) => _markNotSpamIds([d.id], whitelistSender: wl),
                     onMoveToFolder: (d, folder) => _moveIdsToFolder([d.id], folder),
                     onDelete: (d) => _deleteIds([d.id]),
                     onToggleStar: (d, star) => _setFlagsOnIds([d.id], isStarred: star),
@@ -1415,6 +1455,15 @@ class _HomeShellState extends State<HomeShell> {
                           ),
                           ActionChip(
                             visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.report_gmailerrorred_rounded, size: 15, color: MailMasterTheme.warnAmber),
+                            label: const Text('Spam Feedback', style: TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              setState(() => _optionsTrayExpanded = false);
+                              SpamReportingSettingsDialog.show(context);
+                            },
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
                             avatar: const Icon(Icons.person_add_alt_1_rounded, size: 15),
                             label: const Text('Add Account', style: TextStyle(fontSize: 11.5)),
                             onPressed: () {
@@ -1543,14 +1592,24 @@ class _HomeShellState extends State<HomeShell> {
                         : () => _setFlagsOnIds(_selectedIds.toList(), isStarred: true),
                     icon: const Icon(Icons.star_outline_rounded, size: 18, color: MailMasterTheme.warnAmber),
                   ),
-                  IconButton(
-                    tooltip: 'Report Spam',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => _reportSpamIds(_selectedIds.toList()),
-                    icon: const Icon(Icons.report_gmailerrorred_rounded, size: 18, color: MailMasterTheme.warnAmber),
-                  ),
+                  if (_isInSpamFolder)
+                    IconButton(
+                      tooltip: 'Not Spam (Move to Inbox & Learn Ham)',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _selectedIds.isEmpty
+                          ? null
+                          : () => _markNotSpamIds(_selectedIds.toList()),
+                      icon: const Icon(Icons.verified_user_outlined, size: 18, color: MailMasterTheme.safeGreen),
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'Report Spam',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _selectedIds.isEmpty
+                          ? null
+                          : () => _reportSpamIds(_selectedIds.toList()),
+                      icon: const Icon(Icons.report_gmailerrorred_rounded, size: 18, color: MailMasterTheme.warnAmber),
+                    ),
                   IconButton(
                     tooltip: 'Delete Selected',
                     visualDensity: VisualDensity.compact,
@@ -1688,6 +1747,7 @@ class _HomeShellState extends State<HomeShell> {
                                     child: MessageViewer(
                                       messageId: m.id,
                                       showBackButton: true,
+                                      isInSpamFolder: _isInSpamFolder,
                                       activeAccountEmail: _activeAccount?.email,
                                       folders: _folders,
                                       onReply: (detail) {
@@ -1704,6 +1764,10 @@ class _HomeShellState extends State<HomeShell> {
                                       },
                                       onReportSpam: (detail) async {
                                         await _reportSpamIds([detail.id]);
+                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                                      },
+                                      onNotSpam: (detail, wl) async {
+                                        await _markNotSpamIds([detail.id], whitelistSender: wl);
                                         if (detailCtx.mounted) Navigator.of(detailCtx).pop();
                                       },
                                       onMoveToFolder: (detail, target) async {

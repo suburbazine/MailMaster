@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -323,14 +323,62 @@ Future<int> moveMessagesToFolder({
   targetFolderImapName: targetFolderImapName,
 );
 
-/// Report message(s) as spam by moving them to the account's Junk/Spam IMAP folder
-/// (which triggers Mailcow Dovecot IMAPSieve automatic Rspamd `learn_spam` training!).
+/// Report message(s) as spam by moving them to the account's real Junk/Spam IMAP folder
+/// (`[Gmail]/Spam` on Gmail, `Junk` on Mailcow -> Rspamd `learn_spam`), plus any opt-in
+/// external feedback configured in `SpamReportConfig`.
 Future<String> reportMessagesAsSpam({
   required String accountId,
   required List<String> messageIds,
 }) => MailMasterBridge.instance.api.crateApiReportMessagesAsSpam(
   accountId: accountId,
   messageIds: messageIds,
+);
+
+Future<SpamReportConfigDto> getSpamReportConfig() =>
+    MailMasterBridge.instance.api.crateApiGetSpamReportConfig();
+
+/// Save opt-in SpamCop, RFC 5965 ARF, and AbuseIPDB settings into SQLCipher.
+/// AbuseIPDB API key is sealed with XChaCha20-Poly1305 and never returned to Flutter.
+Future<SpamReportConfigDto> saveSpamReportConfig({
+  required SpamReportConfigDto config,
+  String? abuseipdbApiKey,
+  required bool clearAbuseipdbKey,
+}) => MailMasterBridge.instance.api.crateApiSaveSpamReportConfig(
+  config: config,
+  abuseipdbApiKey: abuseipdbApiKey,
+  clearAbuseipdbKey: clearAbuseipdbKey,
+);
+
+/// Full spam reporting pipeline:
+/// 1. Resolves the true provider spam folder (`[Gmail]/Spam` on Gmail, `Junk` on Mailcow/IMAP).
+/// 2. Optionally dispatches opt-in external feedback (SpamCop `message/rfc822`, RFC 5965 ARF,
+///    and/or AbuseIPDB public IP report) using verbatim `.eml` bytes from `EncryptedBlobVault`.
+/// 3. Moves message(s) via IMAP `UID MOVE` (triggering Gmail spam training / Mailcow Rspamd `learn_spam`).
+/// 4. Optionally blocks the sender (`block_mode = "sender"`), domain (`"domain"`), or
+///    server-wide Mailcow domain policy (`"domain_server_wide"`), falling back to a local auto-spam rule.
+Future<String> reportMessagesAsSpamWithOptions({
+  required String accountId,
+  required List<String> messageIds,
+  required String blockMode,
+  bool? sendExternalReports,
+}) => MailMasterBridge.instance.api.crateApiReportMessagesAsSpamWithOptions(
+  accountId: accountId,
+  messageIds: messageIds,
+  blockMode: blockMode,
+  sendExternalReports: sendExternalReports,
+);
+
+/// Mark false-positive message(s) in Junk / `[Gmail]/Spam` as **Not Spam** (`Learn Ham`):
+/// moves them back to `INBOX` (retraining Mailcow Rspamd `learn_ham` / Gmail classifier) and
+/// optionally whitelists the sender in Mailcow + `trusted_contacts`.
+Future<String> markMessagesAsNotSpam({
+  required String accountId,
+  required List<String> messageIds,
+  required bool whitelistSender,
+}) => MailMasterBridge.instance.api.crateApiMarkMessagesAsNotSpam(
+  accountId: accountId,
+  messageIds: messageIds,
+  whitelistSender: whitelistSender,
 );
 
 /// Delete message(s) (moves to Trash folder, or permanently expunges if already in Trash).
@@ -1634,6 +1682,53 @@ class RuleExecutionDto {
           movedCount == other.movedCount &&
           flaggedCount == other.flaggedCount &&
           summary == other.summary;
+}
+
+class SpamReportConfigDto {
+  final bool spamcopEnabled;
+  final String spamcopSubmitEmail;
+  final bool arfEnabled;
+  final String arfRecipientEmail;
+  final bool arfRedactRecipient;
+  final bool abuseipdbEnabled;
+  final bool hasAbuseipdbApiKey;
+  final bool autoReportOnSpam;
+
+  const SpamReportConfigDto({
+    required this.spamcopEnabled,
+    required this.spamcopSubmitEmail,
+    required this.arfEnabled,
+    required this.arfRecipientEmail,
+    required this.arfRedactRecipient,
+    required this.abuseipdbEnabled,
+    required this.hasAbuseipdbApiKey,
+    required this.autoReportOnSpam,
+  });
+
+  @override
+  int get hashCode =>
+      spamcopEnabled.hashCode ^
+      spamcopSubmitEmail.hashCode ^
+      arfEnabled.hashCode ^
+      arfRecipientEmail.hashCode ^
+      arfRedactRecipient.hashCode ^
+      abuseipdbEnabled.hashCode ^
+      hasAbuseipdbApiKey.hashCode ^
+      autoReportOnSpam.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpamReportConfigDto &&
+          runtimeType == other.runtimeType &&
+          spamcopEnabled == other.spamcopEnabled &&
+          spamcopSubmitEmail == other.spamcopSubmitEmail &&
+          arfEnabled == other.arfEnabled &&
+          arfRecipientEmail == other.arfRecipientEmail &&
+          arfRedactRecipient == other.arfRedactRecipient &&
+          abuseipdbEnabled == other.abuseipdbEnabled &&
+          hasAbuseipdbApiKey == other.hasAbuseipdbApiKey &&
+          autoReportOnSpam == other.autoReportOnSpam;
 }
 
 class SyncOutcomeDto {

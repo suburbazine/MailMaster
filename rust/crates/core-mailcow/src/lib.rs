@@ -374,6 +374,57 @@ impl MailcowApiClient {
         let res = self.post_json("add/time_limited_alias", &payload).await?;
         Ok(res.to_string())
     }
+
+    /// Add a sender (`user@evil.tld`) or entire domain (`*@evil.tld`) to a Mailcow mailbox
+    /// Rspamd blacklist (`is_blacklist = true`) or whitelist (`is_blacklist = false`).
+    pub async fn add_mailbox_policy(
+        &self,
+        mailbox: &str,
+        is_blacklist: bool,
+        object_from: &str,
+    ) -> Result<String, MailcowError> {
+        let cleaned = sanitize_mailcow_policy_pattern(object_from)?;
+        let payload = serde_json::json!({
+            "username": mailbox.trim(),
+            "object_list": if is_blacklist { "bl" } else { "wl" },
+            "object_from": cleaned,
+        });
+        let res = self.post_json("add/mailbox-policy", &payload).await?;
+        Ok(res.to_string())
+    }
+
+    /// Add a sender or entire domain (`*@evil.tld`) to a Mailcow domain-wide Rspamd blacklist/whitelist,
+    /// protecting every mailbox on the domain immediately.
+    pub async fn add_domain_policy(
+        &self,
+        domain: &str,
+        is_blacklist: bool,
+        object_from: &str,
+    ) -> Result<String, MailcowError> {
+        let cleaned = sanitize_mailcow_policy_pattern(object_from)?;
+        let payload = serde_json::json!({
+            "domain": domain.trim().to_ascii_lowercase(),
+            "object_list": if is_blacklist { "bl" } else { "wl" },
+            "object_from": cleaned,
+        });
+        let res = self.post_json("add/domain-policy", &payload).await?;
+        Ok(res.to_string())
+    }
+}
+
+/// Enforce Mailcow's `functions.policy.inc.php` allowed pattern characters (`a-z0-9@_.-*`).
+pub fn sanitize_mailcow_policy_pattern(raw: &str) -> Result<String, MailcowError> {
+    let cleaned = raw.trim().to_ascii_lowercase();
+    if cleaned.is_empty()
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | '-' | '*'))
+    {
+        return Err(MailcowError::InvalidUrl(format!(
+            "Invalid Mailcow policy pattern: '{raw}'"
+        )));
+    }
+    Ok(cleaned)
 }
 
 fn val_to_string(v: &serde_json::Value) -> String {

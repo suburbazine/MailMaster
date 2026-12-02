@@ -18,12 +18,14 @@ import 'link_interstitial_dialog.dart';
 class MessageViewer extends StatefulWidget {
   final String messageId;
   final bool showBackButton;
+  final bool isInSpamFolder;
   final String? activeAccountEmail;
   final List<rust_api.FolderDto> folders;
   final void Function(rust_api.MessageDetailDto detail)? onReply;
   final void Function(rust_api.MessageDetailDto detail)? onReplyAll;
   final void Function(rust_api.MessageDetailDto detail)? onForward;
   final Future<void> Function(rust_api.MessageDetailDto detail)? onReportSpam;
+  final Future<void> Function(rust_api.MessageDetailDto detail, bool whitelistSender)? onNotSpam;
   final Future<void> Function(rust_api.MessageDetailDto detail, String targetFolderImapName)? onMoveToFolder;
   final Future<void> Function(rust_api.MessageDetailDto detail)? onDelete;
   final Future<void> Function(rust_api.MessageDetailDto detail, bool starred)? onToggleStar;
@@ -34,12 +36,14 @@ class MessageViewer extends StatefulWidget {
     super.key,
     required this.messageId,
     this.showBackButton = false,
+    this.isInSpamFolder = false,
     this.activeAccountEmail,
     this.folders = const [],
     this.onReply,
     this.onReplyAll,
     this.onForward,
     this.onReportSpam,
+    this.onNotSpam,
     this.onMoveToFolder,
     this.onDelete,
     this.onToggleStar,
@@ -745,7 +749,14 @@ class _MessageViewerState extends State<MessageViewer> {
                   onPressed: () => widget.onForward!(detail),
                   icon: const Icon(Icons.forward_rounded, size: 20),
                 ),
-              if (widget.onReportSpam != null)
+              if (widget.isInSpamFolder && widget.onNotSpam != null)
+                IconButton(
+                  tooltip: 'Not Spam (Move to Inbox & Learn Ham)',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _busyAction ? null : () => _runAsyncAction(() => widget.onNotSpam!(detail, false)),
+                  icon: const Icon(Icons.verified_user_outlined, size: 20, color: MailMasterTheme.safeGreen),
+                )
+              else if (widget.onReportSpam != null)
                 IconButton(
                   tooltip: 'Report Spam',
                   visualDensity: VisualDensity.compact,
@@ -815,6 +826,18 @@ class _MessageViewerState extends State<MessageViewer> {
                           onPressed: () => widget.onReplyAll!(detail),
                           icon: const Icon(Icons.reply_all_rounded, size: 15),
                           label: const Text('Reply All'),
+                          style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                        ),
+                      if (widget.isInSpamFolder && widget.onNotSpam != null)
+                        OutlinedButton.icon(
+                          onPressed: _busyAction
+                              ? null
+                              : () {
+                                  setState(() => _actionsExpanded = false);
+                                  _runAsyncAction(() => widget.onNotSpam!(detail, true));
+                                },
+                          icon: const Icon(Icons.verified_user_rounded, size: 15, color: MailMasterTheme.safeGreen),
+                          label: const Text('Not Spam + Whitelist'),
                           style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
                         ),
                       if (widget.onMoveToFolder != null && widget.folders.isNotEmpty)

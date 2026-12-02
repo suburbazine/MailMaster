@@ -302,6 +302,40 @@ impl EncryptedStore {
         Ok(())
     }
 
+    /// Store an XChaCha20-Poly1305 sealed secret inside encrypted `app_settings`
+    /// (e.g., opt-in AbuseIPDB API key). Empty string deletes the secret cleanly.
+    pub fn set_sealed_setting(&self, key: &str, secret: &str) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        if secret.trim().is_empty() {
+            db.execute("DELETE FROM app_settings WHERE key = ?1", &[key.into()])?;
+            return Ok(());
+        }
+        let sealed = core_crypto::seal_secret(&self.master_key, key, secret.trim())?;
+        db.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[key.into(), sealed.as_str().into()],
+        )?;
+        Ok(())
+    }
+
+    /// Unseal a secret from `app_settings` inside Rust memory (never pass back to Dart!).
+    pub fn get_sealed_setting(&self, key: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1",
+            &[key.into()],
+        )?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        let sealed = r.get_text(0)?;
+        if sealed.trim().is_empty() {
+            return Ok(None);
+        }
+        let plain = core_crypto::unseal_secret(&self.master_key, key, &sealed)?;
+        Ok(Some(plain))
+    }
+
     /// Return all IMAP UIDs in `folder_id` that already have a downloaded full body in SQLCipher.
     pub fn list_folder_uids_with_body(
         &self,

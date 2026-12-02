@@ -16,6 +16,7 @@ use core_protocols::oauth2::{
 };
 use core_protocols::remote_media;
 use core_protocols::smtp::{self, SmtpAuth};
+use core_protocols::spam_report::{self, SpamReportConfig};
 use core_security::analyze_message;
 use core_security::attachments::{cdr_transcode_image, export_with_motw, inspect_attachment};
 use core_storage::{
@@ -1910,30 +1911,448 @@ pub async fn move_messages_to_folder(
     Ok(moved_total)
 }
 
-/// Report message(s) as spam by moving them to the account's Junk/Spam IMAP folder
-/// (which triggers Mailcow Dovecot IMAPSieve automatic Rspamd `learn_spam` training!).
+/// Report message(s) as spam by moving them to the account's real Junk/Spam IMAP folder
+/// (`[Gmail]/Spam` on Gmail, `Junk` on Mailcow -> Rspamd `learn_spam`), plus any opt-in
+/// external feedback configured in `SpamReportConfig`.
 pub async fn report_messages_as_spam(
     account_id: String,
     message_ids: Vec<String>,
 ) -> Result<String, String> {
+    report_messages_as_spam_with_options(account_id, message_ids, "none".into(), None).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpamReportConfigDto {
+    pub spamcop_enabled: bool,
+    pub spamcop_submit_email: String,
+    pub arf_enabled: bool,
+    pub arf_recipient_email: String,
+    pub arf_redact_recipient: bool,
+    pub abuseipdb_enabled: bool,
+    pub has_abuseipdb_api_key: bool,
+    pub auto_report_on_spam: bool,
+}
+
+const SPAM_REPORT_CONFIG_KEY: &str = "spam_report_config_v1";
+const ABUSEIPDB_KEY_SETTING: &str = "sealed_abuseipdb_api_key";
+
+fn load_spam_report_config_internal(store: &EncryptedStore) -> SpamReportConfig {
+    store
+        .get_setting(SPAM_REPORT_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<SpamReportConfig>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn get_spam_report_config() -> Result<SpamReportConfigDto, String> {
     let store = get_store()?;
+    let cfg = load_spam_report_config_internal(&store);
+    let has_key = store
+        .get_sealed_setting(ABUSEIPDB_KEY_SETTING)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    Ok(SpamReportConfigDto {
+        spamcop_enabled: cfg.spamcop_enabled,
+        spamcop_submit_email: cfg.spamcop_submit_email,
+        arf_enabled: cfg.arf_enabled,
+        arf_recipient_email: cfg.arf_recipient_email,
+        arf_redact_recipient: cfg.arf_redact_recipient,
+        abuseipdb_enabled: cfg.abuseipdb_enabled,
+        has_abuseipdb_api_key: has_key,
+        auto_report_on_spam: cfg.auto_report_on_spam,
+    })
+}
+
+/// Save opt-in SpamCop, RFC 5965 ARF, and AbuseIPDB settings into SQLCipher.
+/// AbuseIPDB API key is sealed with XChaCha20-Poly1305 and never returned to Flutter.
+pub fn save_spam_report_config(
+    config: SpamReportConfigDto,
+    abuseipdb_api_key: Option<String>,
+    clear_abuseipdb_key: bool,
+) -> Result<SpamReportConfigDto, String> {
+    let store = get_store()?;
+    let clean_sc = config.spamcop_submit_email.trim().to_owned();
+    let clean_arf = config.arf_recipient_email.trim().to_owned();
+    if config.spamcop_enabled && !clean_sc.contains('@') {
+        return Err("Enter a valid SpamCop submit address (e.g. submit.<id>@spam.spamcop.net)".into());
+    }
+    if config.arf_enabled && !clean_arf.contains('@') {
+        return Err("Enter a valid ARF abuse reporting email address".into());
+    }
+    let stored = SpamReportConfig {
+        spamcop_enabled: config.spamcop_enabled,
+        spamcop_submit_email: clean_sc,
+        arf_enabled: config.arf_enabled,
+        arf_recipient_email: clean_arf,
+        arf_redact_recipient: config.arf_redact_recipient,
+        abuseipdb_enabled: config.abuseipdb_enabled,
+        auto_report_on_spam: config.auto_report_on_spam,
+    };
+    let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
+    store
+        .set_setting(SPAM_REPORT_CONFIG_KEY, &json)
+        .map_err(|e| e.to_string())?;
+    if clear_abuseipdb_key {
+        store
+            .set_sealed_setting(ABUSEIPDB_KEY_SETTING, "")
+            .map_err(|e| e.to_string())?;
+    } else if let Some(key) = abuseipdb_api_key.filter(|k| !k.trim().is_empty()) {
+        store
+            .set_sealed_setting(ABUSEIPDB_KEY_SETTING, &key)
+            .map_err(|e| e.to_string())?;
+    }
+    get_spam_report_config()
+}
+
+/// Full spam reporting pipeline:
+/// 1. Resolves the true provider spam folder (`[Gmail]/Spam` on Gmail, `Junk` on Mailcow/IMAP).
+/// 2. Optionally dispatches opt-in external feedback (SpamCop `message/rfc822`, RFC 5965 ARF,
+///    and/or AbuseIPDB public IP report) using verbatim `.eml` bytes from `EncryptedBlobVault`.
+/// 3. Moves message(s) via IMAP `UID MOVE` (triggering Gmail spam training / Mailcow Rspamd `learn_spam`).
+/// 4. Optionally blocks the sender (`block_mode = "sender"`), domain (`"domain"`), or
+///    server-wide Mailcow domain policy (`"domain_server_wide"`), falling back to a local auto-spam rule.
+pub async fn report_messages_as_spam_with_options(
+    account_id: String,
+    message_ids: Vec<String>,
+    block_mode: String,
+    send_external_reports: Option<bool>,
+) -> Result<String, String> {
+    if message_ids.is_empty() {
+        return Ok("No messages selected".into());
+    }
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
     let folders = store.list_folders(&account_id).map_err(|e| e.to_string())?;
+    let is_gmail = acc.account_kind == "oauth_google"
+        || acc.imap_host.to_ascii_lowercase().contains("gmail.com");
+
     let junk_folder = folders
         .iter()
         .find(|f| f.role == "junk")
         .or_else(|| {
             folders.iter().find(|f| {
                 let l = f.imap_name.to_ascii_lowercase();
-                l.contains("junk") || l.contains("spam")
+                l.contains("spam") || l.contains("junk")
             })
         })
         .map(|f| f.imap_name.clone())
-        .unwrap_or_else(|| "Junk".into());
+        .unwrap_or_else(|| {
+            if is_gmail {
+                "[Gmail]/Spam".into()
+            } else {
+                "Junk".into()
+            }
+        });
 
-    let count = move_messages_to_folder(account_id, message_ids, junk_folder.clone()).await?;
-    Ok(format!(
-        "Reported {count} message(s) as spam and moved to {junk_folder}"
-    ))
+    let cfg = load_spam_report_config_internal(&store);
+    let do_external = send_external_reports.unwrap_or(cfg.auto_report_on_spam)
+        && (cfg.spamcop_enabled || cfg.arf_enabled || cfg.abuseipdb_enabled);
+
+    // Collect metadata & raw .eml snapshots BEFORE moving messages (since UIDs change after UID MOVE!)
+    struct SpamSnapshot {
+        from_addr: String,
+        subject: String,
+        threat_level: String,
+        auth_summary: Option<String>,
+        raw_eml: Option<Vec<u8>>,
+    }
+    let mut snapshots = Vec::new();
+    for mid in &message_ids {
+        if let Ok(Some(mut detail)) = store.get_message_full_detail(mid) {
+            if do_external && detail.raw_eml_blob_id.is_none() {
+                let _ = fetch_message_body_on_demand(mid.clone()).await;
+                if let Ok(Some(refreshed)) = store.get_message_full_detail(mid) {
+                    detail = refreshed;
+                }
+            }
+            let raw_eml = if do_external {
+                detail
+                    .raw_eml_blob_id
+                    .as_deref()
+                    .and_then(|bid| store.read_quarantine_blob(bid, "raw_eml").ok())
+                    .map(|z| z.to_vec())
+            } else {
+                None
+            };
+            let sec: serde_json::Value =
+                serde_json::from_str(&detail.security_report_json).unwrap_or_default();
+            let threat_level = sec
+                .get("overall_level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("medium")
+                .to_owned();
+            let auth_summary = sec.get("auth").map(|a| {
+                format!(
+                    "spf={} dkim={} dmarc={}",
+                    a.get("spf").and_then(|v| v.as_str()).unwrap_or("none"),
+                    a.get("dkim").and_then(|v| v.as_str()).unwrap_or("none"),
+                    a.get("dmarc").and_then(|v| v.as_str()).unwrap_or("none")
+                )
+            });
+            snapshots.push(SpamSnapshot {
+                from_addr: detail.from_address,
+                subject: detail.subject,
+                threat_level,
+                auth_summary,
+                raw_eml,
+            });
+        }
+    }
+
+    // 1. Move to provider's real Junk/Spam folder (trains Gmail Spam / Mailcow Rspamd learn_spam)
+    let moved = move_messages_to_folder(account_id.clone(), message_ids, junk_folder.clone()).await?;
+    let mut notes = vec![format!(
+        "Moved {moved} message(s) to {junk_folder} ({})",
+        if is_gmail { "Gmail Spam training" } else { "server Rspamd/Junk training" }
+    )];
+
+    // 2. Optional Block Sender / Block Domain (Mailcow server-side policy + local auto-spam rule)
+    let norm_block = block_mode.trim().to_ascii_lowercase();
+    if matches!(norm_block.as_str(), "sender" | "domain" | "domain_server_wide") {
+        let mut patterns = std::collections::BTreeSet::new();
+        for snap in &snapshots {
+            let sender = snap.from_addr.trim().to_ascii_lowercase();
+            if !sender.contains('@') || sender == acc.email.to_ascii_lowercase() {
+                continue;
+            }
+            if norm_block == "sender" {
+                patterns.insert(sender);
+            } else if let Some((_, dom)) = sender.split_once('@') {
+                if !dom.is_empty() && !acc.email.to_ascii_lowercase().ends_with(&format!("@{dom}")) {
+                    patterns.insert(format!("*@{dom}"));
+                }
+            }
+        }
+
+        let mailcow_client = build_mailcow_client(&account_id).ok();
+        let own_domain = acc.email.split_once('@').map(|(_, d)| d.to_owned());
+        let mut server_blocked = 0u32;
+        let mut rule_blocked = 0u32;
+
+        for pat in &patterns {
+            if let Some(ref client) = mailcow_client {
+                let api_res = if norm_block == "domain_server_wide" {
+                    if let Some(ref dom) = own_domain {
+                        client.add_domain_policy(dom, true, pat).await
+                    } else {
+                        client.add_mailbox_policy(&acc.email, true, pat).await
+                    }
+                } else {
+                    client.add_mailbox_policy(&acc.email, true, pat).await
+                };
+                if api_res.is_ok() {
+                    server_blocked += 1;
+                }
+            }
+            // Always also add a local auto-spam MailMaster rule so IMAP/Gmail accounts enforce it too
+            let rule_match = pat.trim_start_matches('*').to_owned();
+            let existing_rules = store.list_mail_rules(&account_id).unwrap_or_default();
+            if !existing_rules
+                .iter()
+                .any(|r| r.action_mark_spam && r.match_from.eq_ignore_ascii_case(&rule_match))
+            {
+                let rule = MailRuleRow {
+                    id: format!("block-{}", Uuid::new_v4()),
+                    account_id: account_id.clone(),
+                    name: format!("Block {pat}"),
+                    enabled: true,
+                    match_from: rule_match,
+                    match_to: String::new(),
+                    match_subject: String::new(),
+                    match_body: String::new(),
+                    only_with_attachments: false,
+                    action_move_folder: None,
+                    action_mark_read: true,
+                    action_star: false,
+                    action_mark_spam: true,
+                    action_delete: false,
+                    priority: 0,
+                };
+                if store.upsert_mail_rule(&rule).is_ok() {
+                    rule_blocked += 1;
+                }
+            }
+        }
+        if server_blocked > 0 {
+            notes.push(format!("Added {server_blocked} entry(s) to Mailcow Rspamd blacklist"));
+        }
+        if rule_blocked > 0 {
+            notes.push(format!("Created {rule_blocked} auto-spam filter rule(s)"));
+        }
+    }
+
+    // 3. Opt-in external feedback reporting (SpamCop, RFC 5965 ARF, AbuseIPDB)
+    if do_external {
+        let smtp_auth_opt = resolve_imap_and_smtp_auth(&store, &acc).await.ok().map(|(_, s)| s);
+        let abuse_key = store
+            .get_sealed_setting(ABUSEIPDB_KEY_SETTING)
+            .ok()
+            .flatten();
+        let mut sc_sent = 0u32;
+        let mut arf_sent = 0u32;
+        let mut ab_sent = 0u32;
+        let mut reported_ips = std::collections::HashSet::new();
+
+        for snap in snapshots.iter().take(10) {
+            let Some(ref raw_eml) = snap.raw_eml else {
+                continue;
+            };
+            let source_ip = spam_report::extract_originating_source_ip(raw_eml);
+            let reported_domain = snap
+                .from_addr
+                .split_once('@')
+                .map(|(_, d)| d.to_owned())
+                .unwrap_or_default();
+
+            if cfg.spamcop_enabled && cfg.spamcop_submit_email.contains('@') {
+                if let Some(ref smtp_auth) = smtp_auth_opt {
+                    if let Ok(raw_msg) = spam_report::build_spamcop_raw_rfc822(
+                        &acc.display_name,
+                        &acc.email,
+                        &cfg.spamcop_submit_email,
+                        &snap.subject,
+                        raw_eml,
+                    ) {
+                        if smtp::send_raw_rfc5322(
+                            &acc.smtp_host,
+                            acc.smtp_port,
+                            &acc.smtp_tls_mode,
+                            &acc.username,
+                            smtp_auth,
+                            &acc.email,
+                            &cfg.spamcop_submit_email,
+                            &raw_msg,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            sc_sent += 1;
+                        }
+                    }
+                }
+            }
+
+            if cfg.arf_enabled && cfg.arf_recipient_email.contains('@') {
+                if let Some(ref smtp_auth) = smtp_auth_opt {
+                    if let Ok(raw_msg) = spam_report::build_arf_raw_rfc822(
+                        &acc.display_name,
+                        &acc.email,
+                        &cfg.arf_recipient_email,
+                        source_ip.as_deref(),
+                        &snap.from_addr,
+                        &reported_domain,
+                        snap.auth_summary.as_deref(),
+                        chrono::Utc::now().timestamp(),
+                        raw_eml,
+                        cfg.arf_redact_recipient,
+                    ) {
+                        if smtp::send_raw_rfc5322(
+                            &acc.smtp_host,
+                            acc.smtp_port,
+                            &acc.smtp_tls_mode,
+                            &acc.username,
+                            smtp_auth,
+                            &acc.email,
+                            &cfg.arf_recipient_email,
+                            &raw_msg,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            arf_sent += 1;
+                        }
+                    }
+                }
+            }
+
+            if cfg.abuseipdb_enabled {
+                if let (Some(key), Some(ip)) = (&abuse_key, &source_ip) {
+                    if reported_ips.insert(ip.clone()) {
+                        let is_phish = snap.threat_level == "high" || snap.threat_level == "critical";
+                        if spam_report::submit_abuseipdb_report(
+                            key.as_str(),
+                            ip,
+                            is_phish,
+                            &reported_domain,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            ab_sent += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if sc_sent > 0 {
+            notes.push(format!("Submitted {sc_sent} raw .eml to SpamCop"));
+        }
+        if arf_sent > 0 {
+            notes.push(format!("Sent {arf_sent} RFC 5965 ARF report(s)"));
+        }
+        if ab_sent > 0 {
+            notes.push(format!("Reported {ab_sent} public IP(s) to AbuseIPDB"));
+        }
+    }
+
+    Ok(notes.join(" • "))
+}
+
+/// Mark false-positive message(s) in Junk / `[Gmail]/Spam` as **Not Spam** (`Learn Ham`):
+/// moves them back to `INBOX` (retraining Mailcow Rspamd `learn_ham` / Gmail classifier) and
+/// optionally whitelists the sender in Mailcow + `trusted_contacts`.
+pub async fn mark_messages_as_not_spam(
+    account_id: String,
+    message_ids: Vec<String>,
+    whitelist_sender: bool,
+) -> Result<String, String> {
+    if message_ids.is_empty() {
+        return Ok("No messages selected".into());
+    }
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+
+    let mut senders = std::collections::BTreeSet::new();
+    if whitelist_sender {
+        for mid in &message_ids {
+            if let Ok(Some(d)) = store.get_message_full_detail(mid) {
+                let s = d.from_address.trim().to_ascii_lowercase();
+                if s.contains('@') {
+                    senders.insert(s);
+                }
+            }
+        }
+    }
+
+    let moved = move_messages_to_folder(account_id.clone(), message_ids, "INBOX".into()).await?;
+    let is_gmail = acc.account_kind == "oauth_google"
+        || acc.imap_host.to_ascii_lowercase().contains("gmail.com");
+    let mut notes = vec![format!(
+        "Moved {moved} message(s) back to INBOX ({})",
+        if is_gmail { "Gmail Not Spam" } else { "Rspamd learn_ham" }
+    )];
+
+    if whitelist_sender && !senders.is_empty() {
+        let mailcow_client = build_mailcow_client(&account_id).ok();
+        let mut wl_count = 0u32;
+        for sender in &senders {
+            let _ = store.add_trusted_contact(sender, None, "manual");
+            if let Some(ref client) = mailcow_client {
+                if client.add_mailbox_policy(&acc.email, false, sender).await.is_ok() {
+                    wl_count += 1;
+                }
+            }
+        }
+        if wl_count > 0 {
+            notes.push(format!("Whitelisted {wl_count} sender(s) in Mailcow"));
+        } else {
+            notes.push(format!("Marked {} sender(s) as trusted locally", senders.len()));
+        }
+    }
+
+    Ok(notes.join(" • "))
 }
 
 /// Delete message(s) (moves to Trash folder, or permanently expunges if already in Trash).
