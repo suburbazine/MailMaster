@@ -307,7 +307,7 @@ jobs:
           NDK_VER="28.2.13676358"
           NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VER}"
           if [ ! -d "$NDK_DIR" ]; then
-            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}" > /dev/null
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}" <<< "$(printf 'y\n%.0s' {1..50})" > /dev/null
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
 
