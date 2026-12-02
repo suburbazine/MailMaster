@@ -1,0 +1,59 @@
+# MailMaster (com.xtremission.mailmaster) .gitignore
+
+# Secrets & local test configs (NEVER commit credentials, keys, or encrypted test vaults)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.gpg
+*.asc
+*.db
+*.db-wal
+*.db-shm
+local.properties
+key.properties
+signing.json
+mailcow_dev_secrets.*
+mailmaster_release_keys/
+
+# Packaged release artifacts
+/dist/
+*.nupkg
+*.sigstore.json
+SHA256SUMS
+SHA256SUMS.txt
+
+# Rust
+/rust/target/
+**/target/
+**/*.rs.bk
+
+# Flutter / Dart
+/app/.dart_tool/
+/app/.packages
+/app/build/
+/app/.flutter-plugins
+/app/.flutter-plugins-dependencies
+/app/coverage/
+/app/windows/flutter/ephemeral/
+/app/linux/flutter/ephemeral/
+/app/macos/Flutter/ephemeral/
+/app/android/.gradle/
+/app/android/captures/
+/app/android/gradlew
+/app/android/gradlew.bat
+/app/android/local.properties
+/app/android/**/GeneratedPluginRegistrant.java
+/app/android/app/src/main/jniLibs/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+*.iml

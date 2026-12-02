@@ -1,0 +1,27 @@
+[package]
+name = "core-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mailmaster_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+chrono.workspace = true
+core-crypto.workspace = true
+core-e2ee.workspace = true
+core-mailcow.workspace = true
+core-mime.workspace = true
+core-protocols.workspace = true
+core-security.workspace = true
+core-storage.workspace = true
+flutter_rust_bridge.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,1377 @@
+//! Encrypted persistent storage for MailMaster (`com.xtremission.mailmaster`).
+//!
+//! Combines:
+//! - Authentic SQLCipher 4 + LibTomCrypt full-database encryption (zero plaintext SQLite pages/FTS5)
+//! - XChaCha20-Poly1305 per-blob quarantine vault (`EncryptedBlobVault`)
+
+pub mod schema;
+pub mod sqlcipher;
+pub mod vault;
+
+use core_crypto::MasterKey;
+use serde::{Deserialize, Serialize};
+use sqlcipher::{SqlCipherConn, SqlError, SqlValue};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use thiserror::Error;
+use vault::{EncryptedBlobVault, StoredBlobMeta, VaultError};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Sql(#[from] SqlError),
+    #[error("vault error: {0}")]
+    Vault(#[from] VaultError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] core_crypto::CryptoError),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("database lock poisoned")]
+    LockPoisoned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub account_kind: String,
+    pub auth_method: String, // "password" | "oauth2"
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls_mode: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: String,
+    pub username: String,
+    pub oauth_provider: Option<String>,
+    pub oauth_auth_url: Option<String>,
+    pub oauth_token_url: Option<String>,
+    pub oauth_userinfo_url: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_scopes: Option<String>,
+    pub oauth_sasl_mechanism: String,
+    pub oauth_expires_at: Option<i64>,
+    pub mailcow_base_url: Option<String>,
+    pub sieve_host: Option<String>,
+    pub sieve_port: Option<u16>,
+    pub caldav_url: Option<String>,
+    pub carddav_url: Option<String>,
+    pub pinned_spki_sha256: Option<String>,
+    pub trusted_authserv_id: Option<String>,
+    pub has_mailcow_api_key: bool,
+    pub has_oauth_tokens: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AccountSecretsInput<'a> {
+    pub password: Option<&'a str>,
+    pub mailcow_api_key: Option<&'a str>,
+    pub oauth_client_secret: Option<&'a str>,
+    pub oauth_access_token: Option<&'a str>,
+    pub oauth_refresh_token: Option<&'a str>,
+}
+
+pub struct StoredOAuthCredentials {
+    pub access_token: Option<Zeroizing<String>>,
+    pub refresh_token: Option<Zeroizing<String>>,
+    pub client_secret: Option<Zeroizing<String>>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderRow {
+    pub id: String,
+    pub account_id: String,
+    pub imap_name: String,
+    pub display_name: String,
+    pub role: String,
+    pub unread_count: i64,
+    pub total_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageSummaryRow {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub imap_uid: u32,
+    pub subject: String,
+    pub from_display: String,
+    pub from_address: String,
+    pub date_unix: i64,
+    pub snippet: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub has_attachments: bool,
+    pub threat_level: String,
+    pub rspamd_score: Option<f64>,
+    pub e2ee_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageFullDetailRow {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub imap_uid: u32,
+    pub subject: String,
+    pub from_display: String,
+    pub from_address: String,
+    pub reply_to: Option<String>,
+    pub to_json: String,
+    pub cc_json: String,
+    pub body_text: String,
+    pub safe_ast_json: String,
+    pub security_report_json: String,
+    pub raw_eml_blob_id: Option<String>,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailRuleRow {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub match_from: String,
+    pub match_to: String,
+    pub match_subject: String,
+    pub match_body: String,
+    pub only_with_attachments: bool,
+    pub action_move_folder: Option<String>,
+    pub action_mark_read: bool,
+    pub action_star: bool,
+    pub action_mark_spam: bool,
+    pub action_delete: bool,
+    pub priority: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleCandidateRow {
+    pub id: String,
+    pub imap_uid: u32,
+    pub from_display: String,
+    pub from_address: String,
+    pub to_json: String,
+    pub cc_json: String,
+    pub subject: String,
+    pub body_text: String,
+    pub snippet: String,
+    pub has_attachments: bool,
+}
+
+impl MailRuleRow {
+    /// Evaluate whether `msg` matches all non-empty conditions of this rule (AND semantics, case-insensitive).
+    pub fn matches(&self, msg: &RuleCandidateRow) -> bool {
+        let has_any_condition = !self.match_from.trim().is_empty()
+            || !self.match_to.trim().is_empty()
+            || !self.match_subject.trim().is_empty()
+            || !self.match_body.trim().is_empty()
+            || self.only_with_attachments;
+        if !has_any_condition {
+            return false;
+        }
+        if !self.match_from.trim().is_empty() {
+            let needle = self.match_from.trim().to_ascii_lowercase();
+            let hay_addr = msg.from_address.to_ascii_lowercase();
+            let hay_disp = msg.from_display.to_ascii_lowercase();
+            if !hay_addr.contains(&needle) && !hay_disp.contains(&needle) {
+                return false;
+            }
+        }
+        if !self.match_to.trim().is_empty() {
+            let needle = self.match_to.trim().to_ascii_lowercase();
+            let hay_to = msg.to_json.to_ascii_lowercase();
+            let hay_cc = msg.cc_json.to_ascii_lowercase();
+            if !hay_to.contains(&needle) && !hay_cc.contains(&needle) {
+                return false;
+            }
+        }
+        if !self.match_subject.trim().is_empty() {
+            let needle = self.match_subject.trim().to_ascii_lowercase();
+            if !msg.subject.to_ascii_lowercase().contains(&needle) {
+                return false;
+            }
+        }
+        if !self.match_body.trim().is_empty() {
+            let needle = self.match_body.trim().to_ascii_lowercase();
+            let hay_body = msg.body_text.to_ascii_lowercase();
+            let hay_snip = msg.snippet.to_ascii_lowercase();
+            if !hay_body.contains(&needle) && !hay_snip.contains(&needle) {
+                return false;
+            }
+        }
+        if self.only_with_attachments && !msg.has_attachments {
+            return false;
+        }
+        true
+    }
+}
+
+pub struct EncryptedStore {
+    db: Mutex<SqlCipherConn>,
+    vault: EncryptedBlobVault,
+    master_key: MasterKey,
+    data_dir: PathBuf,
+}
+
+impl EncryptedStore {
+    /// Open or initialize the encrypted database and blob quarantine vault inside `data_dir`.
+    pub fn open(data_dir: impl AsRef<Path>, master_key: MasterKey) -> Result<Self, StorageError> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let db_path = data_dir.join("mailmaster.sqlcipher.db");
+        let conn = SqlCipherConn::open(&db_path, &master_key)?;
+        conn.exec_batch(schema::SCHEMA_V1)?;
+        Self::ensure_oauth_columns(&conn);
+        let vault = EncryptedBlobVault::open(data_dir.join("vault"))?;
+        Ok(Self {
+            db: Mutex::new(conn),
+            vault,
+            master_key,
+            data_dir,
+        })
+    }
+
+    /// Idempotent schema migrations for vaults created on earlier versions.
+    fn ensure_oauth_columns(conn: &SqlCipherConn) {
+        let alters = [
+            "ALTER TABLE accounts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'",
+            "ALTER TABLE accounts ADD COLUMN oauth_provider TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_auth_url TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_token_url TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_userinfo_url TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN sealed_oauth_client_secret TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_scopes TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_sasl_mechanism TEXT NOT NULL DEFAULT 'xoauth2'",
+            "ALTER TABLE accounts ADD COLUMN sealed_oauth_access TEXT",
+            "ALTER TABLE accounts ADD COLUMN oauth_expires_at INTEGER",
+            "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            r#"CREATE TABLE IF NOT EXISTS mail_rules (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                match_from TEXT NOT NULL DEFAULT '',
+                match_to TEXT NOT NULL DEFAULT '',
+                match_subject TEXT NOT NULL DEFAULT '',
+                match_body TEXT NOT NULL DEFAULT '',
+                only_with_attachments INTEGER NOT NULL DEFAULT 0,
+                action_move_folder TEXT,
+                action_mark_read INTEGER NOT NULL DEFAULT 0,
+                action_star INTEGER NOT NULL DEFAULT 0,
+                action_mark_spam INTEGER NOT NULL DEFAULT 0,
+                action_delete INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )"#,
+        ];
+        for sql in alters {
+            let _ = conn.exec_batch(sql);
+        }
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1",
+            &[key.into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some(r.get_text(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            &[key.into(), value.into()],
+        )?;
+        Ok(())
+    }
+
+    /// Return all IMAP UIDs in `folder_id` that already have a downloaded full body in SQLCipher.
+    pub fn list_folder_uids_with_body(
+        &self,
+        folder_id: &str,
+    ) -> Result<std::collections::HashSet<u32>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT imap_uid FROM messages WHERE folder_id = ?1 AND length(trim(body_text)) > 0",
+            &[folder_id.into()],
+        )?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for r in rows {
+            out.insert(r.get_i64(0)? as u32);
+        }
+        Ok(out)
+    }
+
+    /// Return all IMAP UIDs already cached (header or full body) in `folder_id` for fast incremental sync.
+    pub fn list_folder_all_uids(
+        &self,
+        folder_id: &str,
+    ) -> Result<std::collections::HashSet<u32>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT imap_uid FROM messages WHERE folder_id = ?1",
+            &[folder_id.into()],
+        )?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for r in rows {
+            out.insert(r.get_i64(0)? as u32);
+        }
+        Ok(out)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Look up an existing account ID by case-insensitive email address so re-authenticating
+    /// or upgrading an existing account to OAuth2 updates it cleanly instead of failing UNIQUE(email).
+    pub fn find_account_id_by_email(&self, email: &str) -> Result<Option<String>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT id FROM accounts WHERE lower(email) = lower(?1) LIMIT 1",
+            &[email.trim().into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some(r.get_text(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_account(
+        &self,
+        acc: &AccountRecord,
+        secrets: AccountSecretsInput<'_>,
+    ) -> Result<(), StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let seal_opt = |suffix: &str, val: Option<&str>| -> Result<Option<String>, StorageError> {
+            match val {
+                Some(v) if !v.is_empty() => Ok(Some(core_crypto::seal_secret(
+                    &self.master_key,
+                    &format!("acc:{}:{suffix}", acc.id),
+                    v,
+                )?)),
+                _ => Ok(None),
+            }
+        };
+
+        let sealed_pw = seal_opt("pw", secrets.password)?;
+        let sealed_api = seal_opt("mailcow_api", secrets.mailcow_api_key)?;
+        let sealed_client_secret = seal_opt("oauth_client_secret", secrets.oauth_client_secret)?;
+        let sealed_access = seal_opt("oauth_access", secrets.oauth_access_token)?;
+        let sealed_refresh = seal_opt("oauth_refresh", secrets.oauth_refresh_token)?;
+
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO accounts (
+                id, display_name, email, account_kind, auth_method,
+                imap_host, imap_port, imap_tls_mode,
+                smtp_host, smtp_port, smtp_tls_mode,
+                username, sealed_password,
+                oauth_provider, oauth_auth_url, oauth_token_url, oauth_userinfo_url,
+                oauth_client_id, sealed_oauth_client_secret, oauth_scopes, oauth_sasl_mechanism,
+                sealed_oauth_access, sealed_oauth_refresh, oauth_expires_at,
+                mailcow_base_url, sealed_mailcow_api_key,
+                sieve_host, sieve_port, caldav_url, carddav_url,
+                pinned_spki_sha256, trusted_authserv_id, created_at, updated_at
+            ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
+                ?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,
+                ?25,?26,?27,?28,?29,?30,?31,?32,?33,?34
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                display_name=excluded.display_name,
+                account_kind=excluded.account_kind,
+                auth_method=excluded.auth_method,
+                imap_host=excluded.imap_host,
+                imap_port=excluded.imap_port,
+                imap_tls_mode=excluded.imap_tls_mode,
+                smtp_host=excluded.smtp_host,
+                smtp_port=excluded.smtp_port,
+                smtp_tls_mode=excluded.smtp_tls_mode,
+                username=excluded.username,
+                sealed_password=CASE
+                    WHEN excluded.auth_method = 'oauth2' THEN excluded.sealed_password
+                    ELSE COALESCE(excluded.sealed_password, accounts.sealed_password)
+                END,
+                oauth_provider=excluded.oauth_provider,
+                oauth_auth_url=excluded.oauth_auth_url,
+                oauth_token_url=excluded.oauth_token_url,
+                oauth_userinfo_url=excluded.oauth_userinfo_url,
+                oauth_client_id=excluded.oauth_client_id,
+                sealed_oauth_client_secret=COALESCE(excluded.sealed_oauth_client_secret, accounts.sealed_oauth_client_secret),
+                oauth_scopes=excluded.oauth_scopes,
+                oauth_sasl_mechanism=excluded.oauth_sasl_mechanism,
+                sealed_oauth_access=COALESCE(excluded.sealed_oauth_access, accounts.sealed_oauth_access),
+                sealed_oauth_refresh=COALESCE(excluded.sealed_oauth_refresh, accounts.sealed_oauth_refresh),
+                oauth_expires_at=COALESCE(excluded.oauth_expires_at, accounts.oauth_expires_at),
+                mailcow_base_url=excluded.mailcow_base_url,
+                sealed_mailcow_api_key=COALESCE(excluded.sealed_mailcow_api_key, accounts.sealed_mailcow_api_key),
+                sieve_host=excluded.sieve_host,
+                sieve_port=excluded.sieve_port,
+                caldav_url=excluded.caldav_url,
+                carddav_url=excluded.carddav_url,
+                pinned_spki_sha256=excluded.pinned_spki_sha256,
+                trusted_authserv_id=excluded.trusted_authserv_id,
+                updated_at=excluded.updated_at"#,
+            &[
+                acc.id.clone().into(),
+                acc.display_name.clone().into(),
+                acc.email.clone().into(),
+                acc.account_kind.clone().into(),
+                acc.auth_method.clone().into(),
+                acc.imap_host.clone().into(),
+                (acc.imap_port as i64).into(),
+                acc.imap_tls_mode.clone().into(),
+                acc.smtp_host.clone().into(),
+                (acc.smtp_port as i64).into(),
+                acc.smtp_tls_mode.clone().into(),
+                acc.username.clone().into(),
+                sealed_pw.into(),
+                acc.oauth_provider.clone().into(),
+                acc.oauth_auth_url.clone().into(),
+                acc.oauth_token_url.clone().into(),
+                acc.oauth_userinfo_url.clone().into(),
+                acc.oauth_client_id.clone().into(),
+                sealed_client_secret.into(),
+                acc.oauth_scopes.clone().into(),
+                acc.oauth_sasl_mechanism.clone().into(),
+                sealed_access.into(),
+                sealed_refresh.into(),
+                acc.oauth_expires_at.into(),
+                acc.mailcow_base_url.clone().into(),
+                sealed_api.into(),
+                acc.sieve_host.clone().into(),
+                acc.sieve_port.map(|p| p as i64).into(),
+                acc.caldav_url.clone().into(),
+                acc.carddav_url.clone().into(),
+                acc.pinned_spki_sha256.clone().into(),
+                acc.trusted_authserv_id.clone().into(),
+                now.into(),
+                now.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_oauth_tokens(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        rotated_refresh_token: Option<&str>,
+        expires_at_unix: i64,
+    ) -> Result<(), StorageError> {
+        let sealed_access = core_crypto::seal_secret(
+            &self.master_key,
+            &format!("acc:{account_id}:oauth_access"),
+            access_token,
+        )?;
+        let sealed_refresh = match rotated_refresh_token {
+            Some(rt) if !rt.is_empty() => Some(core_crypto::seal_secret(
+                &self.master_key,
+                &format!("acc:{account_id}:oauth_refresh"),
+                rt,
+            )?),
+            _ => None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"UPDATE accounts
+               SET sealed_oauth_access = ?1,
+                   sealed_oauth_refresh = COALESCE(?2, sealed_oauth_refresh),
+                   oauth_expires_at = ?3,
+                   updated_at = ?4
+               WHERE id = ?5"#,
+            &[
+                sealed_access.into(),
+                sealed_refresh.into(),
+                expires_at_unix.into(),
+                now.into(),
+                account_id.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, display_name, email, account_kind, auth_method,
+                      imap_host, imap_port, imap_tls_mode,
+                      smtp_host, smtp_port, smtp_tls_mode,
+                      username, oauth_provider, oauth_auth_url, oauth_token_url,
+                      oauth_userinfo_url, oauth_client_id, oauth_scopes,
+                      oauth_sasl_mechanism, oauth_expires_at,
+                      mailcow_base_url, sieve_host, sieve_port,
+                      caldav_url, carddav_url, pinned_spki_sha256,
+                      trusted_authserv_id,
+                      (sealed_mailcow_api_key IS NOT NULL),
+                      (sealed_oauth_access IS NOT NULL OR sealed_oauth_refresh IS NOT NULL)
+               FROM accounts ORDER BY created_at ASC"#,
+            &[],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(AccountRecord {
+                id: r.get_text(0)?,
+                display_name: r.get_text(1)?,
+                email: r.get_text(2)?,
+                account_kind: r.get_text(3)?,
+                auth_method: r.get_text(4)?,
+                imap_host: r.get_text(5)?,
+                imap_port: r.get_i64(6)? as u16,
+                imap_tls_mode: r.get_text(7)?,
+                smtp_host: r.get_text(8)?,
+                smtp_port: r.get_i64(9)? as u16,
+                smtp_tls_mode: r.get_text(10)?,
+                username: r.get_text(11)?,
+                oauth_provider: r.get_opt_text(12)?,
+                oauth_auth_url: r.get_opt_text(13)?,
+                oauth_token_url: r.get_opt_text(14)?,
+                oauth_userinfo_url: r.get_opt_text(15)?,
+                oauth_client_id: r.get_opt_text(16)?,
+                oauth_scopes: r.get_opt_text(17)?,
+                oauth_sasl_mechanism: r.get_text(18)?,
+                oauth_expires_at: r.get_opt_i64(19)?,
+                mailcow_base_url: r.get_opt_text(20)?,
+                sieve_host: r.get_opt_text(21)?,
+                sieve_port: r.get_opt_i64(22)?.map(|v| v as u16),
+                caldav_url: r.get_opt_text(23)?,
+                carddav_url: r.get_opt_text(24)?,
+                pinned_spki_sha256: r.get_opt_text(25)?,
+                trusted_authserv_id: r.get_opt_text(26)?,
+                has_mailcow_api_key: r.get_bool(27)?,
+                has_oauth_tokens: r.get_bool(28)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_account_password(&self, account_id: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT sealed_password FROM accounts WHERE id = ?1",
+            &[account_id.into()],
+        )?;
+        if let Some(row) = rows.first() {
+            if let Some(sealed) = row.get_opt_text(0)? {
+                return Ok(Some(core_crypto::unseal_secret(
+                    &self.master_key,
+                    &format!("acc:{account_id}:pw"),
+                    &sealed,
+                )?));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn get_oauth_credentials(&self, account_id: &str) -> Result<StoredOAuthCredentials, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT sealed_oauth_access, sealed_oauth_refresh, sealed_oauth_client_secret, oauth_expires_at FROM accounts WHERE id = ?1",
+            &[account_id.into()],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(StoredOAuthCredentials {
+                access_token: None,
+                refresh_token: None,
+                client_secret: None,
+                expires_at: None,
+            });
+        };
+        let unseal = |col: usize, suffix: &str| -> Result<Option<Zeroizing<String>>, StorageError> {
+            match row.get_opt_text(col)? {
+                Some(s) => Ok(Some(core_crypto::unseal_secret(
+                    &self.master_key,
+                    &format!("acc:{account_id}:{suffix}"),
+                    &s,
+                )?)),
+                None => Ok(None),
+            }
+        };
+        Ok(StoredOAuthCredentials {
+            access_token: unseal(0, "oauth_access")?,
+            refresh_token: unseal(1, "oauth_refresh")?,
+            client_secret: unseal(2, "oauth_client_secret")?,
+            expires_at: row.get_opt_i64(3)?,
+        })
+    }
+
+    pub fn get_mailcow_api_key(&self, account_id: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT sealed_mailcow_api_key FROM accounts WHERE id = ?1",
+            &[account_id.into()],
+        )?;
+        if let Some(row) = rows.first() {
+            if let Some(sealed) = row.get_opt_text(0)? {
+                return Ok(Some(core_crypto::unseal_secret(
+                    &self.master_key,
+                    &format!("acc:{account_id}:mailcow_api"),
+                    &sealed,
+                )?));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_folder(
+        &self,
+        id: &str,
+        account_id: &str,
+        imap_name: &str,
+        display_name: &str,
+        role: &str,
+        unread: i64,
+        total: i64,
+    ) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO folders (id, account_id, imap_name, display_name, role, unread_count, total_count)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+               ON CONFLICT(account_id, imap_name) DO UPDATE SET
+                   display_name=excluded.display_name,
+                   role=excluded.role,
+                   unread_count=excluded.unread_count,
+                   total_count=excluded.total_count"#,
+            &[
+                id.into(),
+                account_id.into(),
+                imap_name.into(),
+                display_name.into(),
+                role.into(),
+                unread.into(),
+                total.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self, account_id: &str) -> Result<Vec<FolderRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, imap_name, display_name, role, unread_count, total_count
+               FROM folders
+               WHERE account_id = ?1
+               ORDER BY CASE role
+                   WHEN 'inbox' THEN 0
+                   WHEN 'sent' THEN 1
+                   WHEN 'drafts' THEN 2
+                   WHEN 'archive' THEN 3
+                   WHEN 'junk' THEN 4
+                   WHEN 'trash' THEN 5
+                   ELSE 6
+               END, display_name ASC"#,
+            &[account_id.into()],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(FolderRow {
+                id: r.get_text(0)?,
+                account_id: r.get_text(1)?,
+                imap_name: r.get_text(2)?,
+                display_name: r.get_text(3)?,
+                role: r.get_text(4)?,
+                unread_count: r.get_i64(5)?,
+                total_count: r.get_i64(6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Look up `(account_id, imap_folder_name, imap_uid)` for on-demand full body download.
+    pub fn get_message_imap_locator(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String, u32)>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT m.account_id, f.imap_name, m.imap_uid
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               WHERE m.id = ?1 LIMIT 1"#,
+            &[message_id.into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.get_text(0)?,
+                r.get_text(1)?,
+                r.get_i64(2)? as u32,
+            )));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_message(
+        &self,
+        id: &str,
+        account_id: &str,
+        folder_id: &str,
+        imap_uid: u32,
+        subject: &str,
+        from_display: &str,
+        from_address: &str,
+        reply_to: Option<&str>,
+        to_json: &str,
+        cc_json: &str,
+        date_unix: i64,
+        snippet: &str,
+        body_text: &str,
+        safe_ast_json: &str,
+        raw_eml_blob_id: Option<&str>,
+        is_read: bool,
+        has_attachments: bool,
+        has_blocked_remote: bool,
+        tracker_count: i64,
+        threat_level: &str,
+        security_report_json: &str,
+        rspamd_score: Option<f64>,
+    ) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO messages (
+                id, account_id, folder_id, imap_uid, subject,
+                from_display, from_address, reply_to, to_json, cc_json,
+                date_unix, snippet, body_text, safe_ast_json, raw_eml_blob_id,
+                is_read, has_attachments, has_blocked_remote, tracker_count,
+                threat_level, security_report_json, rspamd_score
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+            ON CONFLICT(folder_id, imap_uid) DO UPDATE SET
+                subject=excluded.subject,
+                date_unix=CASE WHEN excluded.date_unix > 0 THEN excluded.date_unix ELSE messages.date_unix END,
+                snippet=CASE WHEN length(excluded.snippet) > 0 THEN excluded.snippet ELSE messages.snippet END,
+                body_text=CASE WHEN length(excluded.body_text) > 0 THEN excluded.body_text ELSE messages.body_text END,
+                safe_ast_json=CASE WHEN length(excluded.body_text) > 0 THEN excluded.safe_ast_json ELSE messages.safe_ast_json END,
+                raw_eml_blob_id=COALESCE(excluded.raw_eml_blob_id, messages.raw_eml_blob_id),
+                is_read=excluded.is_read,
+                has_attachments=CASE WHEN length(excluded.body_text) > 0 THEN excluded.has_attachments ELSE messages.has_attachments END,
+                has_blocked_remote=CASE WHEN length(excluded.body_text) > 0 THEN excluded.has_blocked_remote ELSE messages.has_blocked_remote END,
+                tracker_count=CASE WHEN length(excluded.body_text) > 0 THEN excluded.tracker_count ELSE messages.tracker_count END,
+                threat_level=CASE WHEN length(excluded.body_text) > 0 THEN excluded.threat_level ELSE messages.threat_level END,
+                security_report_json=CASE WHEN length(excluded.body_text) > 0 THEN excluded.security_report_json ELSE messages.security_report_json END,
+                rspamd_score=COALESCE(excluded.rspamd_score, messages.rspamd_score)"#,
+            &[
+                id.into(),
+                account_id.into(),
+                folder_id.into(),
+                (imap_uid as i64).into(),
+                subject.into(),
+                from_display.into(),
+                from_address.into(),
+                reply_to.map(|s| s.to_owned()).into(),
+                to_json.into(),
+                cc_json.into(),
+                date_unix.into(),
+                snippet.into(),
+                body_text.into(),
+                safe_ast_json.into(),
+                raw_eml_blob_id.map(|s| s.to_owned()).into(),
+                is_read.into(),
+                has_attachments.into(),
+                has_blocked_remote.into(),
+                tracker_count.into(),
+                threat_level.into(),
+                security_report_json.into(),
+                rspamd_score.into(),
+            ],
+        )?;
+        db.execute("DELETE FROM messages_fts WHERE message_id = ?1", &[id.into()])?;
+        db.execute(
+            "INSERT INTO messages_fts (message_id, subject, from_display, from_address, body_text) VALUES (?1,?2,?3,?4,?5)",
+            &[
+                id.into(),
+                subject.into(),
+                from_display.into(),
+                from_address.into(),
+                body_text.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageSummaryRow>, StorageError> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter_map(|tok| {
+                let cleaned = tok.replace('"', "");
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(format!("\"{cleaned}\"*"))
+                }
+            })
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = tokens.join(" ");
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.subject,
+                      m.from_display, m.from_address, m.date_unix, m.snippet,
+                      m.is_read, m.is_starred, m.has_attachments, m.threat_level,
+                      m.rspamd_score, m.e2ee_status
+               FROM messages_fts f
+               JOIN messages m ON m.id = f.message_id
+               WHERE messages_fts MATCH ?1
+               ORDER BY m.date_unix DESC
+               LIMIT ?2"#,
+            &[fts_query.into(), (limit as i64).into()],
+        )?;
+        Self::rows_to_summaries(rows)
+    }
+
+    pub fn list_folder_messages(
+        &self,
+        folder_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageSummaryRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, folder_id, imap_uid, subject,
+                      from_display, from_address, date_unix, snippet,
+                      is_read, is_starred, has_attachments, threat_level,
+                      rspamd_score, e2ee_status
+               FROM messages
+               WHERE folder_id = ?1
+               ORDER BY date_unix DESC
+               LIMIT ?2"#,
+            &[folder_id.into(), (limit as i64).into()],
+        )?;
+        Self::rows_to_summaries(rows)
+    }
+
+    fn rows_to_summaries(rows: Vec<sqlcipher::SqlRow>) -> Result<Vec<MessageSummaryRow>, StorageError> {
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(MessageSummaryRow {
+                id: r.get_text(0)?,
+                account_id: r.get_text(1)?,
+                folder_id: r.get_text(2)?,
+                imap_uid: r.get_i64(3)? as u32,
+                subject: r.get_text(4)?,
+                from_display: r.get_text(5)?,
+                from_address: r.get_text(6)?,
+                date_unix: r.get_i64(7)?,
+                snippet: r.get_text(8)?,
+                is_read: r.get_bool(9)?,
+                is_starred: r.get_bool(10)?,
+                has_attachments: r.get_bool(11)?,
+                threat_level: r.get_text(12)?,
+                rspamd_score: match r.get_f64(13) {
+                    Ok(v) => Some(v),
+                    Err(_) => None,
+                },
+                e2ee_status: r.get_text(14)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn store_quarantine_blob(
+        &self,
+        purpose: &str,
+        bytes: &[u8],
+    ) -> Result<StoredBlobMeta, StorageError> {
+        Ok(self.vault.store(&self.master_key, purpose, bytes)?)
+    }
+
+    pub fn read_quarantine_blob(
+        &self,
+        blob_id: &str,
+        purpose: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        Ok(self.vault.read(&self.master_key, blob_id, purpose)?)
+    }
+
+    pub fn is_known_contact(&self, email: &str) -> Result<bool, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1) LIMIT 1",
+            &[email.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    pub fn add_trusted_contact(&self, email: &str, display_name: Option<&str>, source: &str) -> Result<(), StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO trusted_contacts (email, display_name, first_seen_at, source)
+               VALUES (lower(?1), ?2, ?3, ?4)
+               ON CONFLICT(email) DO UPDATE SET display_name=COALESCE(excluded.display_name, trusted_contacts.display_name)"#,
+            &[
+                email.into(),
+                display_name.map(|s| s.to_owned()).into(),
+                now.into(),
+                source.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_message_detail(&self, message_id: &str) -> Result<Option<(String, String, String, String, String)>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT subject, from_address, body_text, safe_ast_json, security_report_json FROM messages WHERE id = ?1",
+            &[SqlValue::Text(message_id.to_owned())],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.get_text(0)?,
+                r.get_text(1)?,
+                r.get_text(2)?,
+                r.get_text(3)?,
+                r.get_text(4)?,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub fn get_message_full_detail(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<MessageFullDetailRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, folder_id, imap_uid, subject, from_display, from_address,
+                      reply_to, to_json, cc_json, body_text, safe_ast_json, security_report_json,
+                      raw_eml_blob_id, is_read, is_starred
+               FROM messages WHERE id = ?1 LIMIT 1"#,
+            &[message_id.into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some(MessageFullDetailRow {
+                id: r.get_text(0)?,
+                account_id: r.get_text(1)?,
+                folder_id: r.get_text(2)?,
+                imap_uid: r.get_i64(3)? as u32,
+                subject: r.get_text(4)?,
+                from_display: r.get_text(5)?,
+                from_address: r.get_text(6)?,
+                reply_to: r.get_opt_text(7)?,
+                to_json: r.get_text(8)?,
+                cc_json: r.get_text(9)?,
+                body_text: r.get_text(10)?,
+                safe_ast_json: r.get_text(11)?,
+                security_report_json: r.get_text(12)?,
+                raw_eml_blob_id: r.get_opt_text(13)?,
+                is_read: r.get_bool(14)?,
+                is_starred: r.get_bool(15)?,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn is_sender_remote_images_allowed(&self, email: &str) -> Result<bool, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1) AND trust_level = 'allow_remote_images' LIMIT 1",
+            &[email.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    pub fn set_sender_remote_images_allowed(
+        &self,
+        email: &str,
+        allow: bool,
+    ) -> Result<(), StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let level = if allow { "allow_remote_images" } else { "known" };
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO trusted_contacts (email, display_name, trust_level, first_seen_at, source)
+               VALUES (lower(?1), NULL, ?2, ?3, 'manual')
+               ON CONFLICT(email) DO UPDATE SET trust_level = excluded.trust_level"#,
+            &[email.into(), level.into(), now.into()],
+        )?;
+        Ok(())
+    }
+
+    /// Repair cached messages whose stored `date_unix` is missing (`<= 0`) or >24h ahead
+    /// of the authoritative IMAP `INTERNALDATE` (fixes dateless automated emails that were
+    /// stamped with `Utc::now()` in earlier versions, as well as future-dated spam).
+    pub fn repair_folder_dates_from_internal_dates(
+        &self,
+        folder_id: &str,
+        uid_dates: &[(u32, i64)],
+    ) -> Result<u32, StorageError> {
+        if uid_dates.is_empty() {
+            return Ok(0);
+        }
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let mut updated = 0u32;
+        let res = (|| -> Result<(), StorageError> {
+            for &(uid, internal_ts) in uid_dates {
+                if internal_ts <= 0 {
+                    continue;
+                }
+                let changed = db.execute(
+                    r#"UPDATE messages
+                       SET date_unix = ?1
+                       WHERE folder_id = ?2
+                         AND imap_uid = ?3
+                         AND (date_unix <= 0 OR date_unix > ?4)"#,
+                    &[
+                        internal_ts.into(),
+                        folder_id.into(),
+                        (uid as i64).into(),
+                        (internal_ts + 86_400).into(),
+                    ],
+                )?;
+                updated += changed as u32;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(updated)
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn update_local_message_flags(
+        &self,
+        message_ids: &[String],
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        for id in message_ids {
+            if let Some(r) = is_read {
+                db.execute(
+                    "UPDATE messages SET is_read = ?1 WHERE id = ?2",
+                    &[(if r { 1i64 } else { 0i64 }).into(), id.as_str().into()],
+                )?;
+            }
+            if let Some(s) = is_starred {
+                db.execute(
+                    "UPDATE messages SET is_starred = ?1 WHERE id = ?2",
+                    &[(if s { 1i64 } else { 0i64 }).into(), id.as_str().into()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_local_messages(&self, message_ids: &[String]) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        for id in message_ids {
+            db.execute("DELETE FROM messages_fts WHERE message_id = ?1", &[id.as_str().into()])?;
+            db.execute("DELETE FROM messages WHERE id = ?1", &[id.as_str().into()])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_mail_rules(&self, account_id: &str) -> Result<Vec<MailRuleRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, name, enabled, match_from, match_to, match_subject,
+                      match_body, only_with_attachments, action_move_folder, action_mark_read,
+                      action_star, action_mark_spam, action_delete, priority
+               FROM mail_rules
+               WHERE account_id = ?1
+               ORDER BY priority ASC, created_at ASC"#,
+            &[account_id.into()],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(MailRuleRow {
+                id: r.get_text(0)?,
+                account_id: r.get_text(1)?,
+                name: r.get_text(2)?,
+                enabled: r.get_bool(3)?,
+                match_from: r.get_text(4)?,
+                match_to: r.get_text(5)?,
+                match_subject: r.get_text(6)?,
+                match_body: r.get_text(7)?,
+                only_with_attachments: r.get_bool(8)?,
+                action_move_folder: r.get_opt_text(9)?,
+                action_mark_read: r.get_bool(10)?,
+                action_star: r.get_bool(11)?,
+                action_mark_spam: r.get_bool(12)?,
+                action_delete: r.get_bool(13)?,
+                priority: r.get_i64(14)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_mail_rule(&self, rule: &MailRuleRow) -> Result<(), StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            r#"INSERT INTO mail_rules (
+                id, account_id, name, enabled, match_from, match_to, match_subject,
+                match_body, only_with_attachments, action_move_folder, action_mark_read,
+                action_star, action_mark_spam, action_delete, priority, created_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+            ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                enabled=excluded.enabled,
+                match_from=excluded.match_from,
+                match_to=excluded.match_to,
+                match_subject=excluded.match_subject,
+                match_body=excluded.match_body,
+                only_with_attachments=excluded.only_with_attachments,
+                action_move_folder=excluded.action_move_folder,
+                action_mark_read=excluded.action_mark_read,
+                action_star=excluded.action_star,
+                action_mark_spam=excluded.action_mark_spam,
+                action_delete=excluded.action_delete,
+                priority=excluded.priority"#,
+            &[
+                rule.id.as_str().into(),
+                rule.account_id.as_str().into(),
+                rule.name.as_str().into(),
+                (if rule.enabled { 1i64 } else { 0i64 }).into(),
+                rule.match_from.as_str().into(),
+                rule.match_to.as_str().into(),
+                rule.match_subject.as_str().into(),
+                rule.match_body.as_str().into(),
+                (if rule.only_with_attachments { 1i64 } else { 0i64 }).into(),
+                rule.action_move_folder.clone().into(),
+                (if rule.action_mark_read { 1i64 } else { 0i64 }).into(),
+                (if rule.action_star { 1i64 } else { 0i64 }).into(),
+                (if rule.action_mark_spam { 1i64 } else { 0i64 }).into(),
+                (if rule.action_delete { 1i64 } else { 0i64 }).into(),
+                rule.priority.into(),
+                now.into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mail_rule(&self, rule_id: &str) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute("DELETE FROM mail_rules WHERE id = ?1", &[rule_id.into()])?;
+        Ok(())
+    }
+
+    pub fn list_rule_candidates_in_folder(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<RuleCandidateRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, imap_uid, from_display, from_address, to_json, cc_json,
+                      subject, body_text, snippet, has_attachments
+               FROM messages
+               WHERE folder_id = ?1
+               ORDER BY date_unix DESC"#,
+            &[folder_id.into()],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(RuleCandidateRow {
+                id: r.get_text(0)?,
+                imap_uid: r.get_i64(1)? as u32,
+                from_display: r.get_text(2)?,
+                from_address: r.get_text(3)?,
+                to_json: r.get_text(4)?,
+                cc_json: r.get_text(5)?,
+                subject: r.get_text(6)?,
+                body_text: r.get_text(7)?,
+                snippet: r.get_text(8)?,
+                has_attachments: r.get_bool(9)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlcipher_zero_plaintext_and_fts5_search() {
+        let dir = std::env::temp_dir().join(format!("mailmaster_test_{}", uuid::Uuid::new_v4()));
+        let mk = MasterKey::generate();
+        let secret_phrase = "SUPER_SECRET_CANARY_991122";
+
+        {
+            let store = EncryptedStore::open(&dir, mk.clone()).expect("open encrypted store");
+            let acc = AccountRecord {
+                id: "acc-1".into(),
+                display_name: "Test User".into(),
+                email: "user@example.com".into(),
+                account_kind: "oauth_google".into(),
+                auth_method: "oauth2".into(),
+                imap_host: "imap.gmail.com".into(),
+                imap_port: 993,
+                imap_tls_mode: "implicit_tls".into(),
+                smtp_host: "smtp.gmail.com".into(),
+                smtp_port: 465,
+                smtp_tls_mode: "implicit_tls".into(),
+                username: "user@example.com".into(),
+                oauth_provider: Some("google".into()),
+                oauth_auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                oauth_token_url: Some("https://oauth2.googleapis.com/token".into()),
+                oauth_userinfo_url: Some("https://openidconnect.googleapis.com/v1/userinfo".into()),
+                oauth_client_id: Some("client-123".into()),
+                oauth_scopes: Some("https://mail.google.com/".into()),
+                oauth_sasl_mechanism: "xoauth2".into(),
+                oauth_expires_at: Some(1_900_000_000),
+                mailcow_base_url: None,
+                sieve_host: None,
+                sieve_port: None,
+                caldav_url: None,
+                carddav_url: None,
+                pinned_spki_sha256: None,
+                trusted_authserv_id: Some("imap.gmail.com".into()),
+                has_mailcow_api_key: false,
+                has_oauth_tokens: true,
+            };
+            store
+                .upsert_account(
+                    &acc,
+                    AccountSecretsInput {
+                        oauth_access_token: Some("ya29.access_secret_token"),
+                        oauth_refresh_token: Some("1//refresh_secret_token"),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert acc");
+
+            let creds = store.get_oauth_credentials("acc-1").expect("oauth creds");
+            assert_eq!(creds.access_token.unwrap().as_str(), "ya29.access_secret_token");
+            assert_eq!(creds.refresh_token.unwrap().as_str(), "1//refresh_secret_token");
+
+            store.upsert_folder("f-inbox", "acc-1", "INBOX", "Inbox", "inbox", 1, 1).expect("folder");
+            store
+                .upsert_message(
+                    "m-1",
+                    "acc-1",
+                    "f-inbox",
+                    101,
+                    "Confidential Encrypted Subject",
+                    "Security Bot",
+                    "sec@example.com",
+                    None,
+                    "[\"user@example.com\"]",
+                    "[]",
+                    1_796_150_000,
+                    secret_phrase,
+                    secret_phrase,
+                    "[]",
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    "safe",
+                    "{}",
+                    Some(-1.2),
+                )
+                .expect("upsert msg");
+
+            let hits = store.search_messages("CANARY", 10).expect("fts5 search");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "m-1");
+        }
+
+        // Verify raw SQLite bytes on disk contain ZERO plaintext or OAuth tokens!
+        let raw_db = std::fs::read(dir.join("mailmaster.sqlcipher.db")).expect("read raw db");
+        assert!(!raw_db.windows(secret_phrase.len()).any(|w| w == secret_phrase.as_bytes()));
+        assert!(!raw_db.windows(b"ya29.access".len()).any(|w| w == b"ya29.access"));
+        assert!(!raw_db.starts_with(b"SQLite format 3\0"));
+
+        let wrong_key = MasterKey::generate();
+        assert!(EncryptedStore::open(&dir, wrong_key).is_err());
+
+        let reopened = EncryptedStore::open(&dir, mk).expect("reopen");
+        let list = reopened.list_accounts().expect("list");
+        assert_eq!(list.len(), 1);
+        assert!(list[0].has_oauth_tokens);
+
+        // Regression test for SQLCipher error 19: re-authenticating same email (different case)
+        // must reuse existing account ID and update cleanly without UNIQUE constraint failure.
+        let found_id = reopened
+            .find_account_id_by_email("USER@Example.com")
+            .expect("find")
+            .expect("existing id");
+        assert_eq!(found_id, "acc-1");
+
+        let mut updated = list[0].clone();
+        updated.id = found_id;
+        updated.display_name = "Updated User".into();
+        updated.auth_method = "oauth2".into();
+        reopened
+            .upsert_account(
+                &updated,
+                AccountSecretsInput {
+                    oauth_access_token: Some("ya29.rotated_token"),
+                    oauth_refresh_token: Some("1//rotated_refresh"),
+                    ..Default::default()
+                },
+            )
+            .expect("re-auth upsert must succeed without SQLITE_CONSTRAINT");
+        assert_eq!(reopened.list_accounts().expect("list2").len(), 1);
+        assert_eq!(
+            reopened.get_oauth_credentials("acc-1").expect("creds2").access_token.unwrap().as_str(),
+            "ya29.rotated_token"
+        );
+
+        // Mail rules CRUD & matching + remote image trust
+        assert!(!reopened.is_sender_remote_images_allowed("alice@example.com").expect("check img"));
+        reopened
+            .set_sender_remote_images_allowed("alice@example.com", true)
+            .expect("allow img");
+        assert!(reopened.is_sender_remote_images_allowed("ALICE@example.com").expect("check img2"));
+
+        let rule = MailRuleRow {
+            id: "rule-1".into(),
+            account_id: "acc-1".into(),
+            name: "Move Security Alerts".into(),
+            enabled: true,
+            match_from: "sec@example.com".into(),
+            match_to: "".into(),
+            match_subject: "confidential".into(),
+            match_body: "".into(),
+            only_with_attachments: false,
+            action_move_folder: Some("Archive".into()),
+            action_mark_read: true,
+            action_star: false,
+            action_mark_spam: false,
+            action_delete: false,
+            priority: 0,
+        };
+        reopened.upsert_mail_rule(&rule).expect("upsert rule");
+        let rules = reopened.list_mail_rules("acc-1").expect("list rules");
+        assert_eq!(rules.len(), 1);
+        let candidates = reopened
+            .list_rule_candidates_in_folder("f-inbox")
+            .expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert!(rules[0].matches(&candidates[0]));
+
+        // Verify INTERNALDATE repair fixes old emails mistakenly stamped far ahead of INTERNALDATE
+        let repaired = reopened
+            .repair_folder_dates_from_internal_dates("f-inbox", &[(101, 1_788_346_812)])
+            .expect("repair dates");
+        assert_eq!(repaired, 1);
+        let after = reopened.list_folder_messages("f-inbox", 10).expect("list after");
+        assert_eq!(after[0].date_unix, 1_788_346_812);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

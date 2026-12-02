@@ -1,0 +1,7 @@
+{
+  "_comment": "Copy to signing.json (gitignored) for LOCAL signed Windows builds via scripts/build_windows_release.ps1, which signs using your `az login` identity. These are Azure Artifact Signing identifiers (not credentials).",
+  "endpoint": "https://eus.codesigning.azure.net/",
+  "account": "Xtremission-LLC",
+  "profile": "Xtremission-LLC",
+  "timestamp_url": "http://timestamp.acs.microsoft.com"
+}

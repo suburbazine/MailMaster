@@ -1,0 +1,523 @@
+name: MailMaster Signed Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and sign (e.g. v0.1.6)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Release gate: fail immediately if CHANGELOG.md is missing this tag's section
+  # or if the tag version disagrees with pubspec.yaml / Cargo.toml / Runner.rc.
+  changelog:
+    name: Changelog & Version Gate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      section: ${{ steps.extract.outputs.section }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate tag matches repo version manifests
+        id: meta
+        env:
+          REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${REF#v}"
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::Tag '$REF' does not look like vX.Y.Z"; exit 1 ;;
+          esac
+
+          pubspec_full=$(awk -F': ' '/^version:/{print $2; exit}' app/pubspec.yaml | tr -d '[:space:]')
+          pubspec_ver="${pubspec_full%%+*}"
+          rust_ver=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' rust/Cargo.toml)
+          rc_ver=$(awk -F'"' '/#define VERSION_AS_STRING "/{print $2; exit}' app/windows/runner/Runner.rc)
+
+          echo "tag=$REF  pubspec=$pubspec_ver  rust=$rust_ver  Runner.rc=$rc_ver"
+          [ "$version" = "$pubspec_ver" ] || { echo "::error::Tag $version != app/pubspec.yaml ($pubspec_ver)"; exit 1; }
+          [ "$version" = "$rust_ver" ] || { echo "::error::Tag $version != rust/Cargo.toml ($rust_ver)"; exit 1; }
+          [ "$version" = "$rc_ver" ] || { echo "::error::Tag $version != Runner.rc ($rc_ver)"; exit 1; }
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Extract changelog section
+        id: extract
+        env:
+          REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          section=$(bash scripts/changelog-section.sh "$REF")
+          echo "$section"
+          {
+            echo "section<<CHANGELOG_EOF"
+            echo "$section"
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  # Gate the release on full Rust + Flutter tests before signing anything.
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: [changelog]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --workspace --locked
+      - name: Flutter analyze & tests
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  build-windows:
+    name: Build Windows x64
+    needs: [changelog, verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build Rust core-ffi release DLL
+        working-directory: rust
+        run: cargo build --release --locked -p core-ffi
+      - name: Build Flutter Windows release
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build windows --release
+      - name: Verify built binaries exist
+        shell: pwsh
+        run: |
+          if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster.exe)) { throw "mailmaster.exe missing" }
+          if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster_core.dll)) { throw "mailmaster_core.dll missing" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64
+          path: app/build/windows/x64/runner/Release
+          if-no-files-found: error
+          retention-days: 1
+
+  # Windows Authenticode signing via Azure Artifact Signing using Entra ID OIDC
+  # federated credentials pinned to `environment: release`. Zero long-lived
+  # Azure credentials are stored in GitHub.
+  sign-windows:
+    name: Sign Windows x64 (Authenticode + Installer)
+    needs: [changelog, build-windows]
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows-x64
+          path: bundle
+
+      - name: Stage EXE and DLL for Authenticode signing
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force sign-exe, sign-dll, sign-setup, out | Out-Null
+          Copy-Item bundle\mailmaster.exe sign-exe\mailmaster.exe
+          Copy-Item bundle\mailmaster_core.dll sign-dll\mailmaster_core.dll
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign mailmaster.exe (Azure Artifact Signing)
+        uses: Azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-exe
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign mailmaster_core.dll (Azure Artifact Signing)
+        uses: Azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-dll
+          files-folder-filter: dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Authenticode signatures and assemble portable ZIP
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          foreach ($f in @("sign-exe\mailmaster.exe", "sign-dll\mailmaster_core.dll")) {
+            $sig = Get-AuthenticodeSignature $f
+            $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+            if ($sig.Status -ne 'Valid') { throw "Authenticode status for $f is $($sig.Status)" }
+            if (-not $sig.TimeStamperCertificate) { throw "Signature on $f is not timestamped" }
+            $who = $sig.SignerCertificate.Subject -replace '^CN=([^,]+).*','$1'
+            if ($who -ne 'Xtremission LLC') { throw "$f signed by '$who', expected 'Xtremission LLC'" }
+          }
+          Copy-Item -Force sign-exe\mailmaster.exe bundle\mailmaster.exe
+          Copy-Item -Force sign-dll\mailmaster_core.dll bundle\mailmaster_core.dll
+          Compress-Archive -Path bundle\* -DestinationPath "out\MailMaster-v${env:VER}-windows-x64.zip" -Force
+
+      - name: Package Velopack Windows Setup.exe
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          dotnet tool install -g vpk
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          New-Item -ItemType Directory -Force vpk-out | Out-Null
+          vpk pack `
+            --packId Xtremission.MailMaster `
+            --packVersion $env:VER `
+            --packDir bundle `
+            --mainExe mailmaster.exe `
+            --packTitle MailMaster `
+            --packAuthors "Xtremission LLC" `
+            --runtime win-x64 `
+            --icon app\windows\runner\resources\app_icon.ico `
+            --outputDir vpk-out
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed" }
+          Copy-Item -Force "vpk-out\Xtremission.MailMaster-win-Setup.exe" "sign-setup\MailMaster-v${env:VER}-windows-x64-Setup.exe"
+
+      - name: Sign Windows Setup.exe (Azure Artifact Signing)
+        uses: Azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-setup
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signed Setup.exe
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          $setup = "sign-setup\MailMaster-v${env:VER}-windows-x64-Setup.exe"
+          $sig = Get-AuthenticodeSignature $setup
+          $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "Setup.exe Authenticode status is $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw "Setup.exe signature is not timestamped" }
+          $who = $sig.SignerCertificate.Subject -replace '^CN=([^,]+).*','$1'
+          if ($who -ne 'Xtremission LLC') { throw "Setup.exe signed by '$who', expected 'Xtremission LLC'" }
+          Copy-Item -Force $setup "out\MailMaster-v${env:VER}-windows-x64-Setup.exe"
+          Get-ChildItem out | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-sign-android:
+    name: Build & Sign Android APK + AAB
+    needs: [changelog, verify]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: android-ndk
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Ensure Android NDK 28.2.13676358 is installed
+        run: |
+          set -euo pipefail
+          NDK_VER="28.2.13676358"
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VER}"
+          if [ ! -d "$NDK_DIR" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Decode Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::ANDROID_KEYSTORE_B64 secret is missing in 'release' environment"; exit 1; }
+          KEYSTORE_PATH="${RUNNER_TEMP}/mailmaster-release.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          if [ -n "$EXPECTED_SHA256" ]; then
+            ACTUAL_SHA256=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" \
+              | awk '/SHA256:/{print $2; exit}')
+            echo "Android signing cert SHA-256: $ACTUAL_SHA256"
+            if [ "${ACTUAL_SHA256^^}" != "${EXPECTED_SHA256^^}" ]; then
+              echo "::error::Android keystore SHA-256 mismatch! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
+              exit 1
+            fi
+          fi
+
+          cat > app/android/key.properties <<EOF
+          storeFile=${KEYSTORE_PATH}
+          storePassword=${STORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+          chmod 600 app/android/key.properties
+
+      - name: Build Rust Android shared libraries
+        working-directory: rust
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/android/app/src/main/jniLibs build --release --locked -p core-ffi
+
+      - name: Build signed Android release APK & AAB
+        working-directory: app
+        env:
+          MAILMASTER_REQUIRE_RELEASE_SIGNING: "true"
+        run: |
+          flutter pub get
+          flutter build apk --release
+          flutter build appbundle --release
+
+      - name: Verify APK signature and stage artifacts
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          APK_SRC="app/build/app/outputs/flutter-apk/app-release.apk"
+          AAB_SRC="app/build/app/outputs/bundle/release/app-release.aab"
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_SRC"
+
+          if [ -n "$EXPECTED_SHA256" ]; then
+            CLEAN_EXPECTED=$(printf '%s' "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            "$APKSIGNER" verify --print-certs "$APK_SRC" | grep -qi "$CLEAN_EXPECTED" || {
+              echo "::error::Signed APK certificate digest does not match ANDROID_SIGNING_CERT_SHA256"
+              exit 1
+            }
+          fi
+
+          cp "$APK_SRC" "out/MailMaster-v${VER}-android-release.apk"
+          cp "$AAB_SRC" "out/MailMaster-v${VER}-android-release.aab"
+          ls -lh out
+
+      - name: Clean up keystore files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/mailmaster-release.jks" app/android/key.properties
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-android
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux x64
+    needs: [changelog, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install Linux GTK deps
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libsecret-1-dev libjsoncpp-dev ninja-build clang pkg-config
+      - name: Build Rust core-ffi release library
+        working-directory: rust
+        run: cargo build --release --locked -p core-ffi
+      - name: Build Flutter Linux release
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build linux --release
+      - name: Package Linux tarball
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out "staging/MailMaster-v${VER}-linux-x64"
+          cp -r app/build/linux/x64/release/bundle/* "staging/MailMaster-v${VER}-linux-x64/"
+          test -f "staging/MailMaster-v${VER}-linux-x64/lib/libmailmaster_core.so"
+          tar -C staging -czf "out/MailMaster-v${VER}-linux-x64.tar.gz" "MailMaster-v${VER}-linux-x64"
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS arm64
+    needs: [changelog, verify]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build Rust core-ffi release library
+        working-directory: rust
+        run: cargo build --release --locked -p core-ffi
+      - name: Build Flutter macOS release & embed Rust dylib
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd app && flutter pub get && flutter build macos --release)
+          APP_BUNDLE="app/build/macos/Build/Products/Release/mailmaster.app"
+          mkdir -p "${APP_BUNDLE}/Contents/Frameworks" out
+          cp rust/target/release/libmailmaster_core.dylib "${APP_BUNDLE}/Contents/Frameworks/libmailmaster_core.dylib"
+          install_name_tool -id "@rpath/libmailmaster_core.dylib" "${APP_BUNDLE}/Contents/Frameworks/libmailmaster_core.dylib"
+          codesign --force --deep --sign - "${APP_BUNDLE}"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "out/MailMaster-v${VER}-macos-arm64.zip"
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [changelog, sign-windows, build-sign-android, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staging
+
+      - name: Assemble release files & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp staging/signed-windows-x64/* dist/
+          cp staging/signed-android/* dist/
+          cp staging/linux-x64/* dist/
+          cp staging/macos-arm64/* dist/
+          (cd dist && sha256sum MailMaster-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.changelog.outputs.tag }}
+          name: MailMaster ${{ needs.changelog.outputs.tag }}
+          draft: false
+          files: |
+            dist/MailMaster-*
+            dist/SHA256SUMS.txt
+          body: |
+            ## What's Changed
+
+            ${{ needs.changelog.outputs.section }}
+
+            ## Verifying Signatures & Checksums
+
+            - **Windows (Authenticode, Xtremission LLC):** Both `MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64-Setup.exe` and `mailmaster.exe` / `mailmaster_core.dll` inside `MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64.zip` are Authenticode-signed and RFC 3161 timestamped via Azure Artifact Signing:
+              ```powershell
+              Get-AuthenticodeSignature .\MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64-Setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+              ```
+            - **Android (V1/V2/V3 APK Signature):** Verify `MailMaster-v${{ needs.changelog.outputs.version }}-android-release.apk`:
+              ```bash
+              apksigner verify --print-certs MailMaster-v${{ needs.changelog.outputs.version }}-android-release.apk
+              ```
+            - **SHA-256 Checksums:**
+              ```bash
+              sha256sum -c SHA256SUMS.txt --ignore-missing
+              ```
+
+            See [docs/RELEASING.md](docs/RELEASING.md) for full build and signing details. Licensed under **GNU GPLv3**.

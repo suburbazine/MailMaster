@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-crypto",
+    "crates/core-storage",
+    "crates/core-mime",
+    "crates/core-security",
+    "crates/core-protocols",
+    "crates/core-mailcow",
+    "crates/core-e2ee",
+    "crates/core-ffi",
+]
+
+[workspace.package]
+version = "0.1.6"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/suburbazine/MailMaster"
+
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+url = "2.5"
+tracing = "0.1"
+regex = "1.11"
+base64 = "0.22"
+hex = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+
+# Cryptography (aligned RustCrypto versions)
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+
+# Async & TLS (pure-Rust rustls + ring, zero OpenSSL)
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "fs"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+webpki-roots = "1.0"
+rustls-pki-types = "1.11"
+
+# HTTP (rustls only, zero OpenSSL)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+
+# Email & Security Parsing
+mail-parser = "1.0"
+ammonia = "4.2"
+scraper = "0.25"
+idna = "1.0"
+infer = "0.16"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "ring", "builder", "smtp-transport", "hostname"] }
+
+# SQLCipher 4 + LibTomCrypt (pure C, zero OpenSSL)
+sqlcipher-src = "421.0"
+cc = "1.2"
+
+# Flutter Rust Bridge v2
+flutter_rust_bridge = "=2.13.0"
+
+# Workspace crates
+core-crypto = { path = "crates/core-crypto" }
+core-storage = { path = "crates/core-storage" }
+core-mime = { path = "crates/core-mime" }
+core-security = { path = "crates/core-security" }
+core-protocols = { path = "crates/core-protocols" }
+core-mailcow = { path = "crates/core-mailcow" }
+core-e2ee = { path = "crates/core-e2ee" }

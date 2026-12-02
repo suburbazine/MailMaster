@@ -1,0 +1,1097 @@
+//! Hardened async IMAP4rev1/rev2 client over `tokio-rustls` (`async-imap`).
+//!
+//! Features:
+//! - Properly consumes the initial `* OK` server greeting before `LOGIN` or `AUTHENTICATE`
+//!   (prevents SASL continuation deadlocks with `OAUTHBEARER` / `XOAUTH2`).
+//! - True 2-pass streaming sync:
+//!   1. Fast header/envelope stream (`BODY.PEEK[HEADER.FIELDS (...)]`) delivers newest messages in <1s.
+//!   2. Streaming full-body (`BODY.PEEK[]`) newest-first fetch updates Safe AST, threat scores & attachments live.
+//! - On-demand single-UID fetch when the user taps an email whose full body is not yet downloaded.
+
+use crate::oauth2::{build_oauthbearer_payload, build_xoauth2_payload};
+use crate::tls::{connect_implicit_tls, TlsHandshakeInfo};
+use chrono::{Datelike, Duration, Utc};
+use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_rustls::client::TlsStream;
+
+#[derive(Debug, Clone)]
+pub enum ImapAuth {
+    Password(String),
+    OAuth2 {
+        access_token: String,
+        /// `"xoauth2"` (Google / Microsoft) or `"oauthbearer"` (RFC 7628 / Dovecot OAuth2)
+        mechanism: String,
+    },
+}
+
+struct SaslOAuthAuthenticator {
+    response: String,
+}
+
+impl async_imap::Authenticator for SaslOAuthAuthenticator {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        self.response.clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImapFolderInfo {
+    pub imap_name: String,
+    pub display_name: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchedRawMessage {
+    pub uid: u32,
+    pub is_read: bool,
+    pub is_flagged: bool,
+    /// Server-assigned IMAP `INTERNALDATE` Unix timestamp (authoritative fallback when RFC 5322 `Date:` is missing/forged).
+    pub internal_date_unix: Option<i64>,
+    pub raw_rfc822: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImapStreamChunk {
+    Folders(Vec<ImapFolderInfo>),
+    /// Fast lightweight header-only message (arrives in sub-second Pass 1).
+    HeaderMessage(FetchedRawMessage),
+    /// Full RFC 5322 message including HTML/plain body & attachments (arrives newest-first in Pass 2).
+    FullMessage(FetchedRawMessage),
+    Status(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImapProbeResult {
+    pub ok: bool,
+    pub tls: Option<TlsHandshakeInfo>,
+    pub folder_count: usize,
+    pub error: Option<String>,
+}
+
+/// Connect over implicit TLS, consume the initial `* OK` IMAP greeting, and authenticate.
+async fn connect_and_login(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    pinned_cert_sha256: Option<String>,
+    timeout_secs: u64,
+) -> Result<(async_imap::Session<TlsStream<TcpStream>>, TlsHandshakeInfo), String> {
+    let (tls_stream, tls_info) =
+        connect_implicit_tls(host, port, pinned_cert_sha256, timeout_secs).await?;
+    let mut client = async_imap::Client::new(tls_stream);
+
+    // CRITICAL: Consume the server's initial `* OK [...] ready` greeting BEFORE sending
+    // `AUTHENTICATE` or `LOGIN`, otherwise `async_imap::Client::authenticate` reads the
+    // greeting instead of the `+ ` SASL continuation challenge and deadlocks!
+    let greeting = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        client.read_response(),
+    )
+    .await
+    .map_err(|_| format!("Timed out waiting for IMAP greeting from {host}:{port}"))?
+    .map_err(|e| format!("Failed reading IMAP greeting: {e}"))?;
+    if greeting.is_none() {
+        return Err(format!("IMAP server {host}:{port} closed connection before greeting"));
+    }
+
+    let session = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        login_with_auth(client, host, port, username, auth),
+    )
+    .await
+    .map_err(|_| format!("IMAP authentication to {host}:{port} timed out after {timeout_secs}s"))??;
+
+    Ok((session, tls_info))
+}
+
+async fn login_with_auth(
+    client: async_imap::Client<TlsStream<TcpStream>>,
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+) -> Result<async_imap::Session<TlsStream<TcpStream>>, String> {
+    match auth {
+        ImapAuth::Password(pass) => client
+            .login(username, pass)
+            .await
+            .map_err(|(e, _)| format!("IMAP login failed: {e}")),
+        ImapAuth::OAuth2 {
+            access_token,
+            mechanism,
+        } => {
+            let mech_upper = if mechanism.eq_ignore_ascii_case("oauthbearer") {
+                "OAUTHBEARER"
+            } else {
+                "XOAUTH2"
+            };
+            let payload = if mech_upper == "OAUTHBEARER" {
+                build_oauthbearer_payload(username, host, port, access_token)
+            } else {
+                build_xoauth2_payload(username, access_token)
+            };
+            let authenticator = SaslOAuthAuthenticator { response: payload };
+            client
+                .authenticate(mech_upper, authenticator)
+                .await
+                .map_err(|(e, _)| format!("IMAP {mech_upper} authentication failed: {e}"))
+        }
+    }
+}
+
+/// Probe IMAPS connectivity, TLS 1.3/1.2 certificate, and optional login credentials.
+pub async fn probe_imap(
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    pinned_cert_sha256: Option<String>,
+) -> ImapProbeResult {
+    let auth = password.map(|p| ImapAuth::Password(p.to_owned()));
+    probe_imap_with_auth(host, port, username, auth.as_ref(), pinned_cert_sha256).await
+}
+
+/// Probe IMAPS connectivity with either password or OAuth2 (`XOAUTH2`/`OAUTHBEARER`) auth.
+pub async fn probe_imap_with_auth(
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    auth: Option<&ImapAuth>,
+    pinned_cert_sha256: Option<String>,
+) -> ImapProbeResult {
+    if let (Some(user), Some(a)) = (username, auth) {
+        match connect_and_login(host, port, user, a, pinned_cert_sha256, 15).await {
+            Ok((mut session, tls_info)) => {
+                let folders = list_folders_on_session(&mut session).await.unwrap_or_default();
+                let count = folders.len();
+                let _ = session.logout().await;
+                ImapProbeResult {
+                    ok: true,
+                    tls: Some(tls_info),
+                    folder_count: count,
+                    error: None,
+                }
+            }
+            Err(err) => ImapProbeResult {
+                ok: false,
+                tls: None,
+                folder_count: 0,
+                error: Some(err),
+            },
+        }
+    } else {
+        match connect_implicit_tls(host, port, pinned_cert_sha256, 12).await {
+            Ok((_stream, tls_info)) => ImapProbeResult {
+                ok: true,
+                tls: Some(tls_info),
+                folder_count: 0,
+                error: None,
+            },
+            Err(e) => ImapProbeResult {
+                ok: false,
+                tls: None,
+                folder_count: 0,
+                error: Some(e),
+            },
+        }
+    }
+}
+
+/// Format an RFC 3501 IMAP `SINCE` date string (`DD-Mon-YYYY`, English month names).
+pub fn format_imap_since_date(days_ago: u32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let dt = Utc::now() - Duration::days(days_ago as i64);
+    let mon = MONTHS[(dt.month().saturating_sub(1) as usize).min(11)];
+    format!("{:02}-{mon}-{:04}", dt.day(), dt.year())
+}
+
+/// Compress a slice of UIDs into a compact RFC 3501 UID sequence set (e.g. `10:12,15,20:21`).
+pub fn compress_uid_ranges(uids: &[u32]) -> String {
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &u in &sorted[1..] {
+        if u == prev.saturating_add(1) {
+            prev = u;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}:{prev}"));
+            }
+            start = u;
+            prev = u;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}:{prev}"));
+    }
+    parts.join(",")
+}
+
+/// Sanitize and escape a search query for an RFC 3501 quoted string (`"..."`).
+pub fn escape_imap_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().take(256) {
+        if ch.is_control() {
+            continue;
+        }
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+/// True 2-pass streaming IMAP folder sync supporting either a time window (`sync_window_days > 0`,
+/// e.g. 90 days = 3 months via server-side `UID SEARCH SINCE`) OR the entire mailbox (`sync_window_days == 0`).
+///
+/// - Streams folders immediately.
+/// - Pass 1: Streams lightweight headers (`BODY.PEEK[HEADER]`) newest-first in fast 100-message chunks
+///   so the top of the inbox populates in <1s while the rest of the window / entire mailbox streams live.
+/// - Pass 2: Streams full raw RFC 5322 bodies (`BODY.PEEK[]`) newest-first for up to `full_body_limit`
+///   uncached messages (skipping UIDs already cached in `skip_body_uids` and >12 MiB messages, which fetch on tap).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_folder_sync(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    sync_window_days: u32,
+    full_body_limit: u32,
+    skip_header_uids: HashSet<u32>,
+    skip_body_uids: HashSet<u32>,
+    pinned_cert_sha256: Option<String>,
+    tx: mpsc::Sender<ImapStreamChunk>,
+) -> Result<(), String> {
+    let _ = tx
+        .send(ImapStreamChunk::Status(format!(
+            "Connecting over TLS to {host}:{port}…"
+        )))
+        .await;
+    let (mut session, tls_info) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    let _ = tx
+        .send(ImapStreamChunk::Status(format!(
+            "Authenticated ({}) — listing folders…",
+            tls_info.protocol_version
+        )))
+        .await;
+
+    let folders = list_folders_on_session(&mut session).await?;
+    let _ = tx.send(ImapStreamChunk::Folders(folders)).await;
+
+    let mailbox = session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    let total = mailbox.exists;
+    if total == 0 {
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    const HEADER_CHUNK_SIZE: usize = 100;
+    const ALWAYS_REFRESH_NEWEST: usize = 25;
+    let mut uids_newest_first: Vec<(u32, u32)> = Vec::new(); // (uid, rfc822_size)
+
+    // Discover target UIDs via high-speed server UID SEARCH (either SINCE window or ALL for entire mailbox)
+    let search_query = if sync_window_days > 0 {
+        let since_date = format_imap_since_date(sync_window_days);
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "Querying {folder_name} since {since_date} ({sync_window_days}d window)…"
+            )))
+            .await;
+        format!("SINCE {since_date}")
+    } else {
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "Indexing entire {folder_name} ({total} messages)…"
+            )))
+            .await;
+        "ALL".to_owned()
+    };
+
+    let matched = session
+        .uid_search(&search_query)
+        .await
+        .map_err(|e| format!("IMAP UID SEARCH {search_query} failed: {e}"))?;
+    let mut all_target_uids: Vec<u32> = matched.into_iter().collect();
+    all_target_uids.sort_unstable_by(|a, b| b.cmp(a)); // newest UIDs first!
+
+    if all_target_uids.is_empty() {
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "No messages in {folder_name} within the selected window (use Server Search or Entire Mailbox for older mail)"
+            )))
+            .await;
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    // Incremental sync: always refresh newest 25 UIDs (read/flag updates) + fetch all uncached UIDs!
+    let mut uids_to_fetch_headers: Vec<u32> = Vec::new();
+    for (idx, &uid) in all_target_uids.iter().enumerate() {
+        if idx < ALWAYS_REFRESH_NEWEST || !skip_header_uids.contains(&uid) {
+            uids_to_fetch_headers.push(uid);
+        } else {
+            // Already cached header; keep in list so Pass 2 can still scan body if missing
+            uids_newest_first.push((uid, 0));
+        }
+    }
+
+    let fetch_total = uids_to_fetch_headers.len();
+    let window_desc = if sync_window_days > 0 {
+        format!("{sync_window_days}d window")
+    } else {
+        "entire mailbox".to_owned()
+    };
+
+    let mut streamed = 0usize;
+    for chunk in uids_to_fetch_headers.chunks(HEADER_CHUNK_SIZE) {
+        if tx.is_closed() {
+            break;
+        }
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "Streaming headers {}/{} ({window_desc} in {folder_name})…",
+                (streamed + chunk.len()).min(fetch_total),
+                fetch_total
+            )))
+            .await;
+
+        let uid_set = compress_uid_ranges(chunk);
+        let mut batch: Vec<(u32, u32, FetchedRawMessage)> = Vec::with_capacity(chunk.len());
+        {
+            let mut stream = session
+                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+                .await
+                .map_err(|e| format!("IMAP UID FETCH failed: {e}"))?;
+
+            while let Some(item) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("IMAP header stream error: {e}"))?
+            {
+                let uid = item.uid.unwrap_or(item.message);
+                let size = item.size.unwrap_or(0);
+                let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+                let (is_read, is_flagged) = extract_flags(&item);
+                if let Some(hdr_bytes) = item.header() {
+                    let mut raw = hdr_bytes.to_vec();
+                    if !raw.ends_with(b"\r\n\r\n") {
+                        raw.extend_from_slice(b"\r\n\r\n");
+                    }
+                    batch.push((
+                        uid,
+                        size,
+                        FetchedRawMessage {
+                            uid,
+                            is_read,
+                            is_flagged,
+                            internal_date_unix,
+                            raw_rfc822: raw,
+                        },
+                    ));
+                }
+            }
+        }
+        // Emit each chunk newest-first so the top of the list updates instantaneously!
+        batch.sort_by(|a, b| b.0.cmp(&a.0));
+        for (uid, size, msg) in batch {
+            uids_newest_first.push((uid, size));
+            streamed += 1;
+            if tx.send(ImapStreamChunk::HeaderMessage(msg)).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    if tx.is_closed() {
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    // Sort newest UIDs first so the top of the user's folder gets full bodies & threat reports first!
+    uids_newest_first.sort_by(|a, b| b.0.cmp(&a.0));
+
+    // Pass 2: Stream full bodies newest-first for uncached messages (cap auto-fetch at 12 MiB; larger fetch on tap)
+    const MAX_AUTO_BODY_BYTES: u32 = 12 * 1024 * 1024;
+    let body_targets: Vec<u32> = uids_newest_first
+        .into_iter()
+        .filter(|(uid, sz)| {
+            !skip_body_uids.contains(uid) && (*sz == 0 || *sz <= MAX_AUTO_BODY_BYTES)
+        })
+        .take(full_body_limit as usize)
+        .map(|(uid, _)| uid)
+        .collect();
+
+    let body_total = body_targets.len();
+    for (idx, uid) in body_targets.into_iter().enumerate() {
+        if tx.is_closed() {
+            break;
+        }
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "Scanning message {}/{body_total} (UID {uid})…",
+                idx + 1
+            )))
+            .await;
+
+        let mut stream = session
+            .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .map_err(|e| format!("IMAP UID FETCH {uid} failed: {e}"))?;
+
+        while let Some(item) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("IMAP body stream error: {e}"))?
+        {
+            let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+            let (is_read, is_flagged) = extract_flags(&item);
+            if let Some(body) = item.body() {
+                let _ = tx
+                    .send(ImapStreamChunk::FullMessage(FetchedRawMessage {
+                        uid: item.uid.unwrap_or(uid),
+                        is_read,
+                        is_flagged,
+                        internal_date_unix,
+                        raw_rfc822: body.to_vec(),
+                    }))
+                    .await;
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// High-speed server-side IMAP `UID SEARCH` for finding older messages on the fly (even outside
+/// the local sync time window), streaming matching message headers newest-first!
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_server_search(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    query: &str,
+    limit: u32,
+    pinned_cert_sha256: Option<String>,
+    tx: mpsc::Sender<ImapStreamChunk>,
+) -> Result<usize, String> {
+    let escaped = escape_imap_quoted(query);
+    if escaped.is_empty() {
+        return Ok(0);
+    }
+
+    let _ = tx
+        .send(ImapStreamChunk::Status(format!(
+            "Searching server {host} ({folder_name}) for \"{escaped}\"…"
+        )))
+        .await;
+
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    // RFC 3501 `TEXT "..."` searches both all headers AND full body via Dovecot/server index.
+    let utf8_cmd = format!("CHARSET UTF-8 TEXT \"{escaped}\"");
+    let matched = match session.uid_search(&utf8_cmd).await {
+        Ok(uids) => uids,
+        Err(_) => session
+            .uid_search(format!("TEXT \"{escaped}\""))
+            .await
+            .map_err(|e| format!("IMAP server search failed: {e}"))?,
+    };
+
+    let mut uids: Vec<u32> = matched.into_iter().collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a)); // newest hits first
+    let total_hits = uids.len();
+    let take_count = (limit.max(1) as usize).min(total_hits);
+    uids.truncate(take_count);
+
+    if uids.is_empty() {
+        let _ = tx
+            .send(ImapStreamChunk::Status(format!(
+                "Server search in {folder_name}: 0 matches for \"{escaped}\""
+            )))
+            .await;
+        let _ = session.logout().await;
+        return Ok(0);
+    }
+
+    let _ = tx
+        .send(ImapStreamChunk::Status(format!(
+            "Found {total_hits} server match(es) — streaming top {take_count}…"
+        )))
+        .await;
+
+    for chunk in uids.chunks(50) {
+        if tx.is_closed() {
+            break;
+        }
+        let uid_set = compress_uid_ranges(chunk);
+        let mut batch: Vec<(u32, FetchedRawMessage)> = Vec::with_capacity(chunk.len());
+        {
+            let mut stream = session
+                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+                .await
+                .map_err(|e| format!("IMAP search header FETCH failed: {e}"))?;
+
+            while let Some(item) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("IMAP search stream error: {e}"))?
+            {
+                let uid = item.uid.unwrap_or(item.message);
+                let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+                let (is_read, is_flagged) = extract_flags(&item);
+                if let Some(hdr_bytes) = item.header() {
+                    let mut raw = hdr_bytes.to_vec();
+                    if !raw.ends_with(b"\r\n\r\n") {
+                        raw.extend_from_slice(b"\r\n\r\n");
+                    }
+                    batch.push((
+                        uid,
+                        FetchedRawMessage {
+                            uid,
+                            is_read,
+                            is_flagged,
+                            internal_date_unix,
+                            raw_rfc822: raw,
+                        },
+                    ));
+                }
+            }
+        }
+        batch.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, msg) in batch {
+            if tx.send(ImapStreamChunk::HeaderMessage(msg)).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(total_hits)
+}
+
+/// Fetch a single message's full RFC 5322 payload on demand by IMAP UID (used when tapping an email
+/// whose body hasn't streamed yet or exceeded the auto-download size cap).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_single_message_by_uid(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    uid: u32,
+    pinned_cert_sha256: Option<String>,
+) -> Result<FetchedRawMessage, String> {
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    let mut found = None;
+    {
+        let mut stream = session
+            .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .map_err(|e| format!("IMAP UID FETCH {uid} failed: {e}"))?;
+
+        while let Some(item) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("IMAP fetch error: {e}"))?
+        {
+            let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+            let (is_read, is_flagged) = extract_flags(&item);
+            if let Some(body) = item.body() {
+                found = Some(FetchedRawMessage {
+                    uid: item.uid.unwrap_or(uid),
+                    is_read,
+                    is_flagged,
+                    internal_date_unix,
+                    raw_rfc822: body.to_vec(),
+                });
+                break;
+            }
+        }
+    }
+    let _ = session.logout().await;
+    found.ok_or_else(|| format!("Message UID {uid} not found in {folder_name}"))
+}
+
+/// Ultra-fast batch fetch of `(UID INTERNALDATE)` for already-cached UIDs (used for one-time
+/// repair of older dateless messages previously stamped with `Utc::now()`).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_uid_internal_dates(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    uids: &[u32],
+    pinned_cert_sha256: Option<String>,
+) -> Result<Vec<(u32, i64)>, String> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(uids.len());
+    for chunk in uids.chunks(1000) {
+        let uid_set = compress_uid_ranges(chunk);
+        let mut stream = session
+            .uid_fetch(&uid_set, "(UID INTERNALDATE)")
+            .await
+            .map_err(|e| format!("IMAP UID INTERNALDATE fetch failed: {e}"))?;
+        while let Some(item) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("IMAP INTERNALDATE stream error: {e}"))?
+        {
+            if let (Some(uid), Some(dt)) = (item.uid, item.internal_date()) {
+                out.push((uid, dt.timestamp()));
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(out)
+}
+
+/// Move one or more messages by UID from `src_folder` to `dst_folder` on the live IMAP server.
+/// Prefers RFC 6851 `UID MOVE`, with automatic fallback to `UID COPY` + `\Deleted` + `EXPUNGE`.
+#[allow(clippy::too_many_arguments)]
+pub async fn move_messages_by_uid(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    src_folder: &str,
+    dst_folder: &str,
+    uids: &[u32],
+    pinned_cert_sha256: Option<String>,
+) -> Result<usize, String> {
+    if uids.is_empty() || src_folder == dst_folder {
+        return Ok(0);
+    }
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(src_folder)
+        .await
+        .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
+
+    let uid_set = compress_uid_ranges(uids);
+    if session.uid_mv(&uid_set, dst_folder).await.is_err() {
+        // Fallback for IMAP servers without MOVE capability (RFC 3501 COPY + STORE \Deleted + EXPUNGE)
+        session
+            .uid_copy(&uid_set, dst_folder)
+            .await
+            .map_err(|e| format!("IMAP UID COPY to {dst_folder} failed: {e}"))?;
+        {
+            let mut store_stream = session
+                .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
+            while store_stream.try_next().await.ok().flatten().is_some() {}
+        }
+        if let Ok(exp) = session.uid_expunge(&uid_set).await {
+            tokio::pin!(exp);
+            while exp.try_next().await.ok().flatten().is_some() {}
+        } else if let Ok(exp) = session.expunge().await {
+            tokio::pin!(exp);
+            while exp.try_next().await.ok().flatten().is_some() {}
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(uids.len())
+}
+
+/// Update `\Seen` (read/unread) and/or `\Flagged` (starred) flags on the live IMAP server.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_message_flags_by_uid(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    uids: &[u32],
+    seen: Option<bool>,
+    flagged: Option<bool>,
+    pinned_cert_sha256: Option<String>,
+) -> Result<usize, String> {
+    if uids.is_empty() || (seen.is_none() && flagged.is_none()) {
+        return Ok(0);
+    }
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    let uid_set = compress_uid_ranges(uids);
+    if let Some(is_seen) = seen {
+        let cmd = if is_seen {
+            "+FLAGS.SILENT (\\Seen)"
+        } else {
+            "-FLAGS.SILENT (\\Seen)"
+        };
+        let mut st = session
+            .uid_store(&uid_set, cmd)
+            .await
+            .map_err(|e| format!("IMAP UID STORE Seen failed: {e}"))?;
+        while st.try_next().await.ok().flatten().is_some() {}
+    }
+    if let Some(is_flagged) = flagged {
+        let cmd = if is_flagged {
+            "+FLAGS.SILENT (\\Flagged)"
+        } else {
+            "-FLAGS.SILENT (\\Flagged)"
+        };
+        let mut st = session
+            .uid_store(&uid_set, cmd)
+            .await
+            .map_err(|e| format!("IMAP UID STORE Flagged failed: {e}"))?;
+        while st.try_next().await.ok().flatten().is_some() {}
+    }
+
+    let _ = session.logout().await;
+    Ok(uids.len())
+}
+
+/// Delete messages by moving to `trash_folder` (if provided and not already in Trash),
+/// or permanently marking `\Deleted` + expunging when already in Trash.
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_messages_by_uid(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    src_folder: &str,
+    trash_folder: Option<&str>,
+    uids: &[u32],
+    pinned_cert_sha256: Option<String>,
+) -> Result<usize, String> {
+    if uids.is_empty() {
+        return Ok(0);
+    }
+    if let Some(trash) = trash_folder {
+        if !trash.is_empty() && !src_folder.eq_ignore_ascii_case(trash) {
+            return move_messages_by_uid(
+                host,
+                port,
+                username,
+                auth,
+                src_folder,
+                trash,
+                uids,
+                pinned_cert_sha256,
+            )
+            .await;
+        }
+    }
+
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(src_folder)
+        .await
+        .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
+    let uid_set = compress_uid_ranges(uids);
+    {
+        let mut st = session
+            .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
+        while st.try_next().await.ok().flatten().is_some() {}
+    }
+    if let Ok(exp) = session.uid_expunge(&uid_set).await {
+        tokio::pin!(exp);
+        while exp.try_next().await.ok().flatten().is_some() {}
+    } else if let Ok(exp) = session.expunge().await {
+        tokio::pin!(exp);
+        while exp.try_next().await.ok().flatten().is_some() {}
+    }
+    let _ = session.logout().await;
+    Ok(uids.len())
+}
+
+/// Create a new folder/mailbox on the IMAP server (`CREATE`).
+pub async fn create_imap_folder(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    pinned_cert_sha256: Option<String>,
+) -> Result<(), String> {
+    let clean = folder_name.trim();
+    if clean.is_empty() {
+        return Err("Folder name cannot be empty".into());
+    }
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .create(clean)
+        .await
+        .map_err(|e| format!("IMAP CREATE {clean} failed: {e}"))?;
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// Batch helper kept for backwards compatibility (collects from `stream_folder_sync`).
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_folder_messages(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    limit: u32,
+    pinned_cert_sha256: Option<String>,
+) -> Result<(Vec<ImapFolderInfo>, Vec<FetchedRawMessage>), String> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let host_s = host.to_owned();
+    let user_s = username.to_owned();
+    let auth_c = auth.clone();
+    let folder_s = folder_name.to_owned();
+
+    let producer = tokio::spawn(async move {
+        stream_folder_sync(
+            &host_s,
+            port,
+            &user_s,
+            &auth_c,
+            &folder_s,
+            90,
+            limit,
+            HashSet::new(),
+            HashSet::new(),
+            pinned_cert_sha256,
+            tx,
+        )
+        .await
+    });
+
+    let mut folders = Vec::new();
+    let mut full_msgs = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        match chunk {
+            ImapStreamChunk::Folders(f) => folders = f,
+            ImapStreamChunk::FullMessage(m) => full_msgs.push(m),
+            _ => {}
+        }
+    }
+    producer
+        .await
+        .map_err(|e| format!("Sync task join error: {e}"))??;
+    Ok((folders, full_msgs))
+}
+
+fn extract_flags(item: &async_imap::types::Fetch) -> (bool, bool) {
+    let mut is_read = false;
+    let mut is_flagged = false;
+    for f in item.flags() {
+        match f {
+            async_imap::types::Flag::Seen => is_read = true,
+            async_imap::types::Flag::Flagged => is_flagged = true,
+            _ => {}
+        }
+    }
+    (is_read, is_flagged)
+}
+
+async fn list_folders_on_session(
+    session: &mut async_imap::Session<TlsStream<TcpStream>>,
+) -> Result<Vec<ImapFolderInfo>, String> {
+    let mut stream = session
+        .list(Some(""), Some("*"))
+        .await
+        .map_err(|e| format!("IMAP LIST failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(name) = stream
+        .try_next()
+        .await
+        .map_err(|e| format!("IMAP LIST stream error: {e}"))?
+    {
+        let imap_name = name.name().to_owned();
+        let lower = imap_name.to_ascii_lowercase();
+        let role = if lower == "inbox" {
+            "inbox"
+        } else if lower.contains("sent") {
+            "sent"
+        } else if lower.contains("draft") {
+            "drafts"
+        } else if lower.contains("junk") || lower.contains("spam") {
+            "junk"
+        } else if lower.contains("trash") || lower.contains("deleted") {
+            "trash"
+        } else if lower.contains("archive") {
+            "archive"
+        } else {
+            "custom"
+        };
+        let display_name = imap_name
+            .rsplit(['/', '.'])
+            .next()
+            .unwrap_or(&imap_name)
+            .to_owned();
+        out.push(ImapFolderInfo {
+            imap_name,
+            display_name,
+            role: role.into(),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compresses_uid_ranges_and_escapes_search_queries() {
+        assert_eq!(compress_uid_ranges(&[21, 10, 11, 12, 15, 20, 12]), "10:12,15,20:21");
+        assert_eq!(compress_uid_ranges(&[42]), "42");
+        assert_eq!(compress_uid_ranges(&[]), "");
+
+        assert_eq!(escape_imap_quoted("  invoice \"2025\"\r\n\\test "), "invoice \\\"2025\\\"\\\\test");
+
+        let since = format_imap_since_date(90);
+        let parts: Vec<&str> = since.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].len(), 2);
+        assert_eq!(parts[1].len(), 3);
+        assert_eq!(parts[2].len(), 4);
+    }
+
+    /// Env-gated end-to-end streaming + server search test (`MAILMASTER_LIVE_OAUTH_HOST`, `_USER`, `_TOKEN`).
+    /// Prints counts & timing only — never logs private message contents or tokens.
+    #[tokio::test]
+    async fn live_oauthbearer_streaming_sync_when_env_set() {
+        let Ok(token) = std::env::var("MAILMASTER_LIVE_OAUTH_TOKEN") else {
+            return;
+        };
+        let host = std::env::var("MAILMASTER_LIVE_OAUTH_HOST")
+            .unwrap_or_else(|_| "mail.xtremission.com".into());
+        let user = std::env::var("MAILMASTER_LIVE_OAUTH_USER").expect("MAILMASTER_LIVE_OAUTH_USER");
+
+        let started = std::time::Instant::now();
+        let (tx, mut rx) = mpsc::channel(128);
+        let auth = ImapAuth::OAuth2 {
+            access_token: token,
+            mechanism: "oauthbearer".into(),
+        };
+
+        let host_c = host.clone();
+        let user_c = user.clone();
+        let auth_c = auth.clone();
+        let handle = tokio::spawn(async move {
+            stream_folder_sync(
+                &host_c,
+                993,
+                &user_c,
+                &auth_c,
+                "INBOX",
+                90,
+                2,
+                HashSet::new(),
+                HashSet::new(),
+                None,
+                tx,
+            )
+            .await
+        });
+
+        let mut folders = 0usize;
+        let mut headers = 0usize;
+        let mut bodies = 0usize;
+        let mut first_header_ms = None;
+
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                ImapStreamChunk::Folders(f) => folders = f.len(),
+                ImapStreamChunk::HeaderMessage(_) => {
+                    headers += 1;
+                    if first_header_ms.is_none() {
+                        first_header_ms = Some(started.elapsed().as_millis());
+                    }
+                }
+                ImapStreamChunk::FullMessage(_) => bodies += 1,
+                ImapStreamChunk::Status(_) => {}
+            }
+        }
+        handle.await.expect("join").expect("stream_folder_sync succeeded");
+
+        // Also test high-speed server-side IMAP search on the fly!
+        let search_started = std::time::Instant::now();
+        let (stx, mut srx) = mpsc::channel(64);
+        let host_s = host.clone();
+        let user_s = user.clone();
+        let auth_s = auth.clone();
+        let search_handle = tokio::spawn(async move {
+            stream_server_search(&host_s, 993, &user_s, &auth_s, "INBOX", "mail", 10, None, stx).await
+        });
+        let mut search_streamed = 0usize;
+        while let Some(chunk) = srx.recv().await {
+            if matches!(chunk, ImapStreamChunk::HeaderMessage(_)) {
+                search_streamed += 1;
+            }
+        }
+        let search_total = search_handle
+            .await
+            .expect("search join")
+            .expect("stream_server_search succeeded");
+
+        println!(
+            "LIVE RUST OAUTHBEARER 90D STREAM + SERVER SEARCH OK: folders={folders} headers_90d={headers} bodies={bodies} first_header_ms={:?} sync_ms={} search_total={search_total} search_streamed={search_streamed} search_ms={}",
+            first_header_ms,
+            started.elapsed().as_millis(),
+            search_started.elapsed().as_millis()
+        );
+        assert!(folders >= 1);
+        assert!(headers >= 1);
+        assert!(bodies >= 1);
+    }
+}

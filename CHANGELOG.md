@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to MailMaster are documented in this file.
+
+## [0.1.6] - 2026-12-01
+
+### Added
+- Public open-source release under the **GNU General Public License v3.0 (GPL-3.0)** (`suburbazine/MailMaster`).
+- Full GitHub Actions cross-platform CI & signed release pipeline:
+  - **Windows x64:** Authenticode-signed `mailmaster.exe`, `mailmaster_core.dll`, portable ZIP, and signed Velopack `Setup.exe` installer via Azure Artifact Signing (OIDC federated credentials, RFC 3161 SHA-256 timestamped).
+  - **Android:** Release-signed universal APK & Google Play App Bundle (`.aab`) with V1/V2/V3 signatures and SHA-256 certificate verification.
+  - **Linux x64 & macOS arm64:** Release desktop bundles with embedded `libmailmaster_core` shared library.
+- Local Windows release & signing helper (`scripts/build_windows_release.ps1` and `signing.example.json`).
+- Release & signature verification documentation (`docs/RELEASING.md`) and automated changelog release gating (`scripts/changelog-section.sh`).
+
+### Changed
+- Android Gradle release configuration (`app/android/app/build.gradle.kts`) now loads release signing credentials from `key.properties` or CI environment variables and enforces signing when `-PrequireReleaseSigning=true` is set.
+- Improved Linux and macOS native FFI library resolution (`libmailmaster_core.so` / `libmailmaster_core.dylib`) relative to the application bundle.
+- Gated live Mailcow network integration tests behind `MAILMASTER_LIVE_MAILCOW_HOST` so offline and public CI test suites are fully deterministic.
+
+## [0.1.5] - 2026-12-01
+
+### Fixed
+- Request IMAP `INTERNALDATE` on all envelope and body fetches and fall back to `Received:` header timestamps before clamping future dates, preventing dateless alerts from stacking at the top of the inbox.
+- Added automatic one-time SQLCipher timestamp repair (`date_repair_v1`) for previously cached dateless messages.
+
+## [0.1.4] - 2026-12-01
+
+### Changed
+- Redesigned top toolbars across Inbox, Message Viewer, Composer, and Rules into compact single-row bars with collapsible dropdown tool trays for mobile screens.
+
+## [0.1.3] - 2026-12-01
+
+### Added
+- Mail filtering and auto-organization rules engine (`mail_rules` encrypted SQLCipher table, live IMAP `UID MOVE` / `UID STORE` / `CREATE`, quick filter chips, multi-select bulk actions).
+- Smart `Reply All` default on group threads, `Forward`, and `Report Spam` (moves to Junk for Mailcow Rspamd learning).
+- Safe attachment preview, native open/export (Android `FileProvider` & Windows Mark-of-the-Web ADS), inline `cid:` rendering, and opt-in SSRF-hardened cookie-free Rust CDR remote image display.
+
+## [0.1.2] - 2026-12-01
+
+### Added
+- Configurable rolling IMAP sync windows (`30d`, `3 Months`, `6 Months`, `1 Year`, `Entire Mailbox`) with incremental UID caching and batched streaming UI updates.
+- Hybrid instant encrypted SQLCipher FTS5 search + live IMAP server search across older mailbox history.
+- Native zero-WebView Rich Text & HTML Composer with WYSIWYG, HTML Source, and Safe Preview modes (`multipart/alternative` SMTP with `Bcc`).
+- Doubled subject-line typography in message lists and reader headers.
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- Initial release of MailMaster (`com.xtremission.mailmaster`): 8-crate Rust security/protocol core (`core-crypto`, `core-storage` SQLCipher 4 + LibTomCrypt, `core-mime`, `core-security`, `core-protocols`, `core-mailcow`, `core-e2ee`, `core-ffi`) with zero-WebView Flutter UI and zero-key browser OAuth2 PKCE + RFC autoconfig discovery.

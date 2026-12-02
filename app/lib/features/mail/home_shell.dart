@@ -1,0 +1,1832 @@
+import 'dart:async';
+
+import 'package:intl/intl.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/theme.dart';
+import '../../core/vault_service.dart';
+import '../../src/rust/api.dart' as rust_api;
+import '../accounts/account_setup_dialog.dart';
+import '../mailcow_tools/mailcow_tools_view.dart';
+import '../rules/mail_rules_view.dart';
+import 'compose_dialog.dart';
+import 'message_viewer.dart';
+
+enum _InboxFilter { all, unread, starred, attachments, highRisk }
+
+class HomeShell extends StatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  State<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends State<HomeShell> {
+  rust_api.EngineHealthDto? _health;
+  List<rust_api.AccountDto> _accounts = [];
+  rust_api.AccountDto? _activeAccount;
+  List<rust_api.FolderDto> _folders = [];
+  String _activeFolderImapName = 'INBOX';
+  List<rust_api.MessageSummaryDto> _messages = [];
+  String? _selectedMessageId;
+
+  int _navIndex = 0; // 0 = Mail, 1 = Rules & Organize, 2 = Mailcow Security Center
+  int _syncWindowDays = 90; // Default 3 months (0 = Entire Mailbox)
+  _InboxFilter _activeFilter = _InboxFilter.all;
+  bool _selectionMode = false;
+  bool _searchExpanded = false;
+  bool _optionsTrayExpanded = false;
+  final Set<String> _selectedIds = {};
+  bool _booting = true;
+  bool _syncing = false;
+  bool _searchingServer = false;
+  bool _includeServerSearch = true;
+  String _activeSearchQuery = '';
+  String? _syncStatusText;
+  String? _searchStatusText;
+  String? _bootError;
+
+  List<rust_api.MessageSummaryDto> get _visibleMessages {
+    switch (_activeFilter) {
+      case _InboxFilter.all:
+        return _messages;
+      case _InboxFilter.unread:
+        return _messages.where((m) => !m.isRead).toList();
+      case _InboxFilter.starred:
+        return _messages.where((m) => m.isStarred).toList();
+      case _InboxFilter.attachments:
+        return _messages.where((m) => m.hasAttachments).toList();
+      case _InboxFilter.highRisk:
+        return _messages
+            .where((m) => m.threatLevel == 'high' || m.threatLevel == 'critical')
+            .toList();
+    }
+  }
+
+  StreamSubscription<rust_api.SyncStreamEventDto>? _syncSub;
+  StreamSubscription<rust_api.SyncStreamEventDto>? _searchSub;
+  final Map<String, rust_api.MessageSummaryDto> _messageMap = {};
+  Timer? _uiFlushTimer;
+  final _searchCtrl = TextEditingController();
+
+  void _resetMessageBuffer(List<rust_api.MessageSummaryDto> initial) {
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
+    _messageMap
+      ..clear()
+      ..addEntries(initial.map((m) => MapEntry(m.id, m)));
+    _messages = List<rust_api.MessageSummaryDto>.from(initial);
+  }
+
+  /// O(1) live merge into `_messageMap` with immediate paint for the first 30 visible
+  /// messages and 180ms batched re-sorting beyond that so 5,000–30,000+ message syncs stay 60 FPS.
+  void _mergeStreamMessage(rust_api.MessageSummaryDto msg) {
+    _messageMap[msg.id] = msg;
+    if (_messages.length < 30) {
+      _flushMessageBuffer();
+      return;
+    }
+    _uiFlushTimer ??= Timer(const Duration(milliseconds: 180), _flushMessageBuffer);
+  }
+
+  void _flushMessageBuffer() {
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
+    if (!mounted) return;
+    final sorted = _messageMap.values.toList()
+      ..sort((a, b) => b.dateUnix.compareTo(a.dateUnix));
+    setState(() {
+      _messages = sorted;
+      _selectedMessageId ??= sorted.isNotEmpty ? sorted.first.id : null;
+    });
+  }
+
+  static const List<(int, String)> _syncWindowOptions = [
+    (30, '30 Days'),
+    (90, '3 Months'),
+    (180, '6 Months'),
+    (365, '1 Year'),
+    (0, 'Entire Mailbox'),
+  ];
+
+  String _syncWindowLabel(int days) {
+    for (final opt in _syncWindowOptions) {
+      if (opt.$1 == days) return opt.$2;
+    }
+    return days == 0 ? 'Entire Mailbox' : '$days Days';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _bootstrap();
+  }
+
+  @override
+  void dispose() {
+    _syncSub?.cancel();
+    _searchSub?.cancel();
+    _uiFlushTimer?.cancel();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _bootstrap() async {
+    setState(() {
+      _booting = true;
+      _bootError = null;
+    });
+    try {
+      final health = await VaultService.initializeAndUnlock();
+      final savedWindow = await rust_api.getSyncWindowDays();
+      final accounts = await rust_api.listAccounts();
+      rust_api.AccountDto? active = accounts.isNotEmpty ? accounts.first : null;
+      List<rust_api.FolderDto> folders = [];
+      List<rust_api.MessageSummaryDto> msgs = [];
+      if (active != null) {
+        folders = await rust_api.listAccountFolders(accountId: active.id);
+        msgs = await rust_api.listFolderMessages(
+          folderId: '${active.id}:$_activeFolderImapName',
+          limit: 50000,
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _health = health;
+        _syncWindowDays = savedWindow;
+        _accounts = accounts;
+        _activeAccount = active;
+        _folders = folders;
+        _resetMessageBuffer(msgs);
+        _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
+        _booting = false;
+      });
+      // Automatically stream fresh mail in background if an active real account is configured
+      if (active != null && (active.hasOauthTokens || active.imapHost != 'mail.example.com')) {
+        _streamSyncActiveFolder();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _bootError = e.toString();
+        _booting = false;
+      });
+    }
+  }
+
+  Future<void> _changeSyncWindow(int days) async {
+    await rust_api.setSyncWindowDays(days: days);
+    if (!mounted) return;
+    setState(() => _syncWindowDays = days);
+    final acc = _activeAccount;
+    if (acc != null && (acc.hasOauthTokens || acc.imapHost != 'mail.example.com')) {
+      await _streamSyncActiveFolder();
+    }
+  }
+
+  Future<void> _selectAccount(rust_api.AccountDto acc, {String folder = 'INBOX', bool autoSync = true}) async {
+    await _syncSub?.cancel();
+    await _searchSub?.cancel();
+    _searchCtrl.clear();
+    final folders = await rust_api.listAccountFolders(accountId: acc.id);
+    final msgs = await rust_api.listFolderMessages(
+      folderId: '${acc.id}:$folder',
+      limit: 50000,
+    );
+    if (!mounted) return;
+    setState(() {
+      _activeAccount = acc;
+      _activeFolderImapName = folder;
+      _folders = folders;
+      _resetMessageBuffer(msgs);
+      _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
+      _syncing = false;
+      _searchingServer = false;
+      _activeSearchQuery = '';
+      _syncStatusText = null;
+      _searchStatusText = null;
+      _navIndex = 0;
+    });
+    if (autoSync && (acc.hasOauthTokens || acc.imapHost != 'mail.example.com')) {
+      _streamSyncActiveFolder();
+    }
+  }
+
+  Future<void> _openAddAccount() async {
+    final added = await showDialog<rust_api.AccountDto>(
+      context: context,
+      builder: (_) => const AccountSetupDialog(),
+    );
+    if (added == null) return;
+    final accounts = await rust_api.listAccounts();
+    if (!mounted) return;
+    setState(() => _accounts = accounts);
+    await _selectAccount(added, folder: 'INBOX', autoSync: true);
+  }
+
+  /// Real-time 2-pass streaming IMAP sync:
+  /// Pass 1 streams headers for the configured time window (e.g. 90d) or Entire Mailbox (0)
+  /// newest-first in <1s; Pass 2 streams full bodies & threat reports for uncached messages.
+  Future<void> _streamSyncActiveFolder() async {
+    final acc = _activeAccount;
+    if (acc == null) {
+      await _openAddAccount();
+      return;
+    }
+    await _syncSub?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _syncing = true;
+      _syncStatusText =
+          'Connecting to ${acc.imapHost}:${acc.imapPort} (${_syncWindowLabel(_syncWindowDays)})…';
+    });
+
+    final stream = rust_api.streamSyncAccountFolder(
+      accountId: acc.id,
+      folderName: _activeFolderImapName,
+      syncWindowDays: _syncWindowDays,
+      bodyLimit: 50,
+    );
+
+    _syncSub = stream.listen(
+      (event) async {
+        if (!mounted) return;
+        switch (event.eventKind) {
+          case 'status':
+            setState(() => _syncStatusText = event.statusText);
+            break;
+          case 'folders':
+            final updatedFolders = await rust_api.listAccountFolders(accountId: acc.id);
+            if (!mounted) return;
+            setState(() {
+              _folders = updatedFolders;
+              _syncStatusText = event.statusText;
+            });
+            break;
+          case 'message':
+            final msg = event.message;
+            // Only live-merge into the visible list if we aren't currently viewing a search query
+            if (msg != null && _activeSearchQuery.isEmpty) {
+              _mergeStreamMessage(msg);
+            }
+            break;
+          case 'done':
+            if (_activeSearchQuery.isEmpty) {
+              _flushMessageBuffer();
+              await _reloadActiveFolderFromVault();
+            }
+            setState(() {
+              _syncing = false;
+              _syncStatusText = null;
+            });
+            if (event.statusText != null && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(event.statusText!)),
+              );
+            }
+            break;
+          case 'error':
+            setState(() {
+              _syncing = false;
+              _syncStatusText = null;
+            });
+            if (event.statusText != null && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  backgroundColor: MailMasterTheme.criticalRed,
+                  content: Text('Sync error: ${event.statusText!}'),
+                ),
+              );
+            }
+            break;
+        }
+      },
+      onError: (Object err) {
+        if (!mounted) return;
+        setState(() {
+          _syncing = false;
+          _syncStatusText = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: MailMasterTheme.criticalRed,
+            content: Text('IMAP Sync error: $err'),
+          ),
+        );
+      },
+      onDone: () {
+        if (!mounted) return;
+        if (_syncing) {
+          setState(() {
+            _syncing = false;
+            _syncStatusText = null;
+          });
+        }
+      },
+    );
+  }
+
+  Future<void> _seedThreatLab() async {
+    rust_api.AccountDto? acc = _activeAccount;
+    if (acc == null) {
+      acc = await rust_api.saveAccount(
+        displayName: 'Security Threat Lab',
+        email: 'lab@example.com',
+        accountKind: 'standard_imap',
+        authMethod: 'password',
+        imapHost: 'mail.example.com',
+        imapPort: 993,
+        imapTlsMode: 'implicit_tls',
+        smtpHost: 'mail.example.com',
+        smtpPort: 465,
+        smtpTlsMode: 'implicit_tls',
+        username: 'lab@example.com',
+        password: '',
+        mailcowBaseUrl: null,
+        mailcowApiKey: null,
+        pinnedSpkiSha256: null,
+        pendingOauthId: null,
+      );
+      _accounts = await rust_api.listAccounts();
+      _activeAccount = acc;
+    }
+
+    final outcome = await rust_api.seedSecurityThreatLab(accountId: acc.id);
+    final msgs = await rust_api.listFolderMessages(
+      folderId: outcome.inboxFolderId,
+      limit: 50,
+    );
+    if (!mounted) return;
+    setState(() {
+      _activeFolderImapName = 'INBOX';
+      _resetMessageBuffer(msgs);
+      _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
+      _navIndex = 0;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Loaded ${outcome.messagesSynced} threat-lab emails (${outcome.highRiskFlagged} high/critical caught by Rust engine)',
+        ),
+      ),
+    );
+  }
+
+  /// Hybrid instant local encrypted FTS5 search + high-speed on-the-fly IMAP server search
+  /// for finding older messages outside the current sync window.
+  Future<void> _runSearch(String rawQuery) async {
+    final acc = _activeAccount;
+    if (acc == null) return;
+    await _searchSub?.cancel();
+    final q = rawQuery.trim();
+    if (q.isEmpty) {
+      final msgs = await rust_api.listFolderMessages(
+        folderId: '${acc.id}:$_activeFolderImapName',
+        limit: 50000,
+      );
+      if (!mounted) return;
+      setState(() {
+        _activeSearchQuery = '';
+        _searchingServer = false;
+        _searchStatusText = null;
+        _resetMessageBuffer(msgs);
+      });
+      return;
+    }
+
+    setState(() {
+      _activeSearchQuery = q;
+      _searchingServer = false;
+      _searchStatusText = 'Searching encrypted vault…';
+    });
+
+    List<rust_api.MessageSummaryDto> localHits = [];
+    try {
+      localHits = await rust_api.searchEncryptedMessages(query: q, limit: 200);
+    } catch (_) {}
+    if (!mounted || _activeSearchQuery != q) return;
+
+    final isLiveAccount = acc.hasOauthTokens || acc.imapHost != 'mail.example.com';
+    setState(() {
+      _resetMessageBuffer(localHits);
+      _selectedMessageId = localHits.isNotEmpty ? localHits.first.id : null;
+      _searchingServer = _includeServerSearch && isLiveAccount;
+      _searchStatusText = (_includeServerSearch && isLiveAccount)
+          ? 'Vault: ${localHits.length} hit(s) • Searching ${acc.imapHost} for older mail…'
+          : 'Vault search: ${localHits.length} hit(s) for "$q"';
+    });
+
+    if (!_includeServerSearch || !isLiveAccount) return;
+
+    final stream = rust_api.streamSearchAccountServer(
+      accountId: acc.id,
+      folderName: _activeFolderImapName,
+      query: q,
+      limit: 100,
+    );
+
+    _searchSub = stream.listen(
+      (event) {
+        if (!mounted || _activeSearchQuery != q) return;
+        switch (event.eventKind) {
+          case 'status':
+            setState(() => _searchStatusText = event.statusText);
+            break;
+          case 'message':
+            final msg = event.message;
+            if (msg != null) {
+              _mergeStreamMessage(msg);
+            }
+            break;
+          case 'done':
+            _flushMessageBuffer();
+            setState(() {
+              _searchingServer = false;
+              _searchStatusText =
+                  '${event.statusText ?? "Server search complete"} (${_messages.length} total shown)';
+            });
+            break;
+          case 'error':
+            setState(() {
+              _searchingServer = false;
+              _searchStatusText = 'Vault: ${localHits.length} • Server search error: ${event.statusText}';
+            });
+            break;
+        }
+      },
+      onError: (Object err) {
+        if (!mounted || _activeSearchQuery != q) return;
+        setState(() {
+          _searchingServer = false;
+          _searchStatusText = 'Vault: ${localHits.length} • Server search failed: $err';
+        });
+      },
+      onDone: () {
+        if (!mounted || _activeSearchQuery != q) return;
+        if (_searchingServer) {
+          setState(() => _searchingServer = false);
+        }
+      },
+    );
+  }
+
+  Future<void> _openCompose({
+    String? initialTo,
+    String? initialCc,
+    String? initialSubject,
+    String? initialBodyPlain,
+  }) async {
+    final acc = _activeAccount;
+    if (acc == null) {
+      await _openAddAccount();
+      return;
+    }
+    final isWide = MediaQuery.of(context).size.width >= 900;
+    String? res;
+    if (isWide) {
+      res = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => Dialog(
+          backgroundColor: MailMasterTheme.surfaceDark,
+          insetPadding: const EdgeInsets.all(24),
+          child: SizedBox(
+            width: 960,
+            height: 760,
+            child: ComposeDialog(
+              account: acc,
+              initialTo: initialTo,
+              initialCc: initialCc,
+              initialSubject: initialSubject,
+              initialBodyPlain: initialBodyPlain,
+            ),
+          ),
+        ),
+      );
+    } else {
+      res = await Navigator.of(context).push<String>(
+        MaterialPageRoute(
+          fullscreenDialog: true,
+          builder: (_) => ComposeDialog(
+            account: acc,
+            initialTo: initialTo,
+            initialCc: initialCc,
+            initialSubject: initialSubject,
+            initialBodyPlain: initialBodyPlain,
+          ),
+        ),
+      );
+    }
+    if (res != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Sent securely via TLS: $res')),
+      );
+    }
+  }
+
+  void _replyToDetail(rust_api.MessageDetailDto detail) {
+    final target = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
+        ? detail.replyTo!.trim()
+        : detail.fromAddress;
+    final subj = detail.subject.toLowerCase().startsWith('re:')
+        ? detail.subject
+        : 'Re: ${detail.subject}';
+    final quoted = detail.bodyText.split('\n').map((line) => '> $line').join('\n');
+    _openCompose(
+      initialTo: target,
+      initialSubject: subj,
+      initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
+    );
+  }
+
+  void _replyAllToDetail(rust_api.MessageDetailDto detail) {
+    final own = (_activeAccount?.email ?? '').trim().toLowerCase();
+    final primary = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
+        ? detail.replyTo!.trim()
+        : detail.fromAddress.trim();
+
+    final seen = <String>{};
+    final toList = <String>[];
+    final ccList = <String>[];
+
+    void addUnique(String raw, List<String> dest) {
+      final clean = raw.trim();
+      final lower = clean.toLowerCase();
+      if (clean.isEmpty || lower == own || seen.contains(lower)) return;
+      seen.add(lower);
+      dest.add(clean);
+    }
+
+    addUnique(primary, toList);
+    addUnique(detail.fromAddress, toList);
+    for (final a in detail.toAddresses) {
+      addUnique(a, toList);
+    }
+    for (final a in detail.ccAddresses) {
+      addUnique(a, ccList);
+    }
+    if (toList.isEmpty && primary.isNotEmpty) {
+      toList.add(primary);
+    }
+
+    final subj = detail.subject.toLowerCase().startsWith('re:')
+        ? detail.subject
+        : 'Re: ${detail.subject}';
+    final quoted = detail.bodyText.split('\n').map((line) => '> $line').join('\n');
+    _openCompose(
+      initialTo: toList.join(', '),
+      initialCc: ccList.isNotEmpty ? ccList.join(', ') : null,
+      initialSubject: subj,
+      initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
+    );
+  }
+
+  void _forwardDetail(rust_api.MessageDetailDto detail) {
+    final subj = detail.subject.toLowerCase().startsWith('fwd:')
+        ? detail.subject
+        : 'Fwd: ${detail.subject}';
+    _openCompose(
+      initialSubject: subj,
+      initialBodyPlain:
+          '\n\n---------- Forwarded message ----------\nFrom: ${detail.fromAddress}\nSubject: ${detail.subject}\n\n${detail.bodyText}',
+    );
+  }
+
+  Future<void> _reloadActiveFolderFromVault() async {
+    final acc = _activeAccount;
+    if (acc == null) return;
+    final folders = await rust_api.listAccountFolders(accountId: acc.id);
+    final msgs = await rust_api.listFolderMessages(
+      folderId: '${acc.id}:$_activeFolderImapName',
+      limit: 50000,
+    );
+    if (!mounted) return;
+    setState(() {
+      _folders = folders;
+      _resetMessageBuffer(msgs);
+      _selectedIds.removeWhere((id) => !_messageMap.containsKey(id));
+      if (_selectedIds.isEmpty) _selectionMode = false;
+      if (_selectedMessageId != null && !_messageMap.containsKey(_selectedMessageId)) {
+        _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
+      }
+    });
+  }
+
+  Future<void> _reportSpamIds(List<String> ids) async {
+    final acc = _activeAccount;
+    if (acc == null || ids.isEmpty) return;
+    try {
+      final msg = await rust_api.reportMessagesAsSpam(accountId: acc.id, messageIds: ids);
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Report spam failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _moveIdsToFolder(List<String> ids, String targetFolderImapName) async {
+    final acc = _activeAccount;
+    if (acc == null || ids.isEmpty) return;
+    try {
+      final count = await rust_api.moveMessagesToFolder(
+        accountId: acc.id,
+        messageIds: ids,
+        targetFolderImapName: targetFolderImapName,
+      );
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Moved $count message(s) to $targetFolderImapName')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Move failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _deleteIds(List<String> ids) async {
+    final acc = _activeAccount;
+    if (acc == null || ids.isEmpty) return;
+    try {
+      final count = await rust_api.deleteMessages(accountId: acc.id, messageIds: ids);
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Deleted $count message(s)')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Delete failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _setFlagsOnIds(List<String> ids, {bool? isRead, bool? isStarred}) async {
+    final acc = _activeAccount;
+    if (acc == null || ids.isEmpty) return;
+    try {
+      await rust_api.setMessagesFlags(
+        accountId: acc.id,
+        messageIds: ids,
+        isRead: isRead,
+        isStarred: isStarred,
+      );
+      await _reloadActiveFolderFromVault();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Flag update failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _openCreateRuleFromMessage(rust_api.MessageDetailDto detail) async {
+    final acc = _activeAccount;
+    if (acc == null) return;
+    final res = await showDialog<MailRuleDialogResult>(
+      context: context,
+      builder: (_) => MailRuleEditorDialog(
+        account: acc,
+        folders: _folders,
+        sourceFolderImapName: _activeFolderImapName,
+        seedFrom: detail.fromAddress,
+        seedSubject: '',
+        onFolderCreated: _reloadActiveFolderFromVault,
+      ),
+    );
+    if (res == null) return;
+    if (res.runImmediately) {
+      try {
+        final exec = await rust_api.runMailRuleOnFolder(
+          accountId: acc.id,
+          folderImapName: _activeFolderImapName,
+          ruleId: res.savedRule.id,
+        );
+        await _reloadActiveFolderFromVault();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(exec.summary)));
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Rule run failed: $e')),
+        );
+      }
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved mail rule "${res.savedRule.name}"')),
+      );
+    }
+  }
+
+  Future<void> _promptCreateFolder() async {
+    final acc = _activeAccount;
+    if (acc == null) return;
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: MailMasterTheme.surfaceDark,
+        title: const Text('Create New IMAP Folder'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Folder Name (e.g. Receipts, Projects)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Create')),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (name == null || name.isEmpty) return;
+    try {
+      await rust_api.createAccountFolder(accountId: acc.id, folderName: name);
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Created IMAP folder "$name"')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Create folder failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _runAllRulesOnActiveFolder() async {
+    final acc = _activeAccount;
+    if (acc == null) return;
+    try {
+      final res = await rust_api.runAllMailRulesOnFolder(
+        accountId: acc.id,
+        folderImapName: _activeFolderImapName,
+      );
+      await _reloadActiveFolderFromVault();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.summary)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Run rules failed: $e')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_booting) {
+      return const Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 16),
+              Text('Unlocking SQLCipher 4 Encrypted Vault...'),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_bootError != null) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.error_outline, size: 48, color: MailMasterTheme.criticalRed),
+                const SizedBox(height: 12),
+                Text('Vault Initialization Error', style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 8),
+                SelectableText(_bootError!, textAlign: TextAlign.center),
+                const SizedBox(height: 16),
+                FilledButton(onPressed: _bootstrap, child: const Text('Retry')),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final isWide = MediaQuery.of(context).size.width >= 960;
+    final hasActiveFilter = _activeFilter != _InboxFilter.all || _activeSearchQuery.isNotEmpty;
+
+    return Scaffold(
+      drawer: isWide ? null : Drawer(child: SafeArea(child: _buildSidebarContents(closeDrawer: true))),
+      appBar: AppBar(
+        toolbarHeight: 50,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        backgroundColor: MailMasterTheme.surfaceDark,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, color: MailMasterTheme.borderDark),
+        ),
+        title: Row(
+          children: [
+            if (isWide) ...[
+              const Icon(Icons.security_rounded, color: MailMasterTheme.accentCyan, size: 20),
+              const SizedBox(width: 8),
+            ],
+            Flexible(
+              child: Text(
+                isWide
+                    ? 'MailMaster'
+                    : (_navIndex == 0
+                        ? _activeFolderImapName
+                        : (_navIndex == 1 ? 'Rules' : 'Mailcow')),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (_navIndex == 0) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: MailMasterTheme.surfaceElevated,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '${_visibleMessages.length}',
+                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.white60),
+                ),
+              ),
+            ],
+            if (isWide && _health != null) ...[
+              const SizedBox(width: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: MailMasterTheme.safeGreen.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: MailMasterTheme.safeGreen.withValues(alpha: 0.4)),
+                ),
+                child: Text(
+                  'v${_health!.engineVersion} • SQLCipher 4 • ${_health!.tlsEngine}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: MailMasterTheme.safeGreen,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          if (_navIndex == 0)
+            IconButton(
+              tooltip: _searchExpanded ? 'Hide Search' : 'Search Mail',
+              onPressed: () => setState(() {
+                _searchExpanded = !_searchExpanded;
+                if (!_searchExpanded && _activeSearchQuery.isNotEmpty) {
+                  _searchCtrl.clear();
+                  _runSearch('');
+                }
+              }),
+              icon: Icon(
+                _searchExpanded ? Icons.search_off_rounded : Icons.search_rounded,
+                size: 21,
+                color: (_searchExpanded || _activeSearchQuery.isNotEmpty)
+                    ? MailMasterTheme.accentCyan
+                    : null,
+              ),
+            ),
+          IconButton(
+            tooltip: 'Sync Live IMAP',
+            onPressed: _syncing ? null : _streamSyncActiveFolder,
+            icon: _syncing
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.sync_rounded, size: 21),
+          ),
+          if (_navIndex == 0)
+            IconButton(
+              tooltip: _optionsTrayExpanded ? 'Hide Options & Filters' : 'Filters & Options',
+              onPressed: () => setState(() => _optionsTrayExpanded = !_optionsTrayExpanded),
+              icon: Icon(
+                _optionsTrayExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                size: 24,
+                color: (_optionsTrayExpanded || hasActiveFilter || _selectionMode)
+                    ? MailMasterTheme.accentCyan
+                    : null,
+              ),
+            ),
+        ],
+      ),
+      floatingActionButton: isWide
+          ? FloatingActionButton.extended(
+              onPressed: _openCompose,
+              icon: const Icon(Icons.edit_rounded),
+              label: const Text('Compose'),
+            )
+          : FloatingActionButton(
+              mini: true,
+              tooltip: 'Compose',
+              onPressed: _openCompose,
+              child: const Icon(Icons.edit_rounded, size: 20),
+            ),
+      bottomNavigationBar: isWide
+          ? null
+          : NavigationBar(
+              height: 58,
+              selectedIndex: _navIndex,
+              onDestinationSelected: (i) => setState(() => _navIndex = i),
+              destinations: const [
+                NavigationDestination(icon: Icon(Icons.inbox_rounded, size: 20), label: 'Mail'),
+                NavigationDestination(icon: Icon(Icons.rule_folder_outlined, size: 20), label: 'Rules'),
+                NavigationDestination(icon: Icon(Icons.dns_rounded, size: 20), label: 'Mailcow'),
+              ],
+            ),
+      body: isWide ? _buildDesktopBody() : _buildMobileBody(),
+    );
+  }
+
+  Widget _buildSidebarContents({required bool closeDrawer}) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ListTile(
+          selected: _navIndex == 0,
+          leading: const Icon(Icons.inbox_rounded),
+          title: const Text('Protected Mail'),
+          onTap: () {
+            setState(() => _navIndex = 0);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        ListTile(
+          selected: _navIndex == 1,
+          leading: const Icon(Icons.rule_folder_outlined),
+          title: const Text('Filter Rules & Organize'),
+          onTap: () {
+            setState(() => _navIndex = 1);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        ListTile(
+          selected: _navIndex == 2,
+          leading: const Icon(Icons.dns_rounded),
+          title: const Text('Mailcow Security'),
+          onTap: () {
+            setState(() => _navIndex = 2);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        const Divider(),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Text('ACCOUNTS', style: TextStyle(fontSize: 11, color: Colors.white54)),
+        ),
+        ..._accounts.map(
+          (a) => ListTile(
+            dense: true,
+            selected: _activeAccount?.id == a.id,
+            leading: Icon(
+              a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
+              size: 18,
+              color: MailMasterTheme.accentCyan,
+            ),
+            title: Text(a.email, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              '${a.imapHost} • ${a.authMethod == 'oauth2' ? 'OAuth2' : 'IMAP'}',
+              style: const TextStyle(fontSize: 11),
+            ),
+            onTap: () async {
+              if (closeDrawer) Navigator.of(context).pop();
+              await _selectAccount(a, folder: 'INBOX', autoSync: true);
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: OutlinedButton.icon(
+            onPressed: () {
+              if (closeDrawer) Navigator.of(context).pop();
+              _openAddAccount();
+            },
+            icon: const Icon(Icons.add, size: 17),
+            label: const Text('Add Account'),
+          ),
+        ),
+        if (_folders.isNotEmpty) ...[
+          const Divider(),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+            child: Row(
+              children: [
+                const Text('FOLDERS', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                const Spacer(),
+                IconButton(
+                  tooltip: 'Create New IMAP Folder',
+                  iconSize: 17,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    if (closeDrawer) Navigator.of(context).pop();
+                    _promptCreateFolder();
+                  },
+                  icon: const Icon(Icons.create_new_folder_outlined, color: MailMasterTheme.accentCyan),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              children: _folders.map((f) {
+                final selected = f.imapName == _activeFolderImapName && _navIndex == 0;
+                return ListTile(
+                  dense: true,
+                  selected: selected,
+                  leading: Icon(_folderIcon(f.role), size: 18),
+                  title: Text(f.displayName, overflow: TextOverflow.ellipsis),
+                  onTap: () async {
+                    if (closeDrawer) Navigator.of(context).pop();
+                    if (_activeAccount != null) {
+                      await _selectAccount(_activeAccount!, folder: f.imapName, autoSync: true);
+                    }
+                  },
+                );
+              }).toList(),
+            ),
+          ),
+        ] else
+          const Spacer(),
+        if (_health != null) ...[
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Text(
+              'MailMaster v${_health!.engineVersion} • SQLCipher 4',
+              style: const TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                color: Colors.white54,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  IconData _folderIcon(String role) {
+    switch (role) {
+      case 'inbox':
+        return Icons.inbox_rounded;
+      case 'sent':
+        return Icons.send_outlined;
+      case 'drafts':
+        return Icons.drafts_outlined;
+      case 'junk':
+        return Icons.report_gmailerrorred_outlined;
+      case 'trash':
+        return Icons.delete_outline;
+      case 'archive':
+        return Icons.archive_outlined;
+      default:
+        return Icons.folder_outlined;
+    }
+  }
+
+  Widget _buildDesktopBody() {
+    return Row(
+      children: [
+        Container(
+          width: 250,
+          decoration: const BoxDecoration(
+            color: MailMasterTheme.surfaceDark,
+            border: Border(right: BorderSide(color: MailMasterTheme.borderDark)),
+          ),
+          child: _buildSidebarContents(closeDrawer: false),
+        ),
+        if (_navIndex == 1)
+          Expanded(
+            child: MailRulesView(
+              account: _activeAccount,
+              folders: _folders,
+              activeFolderImapName: _activeFolderImapName,
+              onFoldersChanged: _reloadActiveFolderFromVault,
+              onMessagesChanged: _reloadActiveFolderFromVault,
+            ),
+          )
+        else if (_navIndex == 2)
+          Expanded(child: MailcowToolsView(account: _activeAccount))
+        else ...[
+          SizedBox(
+            width: 430,
+            child: Container(
+              decoration: const BoxDecoration(
+                border: Border(right: BorderSide(color: MailMasterTheme.borderDark)),
+              ),
+              child: _buildMessageList(openDetailPage: false),
+            ),
+          ),
+          Expanded(
+            child: _selectedMessageId != null
+                ? MessageViewer(
+                    messageId: _selectedMessageId!,
+                    activeAccountEmail: _activeAccount?.email,
+                    folders: _folders,
+                    onReply: _replyToDetail,
+                    onReplyAll: _replyAllToDetail,
+                    onForward: _forwardDetail,
+                    onReportSpam: (d) => _reportSpamIds([d.id]),
+                    onMoveToFolder: (d, folder) => _moveIdsToFolder([d.id], folder),
+                    onDelete: (d) => _deleteIds([d.id]),
+                    onToggleStar: (d, star) => _setFlagsOnIds([d.id], isStarred: star),
+                    onMarkUnread: (d) => _setFlagsOnIds([d.id], isRead: false),
+                    onCreateRuleFromMessage: _openCreateRuleFromMessage,
+                  )
+                : _buildEmptyViewer(),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildMobileBody() {
+    if (_navIndex == 1) {
+      return MailRulesView(
+        account: _activeAccount,
+        folders: _folders,
+        activeFolderImapName: _activeFolderImapName,
+        onFoldersChanged: _reloadActiveFolderFromVault,
+        onMessagesChanged: _reloadActiveFolderFromVault,
+      );
+    }
+    if (_navIndex == 2) {
+      return MailcowToolsView(account: _activeAccount);
+    }
+    return _buildMessageList(openDetailPage: true);
+  }
+
+  Widget _buildMessageList({required bool openDetailPage}) {
+    final visible = _visibleMessages;
+    final showSearch = _searchExpanded || _activeSearchQuery.isNotEmpty;
+    final showStatusLine = _searchingServer || (_searchStatusText != null && showSearch);
+
+    return Column(
+      children: [
+        // Ultra-thin 2px progress bar when syncing/searching (zero vertical bloat!)
+        if (_syncing || _searchingServer) const LinearProgressIndicator(minHeight: 2),
+        if (showStatusLine && _searchStatusText != null)
+          Container(
+            width: double.infinity,
+            color: MailMasterTheme.surfaceElevated,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Text(
+              _searchStatusText!,
+              style: const TextStyle(
+                fontSize: 11,
+                color: MailMasterTheme.accentCyan,
+                fontFamily: 'monospace',
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+
+        // On-demand Collapsible Search Bar (hidden until user taps Search icon)
+        if (showSearch)
+          Container(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+            decoration: const BoxDecoration(
+              color: MailMasterTheme.surfaceDark,
+              border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtrl,
+                    autofocus: _activeSearchQuery.isEmpty,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: _runSearch,
+                    decoration: InputDecoration(
+                      hintText: _includeServerSearch
+                          ? 'Search vault + live server…'
+                          : 'Search encrypted vault…',
+                      prefixIcon: IconButton(
+                        tooltip: 'Run Search',
+                        icon: const Icon(Icons.search, size: 19),
+                        onPressed: () => _runSearch(_searchCtrl.text),
+                      ),
+                      suffixIcon: _searchCtrl.text.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear, size: 17),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                _runSearch('');
+                              },
+                            )
+                          : null,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                FilterChip(
+                  visualDensity: VisualDensity.compact,
+                  selected: _includeServerSearch,
+                  onSelected: (v) {
+                    setState(() => _includeServerSearch = v);
+                    if (_searchCtrl.text.trim().isNotEmpty) {
+                      _runSearch(_searchCtrl.text);
+                    }
+                  },
+                  label: const Text('Server', style: TextStyle(fontSize: 11)),
+                ),
+              ],
+            ),
+          ),
+
+        // On-demand Collapsible Flat Options & Filter Dropdown Tray (hidden by default!)
+        AnimatedSize(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          child: _optionsTrayExpanded
+              ? Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                  decoration: const BoxDecoration(
+                    color: MailMasterTheme.surfaceElevated,
+                    border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Row 1: Quick Filter Chips
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            _filterChip('All', _InboxFilter.all),
+                            const SizedBox(width: 6),
+                            _filterChip('Unread', _InboxFilter.unread),
+                            const SizedBox(width: 6),
+                            _filterChip('Starred', _InboxFilter.starred),
+                            const SizedBox(width: 6),
+                            _filterChip('Attachments', _InboxFilter.attachments),
+                            const SizedBox(width: 6),
+                            _filterChip('High Risk', _InboxFilter.highRisk),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      // Row 2: Sync Window + Organization & Utility Tools
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          PopupMenuButton<int>(
+                            tooltip: 'Choose how far back to sync this folder',
+                            onSelected: _changeSyncWindow,
+                            itemBuilder: (_) => _syncWindowOptions
+                                .map(
+                                  (opt) => PopupMenuItem<int>(
+                                    value: opt.$1,
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          opt.$1 == _syncWindowDays
+                                              ? Icons.radio_button_checked
+                                              : Icons.radio_button_off,
+                                          size: 16,
+                                          color: opt.$1 == _syncWindowDays
+                                              ? MailMasterTheme.accentCyan
+                                              : Colors.white54,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(opt.$2),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: MailMasterTheme.surfaceDark,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: MailMasterTheme.borderDark),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.history_rounded, size: 14, color: MailMasterTheme.accentCyan),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    'Window: ${_syncWindowLabel(_syncWindowDays)}',
+                                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                                  ),
+                                  const Icon(Icons.arrow_drop_down, size: 15),
+                                ],
+                              ),
+                            ),
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(
+                              _selectionMode ? Icons.close : Icons.checklist_rounded,
+                              size: 15,
+                              color: MailMasterTheme.accentCyan,
+                            ),
+                            label: Text(
+                              _selectionMode ? 'Done Selecting' : 'Select Mail',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            onPressed: () => setState(() {
+                              _selectionMode = !_selectionMode;
+                              if (!_selectionMode) _selectedIds.clear();
+                              _optionsTrayExpanded = false;
+                            }),
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.auto_fix_high_rounded, size: 15, color: MailMasterTheme.accentCyan),
+                            label: const Text('Run Rules', style: TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              setState(() => _optionsTrayExpanded = false);
+                              _runAllRulesOnActiveFolder();
+                            },
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.person_add_alt_1_rounded, size: 15),
+                            label: const Text('Add Account', style: TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              setState(() => _optionsTrayExpanded = false);
+                              _openAddAccount();
+                            },
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.science_outlined, size: 15),
+                            label: const Text('Threat Lab', style: TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              setState(() => _optionsTrayExpanded = false);
+                              _seedThreatLab();
+                            },
+                          ),
+                        ],
+                      ),
+                      if (_syncing && _syncStatusText != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          _syncStatusText!,
+                          style: const TextStyle(fontSize: 11, color: MailMasterTheme.accentCyan, fontFamily: 'monospace'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+
+        // Compact single-line indicator ONLY if a non-default filter is active while tray is collapsed
+        if (!_optionsTrayExpanded && _activeFilter != _InboxFilter.all)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: const BoxDecoration(
+              color: MailMasterTheme.surfaceElevated,
+              border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+            ),
+            child: Row(
+              children: [
+                Text(
+                  'Filter: ${_activeFilter.name.toUpperCase()} (${visible.length})',
+                  style: const TextStyle(fontSize: 11.5, color: MailMasterTheme.accentCyan, fontWeight: FontWeight.w600),
+                ),
+                const Spacer(),
+                InkWell(
+                  onTap: () => setState(() => _activeFilter = _InboxFilter.all),
+                  child: const Text('Clear', style: TextStyle(fontSize: 11.5, color: Colors.white70)),
+                ),
+              ],
+            ),
+          ),
+
+        // Bulk Multi-Select Organization Action Bar (only shown when actively selecting messages)
+        if (_selectionMode)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: const BoxDecoration(
+              color: MailMasterTheme.surfaceElevated,
+              border: Border(bottom: BorderSide(color: MailMasterTheme.accentCyan)),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Text(
+                    '${_selectedIds.length} sel',
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: MailMasterTheme.accentCyan, fontSize: 12.5),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() {
+                      if (_selectedIds.length == visible.length) {
+                        _selectedIds.clear();
+                      } else {
+                        _selectedIds
+                          ..clear()
+                          ..addAll(visible.map((m) => m.id));
+                      }
+                    }),
+                    child: Text(_selectedIds.length == visible.length ? 'None' : 'All'),
+                  ),
+                  if (_folders.isNotEmpty)
+                    PopupMenuButton<String>(
+                      tooltip: 'Move selected to folder',
+                      onSelected: (target) => _moveIdsToFolder(_selectedIds.toList(), target),
+                      itemBuilder: (_) => _folders
+                          .map((f) => PopupMenuItem<String>(value: f.imapName, child: Text(f.displayName)))
+                          .toList(),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                        child: Row(
+                          children: [
+                            Icon(Icons.drive_file_move_outline, size: 17),
+                            SizedBox(width: 4),
+                            Text('Move', style: TextStyle(fontSize: 12.5)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: 'Mark Read',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => _setFlagsOnIds(_selectedIds.toList(), isRead: true),
+                    icon: const Icon(Icons.mark_email_read_outlined, size: 18),
+                  ),
+                  IconButton(
+                    tooltip: 'Mark Unread',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => _setFlagsOnIds(_selectedIds.toList(), isRead: false),
+                    icon: const Icon(Icons.mark_email_unread_outlined, size: 18),
+                  ),
+                  IconButton(
+                    tooltip: 'Star Selected',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => _setFlagsOnIds(_selectedIds.toList(), isStarred: true),
+                    icon: const Icon(Icons.star_outline_rounded, size: 18, color: MailMasterTheme.warnAmber),
+                  ),
+                  IconButton(
+                    tooltip: 'Report Spam',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => _reportSpamIds(_selectedIds.toList()),
+                    icon: const Icon(Icons.report_gmailerrorred_rounded, size: 18, color: MailMasterTheme.warnAmber),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete Selected',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _selectedIds.isEmpty ? null : () => _deleteIds(_selectedIds.toList()),
+                    icon: const Icon(Icons.delete_outline, size: 18, color: MailMasterTheme.criticalRed),
+                  ),
+                  IconButton(
+                    tooltip: 'Close Selection',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => setState(() {
+                      _selectionMode = false;
+                      _selectedIds.clear();
+                    }),
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: visible.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          (_syncing || _searchingServer)
+                              ? Icons.cloud_download_outlined
+                              : Icons.shield_moon_outlined,
+                          size: 48,
+                          color: (_syncing || _searchingServer)
+                              ? MailMasterTheme.accentCyan
+                              : Colors.white38,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _searchingServer
+                              ? 'Searching Live IMAP Server…'
+                              : _syncing
+                                  ? 'Streaming Encrypted Mail…'
+                                  : _activeFilter != _InboxFilter.all
+                                      ? 'No Messages Match Filter'
+                                      : _activeSearchQuery.isNotEmpty
+                                          ? 'No Matches Found'
+                                          : 'Vault Unlocked & Ready',
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          _searchingServer
+                              ? (_searchStatusText ?? 'Querying older messages on the fly…')
+                              : _syncing
+                                  ? (_syncStatusText ?? 'Fetching headers over TLS 1.3…')
+                                  : _activeFilter != _InboxFilter.all
+                                      ? 'Switch back to All to view every message in $_activeFolderImapName.'
+                                      : _activeSearchQuery.isNotEmpty
+                                          ? 'Try another search term or enable Server Search to query older mail.'
+                                          : 'Connect an email account via OAuth2 (Google / Xtremission / custom portal) or IMAP/SMTP, or load the Security Threat Lab to test XSS, phishing, homograph & attachment defenses.',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white60, fontSize: 13),
+                        ),
+                        if (_activeFilter != _InboxFilter.all) ...[
+                          const SizedBox(height: 12),
+                          OutlinedButton(
+                            onPressed: () => setState(() => _activeFilter = _InboxFilter.all),
+                            child: const Text('Clear Filter'),
+                          ),
+                        ] else if (!_syncing && !_searchingServer && _activeSearchQuery.isEmpty) ...[
+                          const SizedBox(height: 14),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              FilledButton.icon(
+                                onPressed: _openAddAccount,
+                                icon: const Icon(Icons.dns_rounded, size: 17),
+                                label: const Text('Add Account'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: _seedThreatLab,
+                                icon: const Icon(Icons.science_outlined, size: 17),
+                                label: const Text('Load Threat Lab'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _streamSyncActiveFolder,
+                  child: ListView.separated(
+                    itemCount: visible.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                    itemBuilder: (context, idx) {
+                      final m = visible[idx];
+                      final isChecked = _selectedIds.contains(m.id);
+                      final selected = (!_selectionMode && !openDetailPage && m.id == _selectedMessageId) ||
+                          (_selectionMode && isChecked);
+                      final color = MailMasterTheme.threatColor(m.threatLevel);
+                      final dt = DateTime.fromMillisecondsSinceEpoch(m.dateUnix.toInt() * 1000);
+                      final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
+                      final senderLabel = m.fromDisplay.trim().isNotEmpty
+                          ? '${m.fromDisplay} <${m.fromAddress}>'
+                          : m.fromAddress;
+
+                      return InkWell(
+                        onLongPress: () {
+                          setState(() {
+                            _selectionMode = true;
+                            _selectedIds.add(m.id);
+                          });
+                        },
+                        onTap: () {
+                          if (_selectionMode) {
+                            setState(() {
+                              if (isChecked) {
+                                _selectedIds.remove(m.id);
+                                if (_selectedIds.isEmpty) _selectionMode = false;
+                              } else {
+                                _selectedIds.add(m.id);
+                              }
+                            });
+                            return;
+                          }
+                          if (openDetailPage) {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (detailCtx) => Scaffold(
+                                  body: SafeArea(
+                                    child: MessageViewer(
+                                      messageId: m.id,
+                                      showBackButton: true,
+                                      activeAccountEmail: _activeAccount?.email,
+                                      folders: _folders,
+                                      onReply: (detail) {
+                                        Navigator.of(detailCtx).pop();
+                                        _replyToDetail(detail);
+                                      },
+                                      onReplyAll: (detail) {
+                                        Navigator.of(detailCtx).pop();
+                                        _replyAllToDetail(detail);
+                                      },
+                                      onForward: (detail) {
+                                        Navigator.of(detailCtx).pop();
+                                        _forwardDetail(detail);
+                                      },
+                                      onReportSpam: (detail) async {
+                                        await _reportSpamIds([detail.id]);
+                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                                      },
+                                      onMoveToFolder: (detail, target) async {
+                                        await _moveIdsToFolder([detail.id], target);
+                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                                      },
+                                      onDelete: (detail) async {
+                                        await _deleteIds([detail.id]);
+                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                                      },
+                                      onToggleStar: (detail, star) =>
+                                          _setFlagsOnIds([detail.id], isStarred: star),
+                                      onMarkUnread: (detail) async {
+                                        await _setFlagsOnIds([detail.id], isRead: false);
+                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                                      },
+                                      onCreateRuleFromMessage: _openCreateRuleFromMessage,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          } else {
+                            setState(() => _selectedMessageId = m.id);
+                          }
+                        },
+                        child: Container(
+                          color: selected
+                              ? MailMasterTheme.accentCyan.withValues(alpha: 0.14)
+                              : Colors.transparent,
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  if (_selectionMode) ...[
+                                    Icon(
+                                      isChecked ? Icons.check_box : Icons.check_box_outline_blank,
+                                      size: 20,
+                                      color: isChecked ? MailMasterTheme.accentCyan : Colors.white54,
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  Container(
+                                    padding: const EdgeInsets.all(4),
+                                    decoration: BoxDecoration(
+                                      color: color.withValues(alpha: 0.18),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Icon(
+                                      MailMasterTheme.threatIcon(m.threatLevel),
+                                      color: color,
+                                      size: 14,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      senderLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 12,
+                                        color: MailMasterTheme.accentCyan,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    dateStr,
+                                    style: const TextStyle(fontSize: 11.5, color: Colors.white54),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  InkWell(
+                                    onTap: () => _setFlagsOnIds([m.id], isStarred: !m.isStarred),
+                                    child: Icon(
+                                      m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
+                                      size: 18,
+                                      color: m.isStarred ? MailMasterTheme.warnAmber : Colors.white30,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              // Hero Subject Line (>= 2x previous 14px font size -> 28px!)
+                              Text(
+                                m.subject.isEmpty ? '(No Subject)' : m.subject,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 28,
+                                  height: 1.18,
+                                  letterSpacing: -0.2,
+                                  fontWeight: m.isRead ? FontWeight.w600 : FontWeight.w800,
+                                  color: m.isRead
+                                      ? Colors.white.withValues(alpha: 0.88)
+                                      : Colors.white,
+                                ),
+                              ),
+                              if (m.snippet.trim().isNotEmpty) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  m.snippet,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 13, color: Colors.white60),
+                                ),
+                              ],
+                              const SizedBox(height: 7),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  _miniTag(m.threatLevel.toUpperCase(), color),
+                                  if (!m.isRead) _miniTag('UNREAD', MailMasterTheme.accentCyan),
+                                  if (m.hasAttachments)
+                                    _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                                  if (m.rspamdScore != null)
+                                    _miniTag(
+                                      'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
+                                      Colors.white70,
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _filterChip(String label, _InboxFilter value) {
+    final selected = _activeFilter == value;
+    return ChoiceChip(
+      visualDensity: VisualDensity.compact,
+      selected: selected,
+      onSelected: (_) => setState(() => _activeFilter = value),
+      label: Text(label, style: const TextStyle(fontSize: 11.5)),
+    );
+  }
+
+  Widget _miniTag(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+      ),
+    );
+  }
+
+  Widget _buildEmptyViewer() {
+    return const Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.lock_outline_rounded, size: 54, color: Colors.white24),
+          SizedBox(height: 10),
+          Text('Select a message to inspect safely', style: TextStyle(color: Colors.white54)),
+        ],
+      ),
+    );
+  }
+}

@@ -1,0 +1,5 @@
+rust_input: crate::api
+rust_root: rust/crates/core-ffi
+dart_output: app/lib/src/rust
+dart_entrypoint_class_name: MailMasterBridge
+stop_on_error: true

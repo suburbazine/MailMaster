@@ -1,0 +1,167 @@
+name: MailMaster CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metadata-and-changelog:
+    name: Version Parity & Changelog Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version parity across Flutter, Rust, and Windows Runner.rc
+        shell: bash
+        run: |
+          set -euo pipefail
+          pubspec_full=$(awk -F': ' '/^version:/{print $2; exit}' app/pubspec.yaml | tr -d '[:space:]')
+          pubspec_ver="${pubspec_full%%+*}"
+          pubspec_build="${pubspec_full##*+}"
+          rust_ver=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' rust/Cargo.toml)
+          rc_ver=$(awk -F'"' '/#define VERSION_AS_STRING "/{print $2; exit}' app/windows/runner/Runner.rc)
+          rc_num=$(awk '/#define VERSION_AS_NUMBER [0-9]/{print $3; exit}' app/windows/runner/Runner.rc | tr -d '\r')
+          expected_rc_num="${pubspec_ver//./,},${pubspec_build}"
+
+          echo "pubspec=${pubspec_ver}+${pubspec_build}  rust=${rust_ver}  Runner.rc=${rc_ver} (${rc_num})"
+          [ "$pubspec_ver" = "$rust_ver" ] || { echo "::error::pubspec.yaml ($pubspec_ver) != Cargo.toml ($rust_ver)"; exit 1; }
+          [ "$pubspec_ver" = "$rc_ver" ] || { echo "::error::pubspec.yaml ($pubspec_ver) != Runner.rc ($rc_ver)"; exit 1; }
+          [ "$rc_num" = "$expected_rc_num" ] || { echo "::error::Runner.rc VERSION_AS_NUMBER ($rc_num) != $expected_rc_num"; exit 1; }
+
+      - name: Verify changelog extractor gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest=$(awk '/^## / { s=$0; sub(/^## /,"",s); sub(/^\[/,"",s); sub(/\].*$/,"",s); sub(/[[:space:]].*$/,"",s); print s; exit }' CHANGELOG.md)
+          [ -n "$newest" ] || { echo "::error::CHANGELOG.md has no version heading"; exit 1; }
+          echo "Newest changelog section: $newest"
+          bash scripts/changelog-section.sh "$newest" > /dev/null
+          if bash scripts/changelog-section.sh 99.99.99 > /dev/null 2>&1; then
+            echo "::error::changelog-section.sh returned content for non-existent version 99.99.99"
+            exit 1
+          fi
+
+  rust-security-tests:
+    name: Rust Core & Security Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - name: Run Rust workspace unit & security tests
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+  flutter-analyze-and-test:
+    name: Flutter Analyze & Widget Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, and test
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  android-build:
+    name: Android APK + Rust NDK Build
+    runs-on: ubuntu-latest
+    needs: [metadata-and-changelog]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: android-ndk
+      - uses: taiki-e/install-action@cargo-ndk
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Ensure Android NDK 28.2.13676358 is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_VER="28.2.13676358"
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VER}"
+          if [ ! -d "$NDK_DIR" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+      - name: Build Rust Android shared libraries
+        working-directory: rust
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/android/app/src/main/jniLibs build --release --locked -p core-ffi
+      - name: Build Android release APK (unsigned/debug-key CI check)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+  desktop-build:
+    name: Desktop Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [metadata-and-changelog]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            flutter_target: windows
+          - os: ubuntu-latest
+            flutter_target: linux
+          - os: macos-latest
+            flutter_target: macos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install Linux GTK build deps
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libsecret-1-dev libjsoncpp-dev ninja-build clang pkg-config
+      - name: Build Rust core-ffi release library
+        working-directory: rust
+        run: cargo build --release --locked -p core-ffi
+      - name: Build Flutter ${{ matrix.flutter_target }}
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build ${{ matrix.flutter_target }} --release
+      - name: Verify bundled native library (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster.exe)) { throw "mailmaster.exe missing" }
+          if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster_core.dll)) { throw "mailmaster_core.dll missing" }
