@@ -2,6 +2,19 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **Encrypted Calendar & CalDAV Sync (`CalendarView` + `core-protocols/dav.rs`):** Two-way CalDAV (`PROPFIND`, `calendar-multiget` `REPORT`, `PUT`, `DELETE`) supporting OAuth2 `Bearer` tokens (zero App Passwords on OAuth-enabled Mailcow SOGo) and Basic Auth fallback, interactive Month Grid + Agenda views, bounded RFC 5545 `RRULE` recurrence expansion, and Link Security Interstitial protection on all meeting URLs.
+- **Encrypted Contacts, CardDAV Sync & Outlook-Style Remembered Contacts (`ContactsView`):**
+  - Two-way CardDAV sync for Saved Contacts (`personal/`) and Read-Only Domain Directories.
+  - **Synced Remembered Contacts (Memory List):** Automatically remembers every outgoing recipient (`To` / `Cc` / `Bcc`) and backfills from the encrypted Sent folder (never auto-learning from unsolicited inbound spam), syncing across connected devices via a dedicated `mailmaster-collected/` CardDAV address book.
+  - Frecency-ranked recipient autocomplete inside the Composer (`To` / `Cc` / `Bcc`) with 1-tap **Forget (`×`)** synced across devices and 1-tap **Promote to Saved Contacts**.
+- **Explicit Email `.ics` Calendar Invite RSVP:** Detects `text/calendar` / `.ics` invites in decrypted emails and renders an explicit `Accept` / `Tentative` / `Decline` banner with sender authentication warnings (never auto-injecting spam invites into your calendar) and RFC 5546 iTIP `METHOD:REPLY` responses via SMTP.
+
+### Security
+- Zero-DTD WebDAV XML parser rejects `<!DOCTYPE` / `<!ENTITY` (immune to XXE / Billion Laughs), enforces hard size/recurrence bounds, blocks remote vCard `PHOTO` & iCal `ATTACH` URIs, and strips Unicode BiDi override controls across all calendar and contact fields.
+
 ## [0.1.6] - 2026-12-01
 
 ### Added

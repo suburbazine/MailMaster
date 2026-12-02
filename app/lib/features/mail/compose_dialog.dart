@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -55,6 +56,11 @@ class _ComposeDialogState extends State<ComposeDialog> {
   Map<String, dynamic>? _previewData;
   bool _loadingPreview = false;
 
+  // Outlook-style recipient autocomplete state (Saved + Synced Remembered Contacts)
+  TextEditingController? _activeRecipientCtrl;
+  List<rust_api.ContactSuggestionDto> _recipientSuggestions = [];
+  Timer? _autocompleteDebounce;
+
   static const List<(String, Color?)> _textColors = [
     ('Default', null),
     ('White', Color(0xFFFFFFFF)),
@@ -97,6 +103,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
 
   @override
   void dispose() {
+    _autocompleteDebounce?.cancel();
     _richCtrl.removeListener(_onRichChanged);
     _toCtrl.dispose();
     _ccCtrl.dispose();
@@ -106,6 +113,60 @@ class _ComposeDialogState extends State<ComposeDialog> {
     _htmlSourceCtrl.dispose();
     _editorFocusNode.dispose();
     super.dispose();
+  }
+
+  void _onRecipientFieldChanged(TextEditingController ctrl, String value) {
+    _activeRecipientCtrl = ctrl;
+    final rawToken = value.split(',').last.trim();
+    _autocompleteDebounce?.cancel();
+    if (rawToken.isEmpty) {
+      if (_recipientSuggestions.isNotEmpty) {
+        setState(() => _recipientSuggestions = []);
+      }
+      return;
+    }
+    _autocompleteDebounce = Timer(const Duration(milliseconds: 110), () async {
+      try {
+        final hits = await rust_api.autocompleteContacts(
+          accountId: widget.account.id,
+          query: rawToken,
+          limit: 6,
+        );
+        if (!mounted || _activeRecipientCtrl != ctrl) return;
+        setState(() => _recipientSuggestions = hits);
+      } catch (_) {}
+    });
+  }
+
+  void _applyRecipientSuggestion(rust_api.ContactSuggestionDto s) {
+    final ctrl = _activeRecipientCtrl ?? _toCtrl;
+    final parts = ctrl.text.split(',');
+    final prefix = parts.length > 1
+        ? '${parts.sublist(0, parts.length - 1).map((p) => p.trim()).where((p) => p.isNotEmpty).join(', ')}, '
+        : '';
+    final formatted = s.displayName.trim().isNotEmpty &&
+            s.displayName.trim().toLowerCase() != s.email.trim().toLowerCase()
+        ? '${s.displayName.trim()} <${s.email.trim()}>'
+        : s.email.trim();
+    final updated = '$prefix$formatted, ';
+    ctrl.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: updated.length),
+    );
+    setState(() => _recipientSuggestions = []);
+  }
+
+  Future<void> _forgetSuggestion(rust_api.ContactSuggestionDto s) async {
+    try {
+      await rust_api.forgetRememberedContact(
+        accountId: widget.account.id,
+        contactId: s.contactId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _recipientSuggestions.removeWhere((item) => item.contactId == s.contactId);
+      });
+    } catch (_) {}
   }
 
   String _currentHtmlPayload() {
@@ -428,6 +489,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
                       child: TextField(
                         controller: _toCtrl,
                         keyboardType: TextInputType.emailAddress,
+                        onChanged: (v) => _onRecipientFieldChanged(_toCtrl, v),
                         decoration: const InputDecoration(
                           labelText: 'To (comma-separated)',
                           isDense: true,
@@ -449,6 +511,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
                         child: TextField(
                           controller: _ccCtrl,
                           keyboardType: TextInputType.emailAddress,
+                          onChanged: (v) => _onRecipientFieldChanged(_ccCtrl, v),
                           decoration: const InputDecoration(labelText: 'Cc', isDense: true),
                         ),
                       ),
@@ -457,10 +520,91 @@ class _ComposeDialogState extends State<ComposeDialog> {
                         child: TextField(
                           controller: _bccCtrl,
                           keyboardType: TextInputType.emailAddress,
+                          onChanged: (v) => _onRecipientFieldChanged(_bccCtrl, v),
                           decoration: const InputDecoration(labelText: 'Bcc', isDense: true),
                         ),
                       ),
                     ],
+                  ),
+                ],
+                if (_recipientSuggestions.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 190),
+                    decoration: BoxDecoration(
+                      color: MailMasterTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: MailMasterTheme.accentCyan.withValues(alpha: 0.45)),
+                    ),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: _recipientSuggestions.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1, color: MailMasterTheme.borderDark),
+                      itemBuilder: (ctx, i) {
+                        final s = _recipientSuggestions[i];
+                        final isRemembered = s.tier == 'remembered';
+                        final badgeColor = isRemembered ? MailMasterTheme.warnAmber : MailMasterTheme.accentCyan;
+                        return InkWell(
+                          onTap: () => _applyRecipientSuggestion(s),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  isRemembered ? Icons.history_rounded : Icons.person_rounded,
+                                  size: 16,
+                                  color: badgeColor,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        s.displayName,
+                                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      Text(
+                                        s.email,
+                                        style: const TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 11.5,
+                                          color: Colors.white60,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: badgeColor.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    isRemembered
+                                        ? 'Remembered${s.interactionCount > 0 ? ' · ${s.interactionCount}×' : ''}'
+                                        : (s.tier == 'directory' ? 'Dir' : 'Saved'),
+                                    style: TextStyle(fontSize: 10, color: badgeColor, fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                                if (isRemembered)
+                                  IconButton(
+                                    tooltip: 'Forget this remembered address across devices',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    onPressed: () => _forgetSuggestion(s),
+                                    icon: const Icon(Icons.close_rounded, size: 15, color: Colors.white54),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ],
                 const SizedBox(height: 8),

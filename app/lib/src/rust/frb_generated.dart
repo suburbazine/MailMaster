@@ -73,7 +73,7 @@ class MailMasterBridge
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 213404550;
+  int get rustContentHash => 362373731;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -85,9 +85,27 @@ class MailMasterBridge
 }
 
 abstract class MailMasterBridgeApi extends BaseApi {
+  Future<List<ContactSuggestionDto>> crateApiAutocompleteContacts({
+    required String accountId,
+    required String query,
+    required int limit,
+  });
+
+  Future<int> crateApiBackfillRememberedContacts({required String accountId});
+
   Future<FolderDto> crateApiCreateAccountFolder({
     required String accountId,
     required String folderName,
+  });
+
+  Future<void> crateApiDeleteCalendarEvent({
+    required String accountId,
+    required String eventId,
+  });
+
+  Future<void> crateApiDeleteContact({
+    required String accountId,
+    required String contactId,
   });
 
   Future<void> crateApiDeleteMailRule({required String ruleId});
@@ -119,9 +137,18 @@ abstract class MailMasterBridgeApi extends BaseApi {
 
   Future<Uint8List> crateApiFetchRemoteImageSafePng({required String url});
 
+  Future<void> crateApiForgetRememberedContact({
+    required String accountId,
+    required String contactId,
+  });
+
   Future<Uint8List> crateApiGetInlineCidImagePng({
     required String messageId,
     required String contentId,
+  });
+
+  Future<MessageCalendarInviteDto?> crateApiGetMessageCalendarInvite({
+    required String messageId,
   });
 
   Future<MessageDetailDto> crateApiGetMessageDetail({
@@ -145,11 +172,32 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required String rawHref,
   });
 
+  Future<List<AddressBookDto>> crateApiListAccountAddressBooks({
+    required String accountId,
+  });
+
+  Future<List<CalendarDto>> crateApiListAccountCalendars({
+    required String accountId,
+  });
+
   Future<List<FolderDto>> crateApiListAccountFolders({
     required String accountId,
   });
 
   Future<List<AccountDto>> crateApiListAccounts();
+
+  Future<List<CalendarEventDto>> crateApiListCalendarEvents({
+    required String accountId,
+    required PlatformInt64 windowStartUnix,
+    required PlatformInt64 windowEndUnix,
+  });
+
+  Future<List<ContactDto>> crateApiListContacts({
+    required String accountId,
+    String? tierFilter,
+    String? query,
+    required int limit,
+  });
 
   Future<List<MessageSummaryDto>> crateApiListFolderMessages({
     required String folderId,
@@ -233,9 +281,19 @@ abstract class MailMasterBridgeApi extends BaseApi {
 
   Future<String> crateApiPreviewOutgoingHtmlJson({required String rawHtml});
 
+  Future<ContactDto> crateApiPromoteRememberedContact({
+    required String accountId,
+    required String contactId,
+  });
+
   Future<String> crateApiReportMessagesAsSpam({
     required String accountId,
     required List<String> messageIds,
+  });
+
+  Future<String> crateApiRespondToCalendarInvite({
+    required String messageId,
+    required String partstat,
   });
 
   Future<RuleExecutionDto> crateApiRunAllMailRulesOnFolder({
@@ -273,6 +331,16 @@ abstract class MailMasterBridgeApi extends BaseApi {
     String? mailcowApiKey,
     String? pinnedSpkiSha256,
     String? pendingOauthId,
+  });
+
+  Future<CalendarEventDto> crateApiSaveCalendarEvent({
+    required String accountId,
+    required CalendarEventDto event,
+  });
+
+  Future<ContactDto> crateApiSaveContact({
+    required String accountId,
+    required ContactDto contact,
   });
 
   Future<MailRuleDto> crateApiSaveMailRule({required MailRuleDto rule});
@@ -324,6 +392,14 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required int bodyLimit,
   });
 
+  Future<CalendarSyncOutcomeDto> crateApiSyncAccountCalendars({
+    required String accountId,
+  });
+
+  Future<ContactsSyncOutcomeDto> crateApiSyncAccountContacts({
+    required String accountId,
+  });
+
   Future<SyncOutcomeDto> crateApiSyncAccountFolder({
     required String accountId,
     required String folderName,
@@ -341,6 +417,74 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   });
 
   @override
+  Future<List<ContactSuggestionDto>> crateApiAutocompleteContacts({
+    required String accountId,
+    required String query,
+    required int limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_String(query, serializer);
+          sse_encode_u_32(limit, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 1,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_contact_suggestion_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiAutocompleteContactsConstMeta,
+        argValues: [accountId, query, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiAutocompleteContactsConstMeta =>
+      const TaskConstMeta(
+        debugName: "autocomplete_contacts",
+        argNames: ["accountId", "query", "limit"],
+      );
+
+  @override
+  Future<int> crateApiBackfillRememberedContacts({required String accountId}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 2,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_32,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBackfillRememberedContactsConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBackfillRememberedContactsConstMeta =>
+      const TaskConstMeta(
+        debugName: "backfill_remembered_contacts",
+        argNames: ["accountId"],
+      );
+
+  @override
   Future<FolderDto> crateApiCreateAccountFolder({
     required String accountId,
     required String folderName,
@@ -354,7 +498,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 1,
+            funcId: 3,
             port: port_,
           );
         },
@@ -376,6 +520,75 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<void> crateApiDeleteCalendarEvent({
+    required String accountId,
+    required String eventId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_String(eventId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 4,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiDeleteCalendarEventConstMeta,
+        argValues: [accountId, eventId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDeleteCalendarEventConstMeta =>
+      const TaskConstMeta(
+        debugName: "delete_calendar_event",
+        argNames: ["accountId", "eventId"],
+      );
+
+  @override
+  Future<void> crateApiDeleteContact({
+    required String accountId,
+    required String contactId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_String(contactId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 5,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiDeleteContactConstMeta,
+        argValues: [accountId, contactId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDeleteContactConstMeta => const TaskConstMeta(
+    debugName: "delete_contact",
+    argNames: ["accountId", "contactId"],
+  );
+
+  @override
   Future<void> crateApiDeleteMailRule({required String ruleId}) {
     return handler.executeNormal(
       NormalTask(
@@ -385,7 +598,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 2,
+            funcId: 6,
             port: port_,
           );
         },
@@ -417,7 +630,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 3,
+            funcId: 7,
             port: port_,
           );
         },
@@ -447,7 +660,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 4,
+            funcId: 8,
             port: port_,
           );
         },
@@ -482,7 +695,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 5,
+            funcId: 9,
             port: port_,
           );
         },
@@ -513,7 +726,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 10,
             port: port_,
           );
         },
@@ -552,7 +765,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 7,
+            funcId: 11,
             port: port_,
           );
         },
@@ -585,7 +798,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 12,
             port: port_,
           );
         },
@@ -616,7 +829,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 9,
+            funcId: 13,
             port: port_,
           );
         },
@@ -638,6 +851,41 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<void> crateApiForgetRememberedContact({
+    required String accountId,
+    required String contactId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_String(contactId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 14,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiForgetRememberedContactConstMeta,
+        argValues: [accountId, contactId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiForgetRememberedContactConstMeta =>
+      const TaskConstMeta(
+        debugName: "forget_remembered_contact",
+        argNames: ["accountId", "contactId"],
+      );
+
+  @override
   Future<Uint8List> crateApiGetInlineCidImagePng({
     required String messageId,
     required String contentId,
@@ -651,7 +899,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 15,
             port: port_,
           );
         },
@@ -673,6 +921,40 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<MessageCalendarInviteDto?> crateApiGetMessageCalendarInvite({
+    required String messageId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(messageId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_opt_box_autoadd_message_calendar_invite_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiGetMessageCalendarInviteConstMeta,
+        argValues: [messageId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiGetMessageCalendarInviteConstMeta =>
+      const TaskConstMeta(
+        debugName: "get_message_calendar_invite",
+        argNames: ["messageId"],
+      );
+
+  @override
   Future<MessageDetailDto> crateApiGetMessageDetail({
     required String messageId,
   }) {
@@ -684,7 +966,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 17,
             port: port_,
           );
         },
@@ -713,7 +995,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 18,
             port: port_,
           );
         },
@@ -743,7 +1025,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 19,
             port: port_,
           );
         },
@@ -770,7 +1052,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 20,
             port: port_,
           );
         },
@@ -804,7 +1086,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 21,
             port: port_,
           );
         },
@@ -838,7 +1120,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 22,
             port: port_,
           );
         },
@@ -859,6 +1141,72 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   );
 
   @override
+  Future<List<AddressBookDto>> crateApiListAccountAddressBooks({
+    required String accountId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_address_book_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiListAccountAddressBooksConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiListAccountAddressBooksConstMeta =>
+      const TaskConstMeta(
+        debugName: "list_account_address_books",
+        argNames: ["accountId"],
+      );
+
+  @override
+  Future<List<CalendarDto>> crateApiListAccountCalendars({
+    required String accountId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 24,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_calendar_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiListAccountCalendarsConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiListAccountCalendarsConstMeta =>
+      const TaskConstMeta(
+        debugName: "list_account_calendars",
+        argNames: ["accountId"],
+      );
+
+  @override
   Future<List<FolderDto>> crateApiListAccountFolders({
     required String accountId,
   }) {
@@ -870,7 +1218,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 25,
             port: port_,
           );
         },
@@ -899,7 +1247,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 26,
             port: port_,
           );
         },
@@ -918,6 +1266,80 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       const TaskConstMeta(debugName: "list_accounts", argNames: []);
 
   @override
+  Future<List<CalendarEventDto>> crateApiListCalendarEvents({
+    required String accountId,
+    required PlatformInt64 windowStartUnix,
+    required PlatformInt64 windowEndUnix,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_i_64(windowStartUnix, serializer);
+          sse_encode_i_64(windowEndUnix, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 27,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_calendar_event_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiListCalendarEventsConstMeta,
+        argValues: [accountId, windowStartUnix, windowEndUnix],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiListCalendarEventsConstMeta => const TaskConstMeta(
+    debugName: "list_calendar_events",
+    argNames: ["accountId", "windowStartUnix", "windowEndUnix"],
+  );
+
+  @override
+  Future<List<ContactDto>> crateApiListContacts({
+    required String accountId,
+    String? tierFilter,
+    String? query,
+    required int limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_opt_String(tierFilter, serializer);
+          sse_encode_opt_String(query, serializer);
+          sse_encode_u_32(limit, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 28,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_contact_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiListContactsConstMeta,
+        argValues: [accountId, tierFilter, query, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiListContactsConstMeta => const TaskConstMeta(
+    debugName: "list_contacts",
+    argNames: ["accountId", "tierFilter", "query", "limit"],
+  );
+
+  @override
   Future<List<MessageSummaryDto>> crateApiListFolderMessages({
     required String folderId,
     required int limit,
@@ -931,7 +1353,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 29,
             port: port_,
           );
         },
@@ -961,7 +1383,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 30,
             port: port_,
           );
         },
@@ -997,7 +1419,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 31,
             port: port_,
           );
         },
@@ -1028,7 +1450,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 32,
             port: port_,
           );
         },
@@ -1061,7 +1483,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1098,7 +1520,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1133,7 +1555,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 35,
             port: port_,
           );
         },
@@ -1170,7 +1592,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1203,7 +1625,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1238,7 +1660,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1289,7 +1711,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 29,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1362,7 +1784,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 40,
             port: port_,
           );
         },
@@ -1421,7 +1843,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1456,7 +1878,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1487,7 +1909,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1509,6 +1931,41 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<ContactDto> crateApiPromoteRememberedContact({
+    required String accountId,
+    required String contactId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_String(contactId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 44,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_contact_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiPromoteRememberedContactConstMeta,
+        argValues: [accountId, contactId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPromoteRememberedContactConstMeta =>
+      const TaskConstMeta(
+        debugName: "promote_remembered_contact",
+        argNames: ["accountId", "contactId"],
+      );
+
+  @override
   Future<String> crateApiReportMessagesAsSpam({
     required String accountId,
     required List<String> messageIds,
@@ -1522,7 +1979,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1544,6 +2001,41 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<String> crateApiRespondToCalendarInvite({
+    required String messageId,
+    required String partstat,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(messageId, serializer);
+          sse_encode_String(partstat, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 46,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRespondToCalendarInviteConstMeta,
+        argValues: [messageId, partstat],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRespondToCalendarInviteConstMeta =>
+      const TaskConstMeta(
+        debugName: "respond_to_calendar_invite",
+        argNames: ["messageId", "partstat"],
+      );
+
+  @override
   Future<RuleExecutionDto> crateApiRunAllMailRulesOnFolder({
     required String accountId,
     required String folderImapName,
@@ -1557,7 +2049,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 47,
             port: port_,
           );
         },
@@ -1596,7 +2088,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 48,
             port: port_,
           );
         },
@@ -1633,7 +2125,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 49,
             port: port_,
           );
         },
@@ -1696,7 +2188,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 50,
             port: port_,
           );
         },
@@ -1751,6 +2243,74 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   );
 
   @override
+  Future<CalendarEventDto> crateApiSaveCalendarEvent({
+    required String accountId,
+    required CalendarEventDto event,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_box_autoadd_calendar_event_dto(event, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 51,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_calendar_event_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSaveCalendarEventConstMeta,
+        argValues: [accountId, event],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSaveCalendarEventConstMeta => const TaskConstMeta(
+    debugName: "save_calendar_event",
+    argNames: ["accountId", "event"],
+  );
+
+  @override
+  Future<ContactDto> crateApiSaveContact({
+    required String accountId,
+    required ContactDto contact,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          sse_encode_box_autoadd_contact_dto(contact, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 52,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_contact_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSaveContactConstMeta,
+        argValues: [accountId, contact],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSaveContactConstMeta => const TaskConstMeta(
+    debugName: "save_contact",
+    argNames: ["accountId", "contact"],
+  );
+
+  @override
   Future<MailRuleDto> crateApiSaveMailRule({required MailRuleDto rule}) {
     return handler.executeNormal(
       NormalTask(
@@ -1760,7 +2320,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 53,
             port: port_,
           );
         },
@@ -1792,7 +2352,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 54,
             port: port_,
           );
         },
@@ -1825,7 +2385,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 55,
             port: port_,
           );
         },
@@ -1870,7 +2430,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 56,
             port: port_,
           );
         },
@@ -1924,7 +2484,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 57,
             port: port_,
           );
         },
@@ -1958,7 +2518,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 58,
             port: port_,
           );
         },
@@ -1989,7 +2549,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2030,7 +2590,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 46,
+              funcId: 60,
               port: port_,
             );
           },
@@ -2074,7 +2634,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 47,
+              funcId: 61,
               port: port_,
             );
           },
@@ -2104,6 +2664,72 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       );
 
   @override
+  Future<CalendarSyncOutcomeDto> crateApiSyncAccountCalendars({
+    required String accountId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 62,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_calendar_sync_outcome_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSyncAccountCalendarsConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncAccountCalendarsConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_account_calendars",
+        argNames: ["accountId"],
+      );
+
+  @override
+  Future<ContactsSyncOutcomeDto> crateApiSyncAccountContacts({
+    required String accountId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 63,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_contacts_sync_outcome_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSyncAccountContactsConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncAccountContactsConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_account_contacts",
+        argNames: ["accountId"],
+      );
+
+  @override
   Future<SyncOutcomeDto> crateApiSyncAccountFolder({
     required String accountId,
     required String folderName,
@@ -2119,7 +2745,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2191,6 +2817,22 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  AddressBookDto dco_decode_address_book_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return AddressBookDto(
+      id: dco_decode_String(arr[0]),
+      accountId: dco_decode_String(arr[1]),
+      href: dco_decode_String(arr[2]),
+      displayName: dco_decode_String(arr[3]),
+      kind: dco_decode_String(arr[4]),
+      isReadOnly: dco_decode_bool(arr[5]),
+    );
+  }
+
+  @protected
   AttachmentPreviewDto dco_decode_attachment_preview_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2222,6 +2864,18 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  CalendarEventDto dco_decode_box_autoadd_calendar_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_calendar_event_dto(raw);
+  }
+
+  @protected
+  ContactDto dco_decode_box_autoadd_contact_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_contact_dto(raw);
+  }
+
+  @protected
   double dco_decode_box_autoadd_f_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as double;
@@ -2234,6 +2888,14 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  MessageCalendarInviteDto dco_decode_box_autoadd_message_calendar_invite_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_message_calendar_invite_dto(raw);
+  }
+
+  @protected
   MessageSummaryDto dco_decode_box_autoadd_message_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_message_summary_dto(raw);
@@ -2243,6 +2905,122 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   int dco_decode_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
+  }
+
+  @protected
+  CalendarDto dco_decode_calendar_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    return CalendarDto(
+      id: dco_decode_String(arr[0]),
+      accountId: dco_decode_String(arr[1]),
+      href: dco_decode_String(arr[2]),
+      displayName: dco_decode_String(arr[3]),
+      colorHex: dco_decode_String(arr[4]),
+      isReadOnly: dco_decode_bool(arr[5]),
+      isDefault: dco_decode_bool(arr[6]),
+    );
+  }
+
+  @protected
+  CalendarEventDto dco_decode_calendar_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 17)
+      throw Exception('unexpected arr length: expect 17 but see ${arr.length}');
+    return CalendarEventDto(
+      id: dco_decode_String(arr[0]),
+      accountId: dco_decode_String(arr[1]),
+      calendarHref: dco_decode_String(arr[2]),
+      calendarName: dco_decode_String(arr[3]),
+      eventUid: dco_decode_String(arr[4]),
+      summary: dco_decode_String(arr[5]),
+      description: dco_decode_String(arr[6]),
+      location: dco_decode_String(arr[7]),
+      startUnix: dco_decode_i_64(arr[8]),
+      endUnix: dco_decode_i_64(arr[9]),
+      allDay: dco_decode_bool(arr[10]),
+      organizer: dco_decode_opt_String(arr[11]),
+      attendeesJson: dco_decode_String(arr[12]),
+      rrule: dco_decode_opt_String(arr[13]),
+      status: dco_decode_String(arr[14]),
+      meetingUrls: dco_decode_list_String(arr[15]),
+      isSynced: dco_decode_bool(arr[16]),
+    );
+  }
+
+  @protected
+  CalendarSyncOutcomeDto dco_decode_calendar_sync_outcome_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return CalendarSyncOutcomeDto(
+      calendarsSynced: dco_decode_u_32(arr[0]),
+      eventsPulled: dco_decode_u_32(arr[1]),
+      authMode: dco_decode_String(arr[2]),
+      note: dco_decode_String(arr[3]),
+    );
+  }
+
+  @protected
+  ContactDto dco_decode_contact_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
+    return ContactDto(
+      id: dco_decode_String(arr[0]),
+      accountId: dco_decode_String(arr[1]),
+      addressBookHref: dco_decode_String(arr[2]),
+      contactUid: dco_decode_String(arr[3]),
+      tier: dco_decode_String(arr[4]),
+      displayName: dco_decode_String(arr[5]),
+      email: dco_decode_String(arr[6]),
+      additionalEmails: dco_decode_list_String(arr[7]),
+      phones: dco_decode_list_String(arr[8]),
+      organization: dco_decode_String(arr[9]),
+      title: dco_decode_String(arr[10]),
+      notes: dco_decode_String(arr[11]),
+      interactionCount: dco_decode_i_64(arr[12]),
+      lastInteractedAt: dco_decode_i_64(arr[13]),
+      isSynced: dco_decode_bool(arr[14]),
+    );
+  }
+
+  @protected
+  ContactSuggestionDto dco_decode_contact_suggestion_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    return ContactSuggestionDto(
+      contactId: dco_decode_String(arr[0]),
+      displayName: dco_decode_String(arr[1]),
+      email: dco_decode_String(arr[2]),
+      tier: dco_decode_String(arr[3]),
+      organization: dco_decode_String(arr[4]),
+      interactionCount: dco_decode_i_64(arr[5]),
+      lastInteractedAt: dco_decode_i_64(arr[6]),
+    );
+  }
+
+  @protected
+  ContactsSyncOutcomeDto dco_decode_contacts_sync_outcome_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return ContactsSyncOutcomeDto(
+      addressBooksSynced: dco_decode_u_32(arr[0]),
+      contactsPulled: dco_decode_u_32(arr[1]),
+      rememberedPushed: dco_decode_u_32(arr[2]),
+      sentBackfilled: dco_decode_u_32(arr[3]),
+      authMode: dco_decode_String(arr[4]),
+      note: dco_decode_String(arr[5]),
+    );
   }
 
   @protected
@@ -2318,6 +3096,40 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  List<AddressBookDto> dco_decode_list_address_book_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_address_book_dto).toList();
+  }
+
+  @protected
+  List<CalendarDto> dco_decode_list_calendar_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_calendar_dto).toList();
+  }
+
+  @protected
+  List<CalendarEventDto> dco_decode_list_calendar_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_calendar_event_dto).toList();
+  }
+
+  @protected
+  List<ContactDto> dco_decode_list_contact_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_contact_dto).toList();
+  }
+
+  @protected
+  List<ContactSuggestionDto> dco_decode_list_contact_suggestion_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_contact_suggestion_dto)
+        .toList();
+  }
+
+  @protected
   List<FolderDto> dco_decode_list_folder_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_folder_dto).toList();
@@ -2363,6 +3175,27 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       actionMarkSpam: dco_decode_bool(arr[12]),
       actionDelete: dco_decode_bool(arr[13]),
       priority: dco_decode_i_64(arr[14]),
+    );
+  }
+
+  @protected
+  MessageCalendarInviteDto dco_decode_message_calendar_invite_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
+    return MessageCalendarInviteDto(
+      uid: dco_decode_String(arr[0]),
+      summary: dco_decode_String(arr[1]),
+      description: dco_decode_String(arr[2]),
+      location: dco_decode_String(arr[3]),
+      startUnix: dco_decode_i_64(arr[4]),
+      endUnix: dco_decode_i_64(arr[5]),
+      allDay: dco_decode_bool(arr[6]),
+      organizerEmail: dco_decode_opt_String(arr[7]),
+      organizerName: dco_decode_opt_String(arr[8]),
+      method: dco_decode_String(arr[9]),
+      meetingUrls: dco_decode_list_String(arr[10]),
     );
   }
 
@@ -2462,6 +3295,15 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_f_64(raw);
+  }
+
+  @protected
+  MessageCalendarInviteDto?
+  dco_decode_opt_box_autoadd_message_calendar_invite_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_message_calendar_invite_dto(raw);
   }
 
   @protected
@@ -2634,6 +3476,25 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  AddressBookDto sse_decode_address_book_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_id = sse_decode_String(deserializer);
+    var var_accountId = sse_decode_String(deserializer);
+    var var_href = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    var var_kind = sse_decode_String(deserializer);
+    var var_isReadOnly = sse_decode_bool(deserializer);
+    return AddressBookDto(
+      id: var_id,
+      accountId: var_accountId,
+      href: var_href,
+      displayName: var_displayName,
+      kind: var_kind,
+      isReadOnly: var_isReadOnly,
+    );
+  }
+
+  @protected
   AttachmentPreviewDto sse_decode_attachment_preview_dto(
     SseDeserializer deserializer,
   ) {
@@ -2673,6 +3534,20 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  CalendarEventDto sse_decode_box_autoadd_calendar_event_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_calendar_event_dto(deserializer));
+  }
+
+  @protected
+  ContactDto sse_decode_box_autoadd_contact_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_contact_dto(deserializer));
+  }
+
+  @protected
   double sse_decode_box_autoadd_f_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_f_64(deserializer));
@@ -2687,6 +3562,14 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  MessageCalendarInviteDto sse_decode_box_autoadd_message_calendar_invite_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_message_calendar_invite_dto(deserializer));
+  }
+
+  @protected
   MessageSummaryDto sse_decode_box_autoadd_message_summary_dto(
     SseDeserializer deserializer,
   ) {
@@ -2698,6 +3581,166 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_16(deserializer));
+  }
+
+  @protected
+  CalendarDto sse_decode_calendar_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_id = sse_decode_String(deserializer);
+    var var_accountId = sse_decode_String(deserializer);
+    var var_href = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    var var_colorHex = sse_decode_String(deserializer);
+    var var_isReadOnly = sse_decode_bool(deserializer);
+    var var_isDefault = sse_decode_bool(deserializer);
+    return CalendarDto(
+      id: var_id,
+      accountId: var_accountId,
+      href: var_href,
+      displayName: var_displayName,
+      colorHex: var_colorHex,
+      isReadOnly: var_isReadOnly,
+      isDefault: var_isDefault,
+    );
+  }
+
+  @protected
+  CalendarEventDto sse_decode_calendar_event_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_id = sse_decode_String(deserializer);
+    var var_accountId = sse_decode_String(deserializer);
+    var var_calendarHref = sse_decode_String(deserializer);
+    var var_calendarName = sse_decode_String(deserializer);
+    var var_eventUid = sse_decode_String(deserializer);
+    var var_summary = sse_decode_String(deserializer);
+    var var_description = sse_decode_String(deserializer);
+    var var_location = sse_decode_String(deserializer);
+    var var_startUnix = sse_decode_i_64(deserializer);
+    var var_endUnix = sse_decode_i_64(deserializer);
+    var var_allDay = sse_decode_bool(deserializer);
+    var var_organizer = sse_decode_opt_String(deserializer);
+    var var_attendeesJson = sse_decode_String(deserializer);
+    var var_rrule = sse_decode_opt_String(deserializer);
+    var var_status = sse_decode_String(deserializer);
+    var var_meetingUrls = sse_decode_list_String(deserializer);
+    var var_isSynced = sse_decode_bool(deserializer);
+    return CalendarEventDto(
+      id: var_id,
+      accountId: var_accountId,
+      calendarHref: var_calendarHref,
+      calendarName: var_calendarName,
+      eventUid: var_eventUid,
+      summary: var_summary,
+      description: var_description,
+      location: var_location,
+      startUnix: var_startUnix,
+      endUnix: var_endUnix,
+      allDay: var_allDay,
+      organizer: var_organizer,
+      attendeesJson: var_attendeesJson,
+      rrule: var_rrule,
+      status: var_status,
+      meetingUrls: var_meetingUrls,
+      isSynced: var_isSynced,
+    );
+  }
+
+  @protected
+  CalendarSyncOutcomeDto sse_decode_calendar_sync_outcome_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_calendarsSynced = sse_decode_u_32(deserializer);
+    var var_eventsPulled = sse_decode_u_32(deserializer);
+    var var_authMode = sse_decode_String(deserializer);
+    var var_note = sse_decode_String(deserializer);
+    return CalendarSyncOutcomeDto(
+      calendarsSynced: var_calendarsSynced,
+      eventsPulled: var_eventsPulled,
+      authMode: var_authMode,
+      note: var_note,
+    );
+  }
+
+  @protected
+  ContactDto sse_decode_contact_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_id = sse_decode_String(deserializer);
+    var var_accountId = sse_decode_String(deserializer);
+    var var_addressBookHref = sse_decode_String(deserializer);
+    var var_contactUid = sse_decode_String(deserializer);
+    var var_tier = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    var var_email = sse_decode_String(deserializer);
+    var var_additionalEmails = sse_decode_list_String(deserializer);
+    var var_phones = sse_decode_list_String(deserializer);
+    var var_organization = sse_decode_String(deserializer);
+    var var_title = sse_decode_String(deserializer);
+    var var_notes = sse_decode_String(deserializer);
+    var var_interactionCount = sse_decode_i_64(deserializer);
+    var var_lastInteractedAt = sse_decode_i_64(deserializer);
+    var var_isSynced = sse_decode_bool(deserializer);
+    return ContactDto(
+      id: var_id,
+      accountId: var_accountId,
+      addressBookHref: var_addressBookHref,
+      contactUid: var_contactUid,
+      tier: var_tier,
+      displayName: var_displayName,
+      email: var_email,
+      additionalEmails: var_additionalEmails,
+      phones: var_phones,
+      organization: var_organization,
+      title: var_title,
+      notes: var_notes,
+      interactionCount: var_interactionCount,
+      lastInteractedAt: var_lastInteractedAt,
+      isSynced: var_isSynced,
+    );
+  }
+
+  @protected
+  ContactSuggestionDto sse_decode_contact_suggestion_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_contactId = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_String(deserializer);
+    var var_email = sse_decode_String(deserializer);
+    var var_tier = sse_decode_String(deserializer);
+    var var_organization = sse_decode_String(deserializer);
+    var var_interactionCount = sse_decode_i_64(deserializer);
+    var var_lastInteractedAt = sse_decode_i_64(deserializer);
+    return ContactSuggestionDto(
+      contactId: var_contactId,
+      displayName: var_displayName,
+      email: var_email,
+      tier: var_tier,
+      organization: var_organization,
+      interactionCount: var_interactionCount,
+      lastInteractedAt: var_lastInteractedAt,
+    );
+  }
+
+  @protected
+  ContactsSyncOutcomeDto sse_decode_contacts_sync_outcome_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_addressBooksSynced = sse_decode_u_32(deserializer);
+    var var_contactsPulled = sse_decode_u_32(deserializer);
+    var var_rememberedPushed = sse_decode_u_32(deserializer);
+    var var_sentBackfilled = sse_decode_u_32(deserializer);
+    var var_authMode = sse_decode_String(deserializer);
+    var var_note = sse_decode_String(deserializer);
+    return ContactsSyncOutcomeDto(
+      addressBooksSynced: var_addressBooksSynced,
+      contactsPulled: var_contactsPulled,
+      rememberedPushed: var_rememberedPushed,
+      sentBackfilled: var_sentBackfilled,
+      authMode: var_authMode,
+      note: var_note,
+    );
   }
 
   @protected
@@ -2796,6 +3839,72 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  List<AddressBookDto> sse_decode_list_address_book_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <AddressBookDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_address_book_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<CalendarDto> sse_decode_list_calendar_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <CalendarDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_calendar_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<CalendarEventDto> sse_decode_list_calendar_event_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <CalendarEventDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_calendar_event_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<ContactDto> sse_decode_list_contact_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <ContactDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_contact_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<ContactSuggestionDto> sse_decode_list_contact_suggestion_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <ContactSuggestionDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_contact_suggestion_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<FolderDto> sse_decode_list_folder_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -2876,6 +3985,37 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       actionMarkSpam: var_actionMarkSpam,
       actionDelete: var_actionDelete,
       priority: var_priority,
+    );
+  }
+
+  @protected
+  MessageCalendarInviteDto sse_decode_message_calendar_invite_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_uid = sse_decode_String(deserializer);
+    var var_summary = sse_decode_String(deserializer);
+    var var_description = sse_decode_String(deserializer);
+    var var_location = sse_decode_String(deserializer);
+    var var_startUnix = sse_decode_i_64(deserializer);
+    var var_endUnix = sse_decode_i_64(deserializer);
+    var var_allDay = sse_decode_bool(deserializer);
+    var var_organizerEmail = sse_decode_opt_String(deserializer);
+    var var_organizerName = sse_decode_opt_String(deserializer);
+    var var_method = sse_decode_String(deserializer);
+    var var_meetingUrls = sse_decode_list_String(deserializer);
+    return MessageCalendarInviteDto(
+      uid: var_uid,
+      summary: var_summary,
+      description: var_description,
+      location: var_location,
+      startUnix: var_startUnix,
+      endUnix: var_endUnix,
+      allDay: var_allDay,
+      organizerEmail: var_organizerEmail,
+      organizerName: var_organizerName,
+      method: var_method,
+      meetingUrls: var_meetingUrls,
     );
   }
 
@@ -3021,6 +4161,20 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_f_64(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  MessageCalendarInviteDto?
+  sse_decode_opt_box_autoadd_message_calendar_invite_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_message_calendar_invite_dto(deserializer));
     } else {
       return null;
     }
@@ -3211,6 +4365,20 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_address_book_dto(
+    AddressBookDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.accountId, serializer);
+    sse_encode_String(self.href, serializer);
+    sse_encode_String(self.displayName, serializer);
+    sse_encode_String(self.kind, serializer);
+    sse_encode_bool(self.isReadOnly, serializer);
+  }
+
+  @protected
   void sse_encode_attachment_preview_dto(
     AttachmentPreviewDto self,
     SseSerializer serializer,
@@ -3240,6 +4408,24 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_calendar_event_dto(
+    CalendarEventDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_calendar_event_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_contact_dto(
+    ContactDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_contact_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_f_64(self, serializer);
@@ -3255,6 +4441,15 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_message_calendar_invite_dto(
+    MessageCalendarInviteDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_message_calendar_invite_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_message_summary_dto(
     MessageSummaryDto self,
     SseSerializer serializer,
@@ -3267,6 +4462,104 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_16(self, serializer);
+  }
+
+  @protected
+  void sse_encode_calendar_dto(CalendarDto self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.accountId, serializer);
+    sse_encode_String(self.href, serializer);
+    sse_encode_String(self.displayName, serializer);
+    sse_encode_String(self.colorHex, serializer);
+    sse_encode_bool(self.isReadOnly, serializer);
+    sse_encode_bool(self.isDefault, serializer);
+  }
+
+  @protected
+  void sse_encode_calendar_event_dto(
+    CalendarEventDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.accountId, serializer);
+    sse_encode_String(self.calendarHref, serializer);
+    sse_encode_String(self.calendarName, serializer);
+    sse_encode_String(self.eventUid, serializer);
+    sse_encode_String(self.summary, serializer);
+    sse_encode_String(self.description, serializer);
+    sse_encode_String(self.location, serializer);
+    sse_encode_i_64(self.startUnix, serializer);
+    sse_encode_i_64(self.endUnix, serializer);
+    sse_encode_bool(self.allDay, serializer);
+    sse_encode_opt_String(self.organizer, serializer);
+    sse_encode_String(self.attendeesJson, serializer);
+    sse_encode_opt_String(self.rrule, serializer);
+    sse_encode_String(self.status, serializer);
+    sse_encode_list_String(self.meetingUrls, serializer);
+    sse_encode_bool(self.isSynced, serializer);
+  }
+
+  @protected
+  void sse_encode_calendar_sync_outcome_dto(
+    CalendarSyncOutcomeDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.calendarsSynced, serializer);
+    sse_encode_u_32(self.eventsPulled, serializer);
+    sse_encode_String(self.authMode, serializer);
+    sse_encode_String(self.note, serializer);
+  }
+
+  @protected
+  void sse_encode_contact_dto(ContactDto self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.accountId, serializer);
+    sse_encode_String(self.addressBookHref, serializer);
+    sse_encode_String(self.contactUid, serializer);
+    sse_encode_String(self.tier, serializer);
+    sse_encode_String(self.displayName, serializer);
+    sse_encode_String(self.email, serializer);
+    sse_encode_list_String(self.additionalEmails, serializer);
+    sse_encode_list_String(self.phones, serializer);
+    sse_encode_String(self.organization, serializer);
+    sse_encode_String(self.title, serializer);
+    sse_encode_String(self.notes, serializer);
+    sse_encode_i_64(self.interactionCount, serializer);
+    sse_encode_i_64(self.lastInteractedAt, serializer);
+    sse_encode_bool(self.isSynced, serializer);
+  }
+
+  @protected
+  void sse_encode_contact_suggestion_dto(
+    ContactSuggestionDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.contactId, serializer);
+    sse_encode_String(self.displayName, serializer);
+    sse_encode_String(self.email, serializer);
+    sse_encode_String(self.tier, serializer);
+    sse_encode_String(self.organization, serializer);
+    sse_encode_i_64(self.interactionCount, serializer);
+    sse_encode_i_64(self.lastInteractedAt, serializer);
+  }
+
+  @protected
+  void sse_encode_contacts_sync_outcome_dto(
+    ContactsSyncOutcomeDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.addressBooksSynced, serializer);
+    sse_encode_u_32(self.contactsPulled, serializer);
+    sse_encode_u_32(self.rememberedPushed, serializer);
+    sse_encode_u_32(self.sentBackfilled, serializer);
+    sse_encode_String(self.authMode, serializer);
+    sse_encode_String(self.note, serializer);
   }
 
   @protected
@@ -3342,6 +4635,66 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_list_address_book_dto(
+    List<AddressBookDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_address_book_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_calendar_dto(
+    List<CalendarDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_calendar_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_calendar_event_dto(
+    List<CalendarEventDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_calendar_event_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_contact_dto(
+    List<ContactDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_contact_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_contact_suggestion_dto(
+    List<ContactSuggestionDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_contact_suggestion_dto(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_folder_dto(
     List<FolderDto> self,
     SseSerializer serializer,
@@ -3405,6 +4758,25 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     sse_encode_bool(self.actionMarkSpam, serializer);
     sse_encode_bool(self.actionDelete, serializer);
     sse_encode_i_64(self.priority, serializer);
+  }
+
+  @protected
+  void sse_encode_message_calendar_invite_dto(
+    MessageCalendarInviteDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.uid, serializer);
+    sse_encode_String(self.summary, serializer);
+    sse_encode_String(self.description, serializer);
+    sse_encode_String(self.location, serializer);
+    sse_encode_i_64(self.startUnix, serializer);
+    sse_encode_i_64(self.endUnix, serializer);
+    sse_encode_bool(self.allDay, serializer);
+    sse_encode_opt_String(self.organizerEmail, serializer);
+    sse_encode_opt_String(self.organizerName, serializer);
+    sse_encode_String(self.method, serializer);
+    sse_encode_list_String(self.meetingUrls, serializer);
   }
 
   @protected
@@ -3506,6 +4878,19 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_f_64(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_message_calendar_invite_dto(
+    MessageCalendarInviteDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_message_calendar_invite_dto(self, serializer);
     }
   }
 

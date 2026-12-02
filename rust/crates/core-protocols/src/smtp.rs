@@ -6,7 +6,7 @@
 
 use crate::tls::{connect_implicit_tls, ensure_crypto_provider, TlsHandshakeInfo};
 use lettre::message::header::ContentType;
-use lettre::message::MultiPart;
+use lettre::message::{MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
@@ -39,6 +39,9 @@ pub struct OutgoingEmail {
     pub subject: String,
     pub body_plain: String,
     pub body_html: Option<String>,
+    /// Optional RFC 5546 iTIP calendar part `(method, ics_body)`, e.g. `("REPLY", ics)`.
+    #[serde(default)]
+    pub calendar_ics: Option<(String, String)>,
 }
 
 /// Probe SMTPS (465 implicit TLS) banner + clean `EHLO mailmaster.client` + `QUIT`.
@@ -120,7 +123,20 @@ pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
         }
     }
 
-    if let Some(html) = email
+    if let Some((method, ics_body)) = &email.calendar_ics {
+        let ct = ContentType::parse(&format!(
+            "text/calendar; charset=utf-8; method={}",
+            method.trim().to_ascii_uppercase()
+        ))
+        .unwrap_or_else(|_| ContentType::parse("text/calendar; charset=utf-8").unwrap());
+        builder
+            .multipart(
+                MultiPart::alternative()
+                    .singlepart(SinglePart::plain(email.body_plain.clone()))
+                    .singlepart(SinglePart::builder().header(ct).body(ics_body.clone())),
+            )
+            .map_err(|e| format!("Failed building calendar iTIP message: {e}"))
+    } else if let Some(html) = email
         .body_html
         .as_deref()
         .map(str::trim)
@@ -204,6 +220,7 @@ mod tests {
             subject: "Rich HTML Test".into(),
             body_plain: "Hello bold world".into(),
             body_html: Some("<p>Hello <strong>bold</strong> world</p>".into()),
+            calendar_ics: None,
         };
         let msg = build_rfc5322_message(&email).expect("valid multipart email");
         let raw = String::from_utf8_lossy(&msg.formatted()).to_string();

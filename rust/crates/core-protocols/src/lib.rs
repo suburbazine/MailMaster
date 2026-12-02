@@ -1,6 +1,7 @@
 //! ManageSieve (RFC 5804), SOGo CalDAV/CardDAV, OAuth2 PKCE (RFC 7636), and crate root.
 
 pub mod autoconfig;
+pub mod dav;
 pub mod imap;
 pub mod oauth2;
 pub mod remote_media;

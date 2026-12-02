@@ -4,9 +4,15 @@
 //! - Authentic SQLCipher 4 + LibTomCrypt full-database encryption (zero plaintext SQLite pages/FTS5)
 //! - XChaCha20-Poly1305 per-blob quarantine vault (`EncryptedBlobVault`)
 
+pub mod pim;
 pub mod schema;
 pub mod sqlcipher;
 pub mod vault;
+
+pub use pim::{
+    split_name_and_email, AddressBookRow, CalendarEventRow, CalendarRow, ContactRow,
+    ContactSuggestionRow,
+};
 
 use core_crypto::MasterKey;
 use serde::{Deserialize, Serialize};
@@ -272,6 +278,7 @@ impl EncryptedStore {
         for sql in alters {
             let _ = conn.exec_batch(sql);
         }
+        pim::ensure_pim_schema(conn);
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
@@ -898,7 +905,10 @@ impl EncryptedStore {
     pub fn is_known_contact(&self, email: &str) -> Result<bool, StorageError> {
         let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
-            "SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1) LIMIT 1",
+            r#"SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1)
+               UNION
+               SELECT 1 FROM contacts WHERE lower(email) = lower(?1) AND tier = 'saved' AND suppressed = 0
+               LIMIT 1"#,
             &[email.into()],
         )?;
         Ok(!rows.is_empty())
@@ -1371,6 +1381,113 @@ mod tests {
         assert_eq!(repaired, 1);
         let after = reopened.list_folder_messages("f-inbox", 10).expect("list after");
         assert_eq!(after[0].date_unix, 1_788_346_812);
+
+        // Verify Calendar + Contacts + Outlook-style Remembered Contacts (auto-memory list)
+        reopened
+            .upsert_folder("f-sent", "acc-1", "Sent", "Sent", "sent", 0, 1)
+            .expect("sent folder");
+        reopened
+            .upsert_message(
+                "m-sent-1",
+                "acc-1",
+                "f-sent",
+                201,
+                "Project Follow-up",
+                "Updated User",
+                "user@example.com",
+                None,
+                r#"[{"display_name":"Casey Ops","address":"casey@partner.example"}]"#,
+                r#"[{"display_name":"Dana Legal","address":"dana@partner.example"}]"#,
+                1_796_200_000,
+                "Thanks",
+                "Thanks",
+                "[]",
+                None,
+                true,
+                false,
+                false,
+                0,
+                "safe",
+                "{}",
+                None,
+            )
+            .expect("sent msg");
+
+        let backfilled = reopened
+            .backfill_remembered_contacts_from_sent("acc-1", "user@example.com", "collected")
+            .expect("backfill");
+        assert_eq!(backfilled.len(), 2);
+
+        let suggestions = reopened
+            .autocomplete_contacts("acc-1", "casey", 10)
+            .expect("autocomplete");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].email, "casey@partner.example");
+        assert_eq!(suggestions[0].tier, "remembered");
+
+        // Forgetting a remembered contact suppresses it even across future Sent-folder backfills
+        let suppressed_id = suggestions[0].contact_id.clone();
+        reopened
+            .suppress_remembered_contact(&suppressed_id)
+            .expect("suppress");
+        let backfilled2 = reopened
+            .backfill_remembered_contacts_from_sent("acc-1", "user@example.com", "collected")
+            .expect("backfill2");
+        assert!(backfilled2.iter().all(|c| c.email != "casey@partner.example"));
+        assert!(reopened.autocomplete_contacts("acc-1", "casey", 10).expect("ac2").is_empty());
+
+        // Explicitly emailing them again cleanly unsuppresses and boosts interaction count
+        let relearned = reopened
+            .record_contact_interaction("acc-1", "collected", "casey@partner.example", Some("Casey Ops"), 1_796_300_000, true)
+            .expect("relearn")
+            .expect("row");
+        assert_eq!(relearned.interaction_count, 2);
+
+        // Promote remembered contact to Saved Contact -> recognized by is_known_contact
+        let (promoted, _) = reopened
+            .promote_remembered_contact(&relearned.id, "personal")
+            .expect("promote")
+            .expect("promoted");
+        assert_eq!(promoted.tier, "saved");
+        assert!(reopened.is_known_contact("casey@partner.example").expect("known"));
+
+        // Calendar & Event CRUD
+        reopened
+            .upsert_calendar(&CalendarRow {
+                id: "acc-1::personal".into(),
+                account_id: "acc-1".into(),
+                href: "/SOGo/dav/user@example.com/Calendar/personal/".into(),
+                display_name: "Personal".into(),
+                color_hex: "#4F8CFF".into(),
+                is_read_only: false,
+                is_default: true,
+                ctag: Some("ctag-1".into()),
+            })
+            .expect("upsert cal");
+        reopened
+            .upsert_calendar_event(&CalendarEventRow {
+                id: "acc-1::evt-1".into(),
+                account_id: "acc-1".into(),
+                calendar_href: "/SOGo/dav/user@example.com/Calendar/personal/".into(),
+                calendar_name: "Personal".into(),
+                event_uid: "evt-1".into(),
+                resource_href: Some("/SOGo/dav/user@example.com/Calendar/personal/evt-1.ics".into()),
+                etag: Some("etag-1".into()),
+                summary: "Architecture Review".into(),
+                description: "Agenda".into(),
+                location: "Room 4".into(),
+                start_unix: 1_796_300_000,
+                end_unix: 1_796_303_600,
+                all_day: false,
+                organizer: Some("user@example.com".into()),
+                attendees_json: "[]".into(),
+                rrule: None,
+                status: "CONFIRMED".into(),
+                raw_ics: "BEGIN:VCALENDAR\r\nEND:VCALENDAR".into(),
+            })
+            .expect("upsert evt");
+        assert_eq!(reopened.list_calendars("acc-1").expect("cals").len(), 1);
+        assert_eq!(reopened.list_calendar_events("acc-1").expect("evts").len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

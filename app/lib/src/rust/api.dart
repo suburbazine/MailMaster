@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `execute_rule_internal`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `parse_email_addresses_json`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -485,6 +485,146 @@ Future<String> mailcowCreateTempAlias({
   validityHours: validityHours,
 );
 
+/// Two-way CardDAV sync for Saved Contacts, Domain Directory, AND Outlook-style Remembered Contacts
+/// (`mailmaster-collected/`), using OAuth2 Bearer auth (zero App Passwords on OAuth-enabled SOGo)
+/// or Basic Auth fallback.
+Future<ContactsSyncOutcomeDto> syncAccountContacts({
+  required String accountId,
+}) => MailMasterBridge.instance.api.crateApiSyncAccountContacts(
+  accountId: accountId,
+);
+
+Future<List<AddressBookDto>> listAccountAddressBooks({
+  required String accountId,
+}) => MailMasterBridge.instance.api.crateApiListAccountAddressBooks(
+  accountId: accountId,
+);
+
+Future<List<ContactDto>> listContacts({
+  required String accountId,
+  String? tierFilter,
+  String? query,
+  required int limit,
+}) => MailMasterBridge.instance.api.crateApiListContacts(
+  accountId: accountId,
+  tierFilter: tierFilter,
+  query: query,
+  limit: limit,
+);
+
+Future<List<ContactSuggestionDto>> autocompleteContacts({
+  required String accountId,
+  required String query,
+  required int limit,
+}) => MailMasterBridge.instance.api.crateApiAutocompleteContacts(
+  accountId: accountId,
+  query: query,
+  limit: limit,
+);
+
+/// Create or update a Saved Contact in SQLCipher AND sync via CardDAV `PUT` to the server.
+Future<ContactDto> saveContact({
+  required String accountId,
+  required ContactDto contact,
+}) => MailMasterBridge.instance.api.crateApiSaveContact(
+  accountId: accountId,
+  contact: contact,
+);
+
+Future<void> deleteContact({
+  required String accountId,
+  required String contactId,
+}) => MailMasterBridge.instance.api.crateApiDeleteContact(
+  accountId: accountId,
+  contactId: contactId,
+);
+
+/// Forget a remembered address (Outlook-style `×`): suppresses locally AND removes from
+/// server `mailmaster-collected/` so it stays forgotten across all connected devices.
+Future<void> forgetRememberedContact({
+  required String accountId,
+  required String contactId,
+}) => MailMasterBridge.instance.api.crateApiForgetRememberedContact(
+  accountId: accountId,
+  contactId: contactId,
+);
+
+/// Promote a remembered contact into the Personal Saved Address Book (local + CardDAV server).
+Future<ContactDto> promoteRememberedContact({
+  required String accountId,
+  required String contactId,
+}) => MailMasterBridge.instance.api.crateApiPromoteRememberedContact(
+  accountId: accountId,
+  contactId: contactId,
+);
+
+/// Scan the encrypted Sent folder to populate Remembered Contacts and push them to CardDAV.
+Future<int> backfillRememberedContacts({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiBackfillRememberedContacts(
+      accountId: accountId,
+    );
+
+/// Two-way CalDAV sync using OAuth2 Bearer auth (zero App Password on OAuth-enabled SOGo)
+/// or Basic Auth fallback.
+Future<CalendarSyncOutcomeDto> syncAccountCalendars({
+  required String accountId,
+}) => MailMasterBridge.instance.api.crateApiSyncAccountCalendars(
+  accountId: accountId,
+);
+
+Future<List<CalendarDto>> listAccountCalendars({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiListAccountCalendars(
+      accountId: accountId,
+    );
+
+/// List calendar events within `[window_start_unix, window_end_unix]`, expanding bounded `RRULE`
+/// recurrences cleanly and extracting meeting URLs for Link Security Interstitial handling.
+Future<List<CalendarEventDto>> listCalendarEvents({
+  required String accountId,
+  required PlatformInt64 windowStartUnix,
+  required PlatformInt64 windowEndUnix,
+}) => MailMasterBridge.instance.api.crateApiListCalendarEvents(
+  accountId: accountId,
+  windowStartUnix: windowStartUnix,
+  windowEndUnix: windowEndUnix,
+);
+
+/// Create or update a calendar event in encrypted SQLCipher AND sync via CalDAV `PUT`.
+Future<CalendarEventDto> saveCalendarEvent({
+  required String accountId,
+  required CalendarEventDto event,
+}) => MailMasterBridge.instance.api.crateApiSaveCalendarEvent(
+  accountId: accountId,
+  event: event,
+);
+
+Future<void> deleteCalendarEvent({
+  required String accountId,
+  required String eventId,
+}) => MailMasterBridge.instance.api.crateApiDeleteCalendarEvent(
+  accountId: accountId,
+  eventId: eventId,
+);
+
+/// Extract an `.ics` / `text/calendar` invitation from a decrypted message inside `EncryptedBlobVault`.
+/// Never auto-adds events to the calendar — requires explicit user RSVP action.
+Future<MessageCalendarInviteDto?> getMessageCalendarInvite({
+  required String messageId,
+}) => MailMasterBridge.instance.api.crateApiGetMessageCalendarInvite(
+  messageId: messageId,
+);
+
+/// Explicitly respond (`ACCEPTED` / `TENTATIVE` / `DECLINED`) to an email `.ics` invitation:
+/// 1. If Accepted or Tentative, saves the event into the user's CalDAV calendar (synced to server).
+/// 2. Sends an RFC 5546 iTIP `METHOD:REPLY` (`text/calendar; method=REPLY`) to the organizer via SMTP.
+Future<String> respondToCalendarInvite({
+  required String messageId,
+  required String partstat,
+}) => MailMasterBridge.instance.api.crateApiRespondToCalendarInvite(
+  messageId: messageId,
+  partstat: partstat,
+);
+
 class AccountDto {
   final String id;
   final String displayName;
@@ -588,6 +728,45 @@ class AccountDto {
           hasOauthTokens == other.hasOauthTokens;
 }
 
+class AddressBookDto {
+  final String id;
+  final String accountId;
+  final String href;
+  final String displayName;
+  final String kind;
+  final bool isReadOnly;
+
+  const AddressBookDto({
+    required this.id,
+    required this.accountId,
+    required this.href,
+    required this.displayName,
+    required this.kind,
+    required this.isReadOnly,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      accountId.hashCode ^
+      href.hashCode ^
+      displayName.hashCode ^
+      kind.hashCode ^
+      isReadOnly.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AddressBookDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          accountId == other.accountId &&
+          href == other.href &&
+          displayName == other.displayName &&
+          kind == other.kind &&
+          isReadOnly == other.isReadOnly;
+}
+
 class AttachmentPreviewDto {
   final String filename;
   final String mimeType;
@@ -639,6 +818,320 @@ class AttachmentPreviewDto {
           riskLevel == other.riskLevel &&
           blockedByDefault == other.blockedByDefault &&
           findings == other.findings;
+}
+
+class CalendarDto {
+  final String id;
+  final String accountId;
+  final String href;
+  final String displayName;
+  final String colorHex;
+  final bool isReadOnly;
+  final bool isDefault;
+
+  const CalendarDto({
+    required this.id,
+    required this.accountId,
+    required this.href,
+    required this.displayName,
+    required this.colorHex,
+    required this.isReadOnly,
+    required this.isDefault,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      accountId.hashCode ^
+      href.hashCode ^
+      displayName.hashCode ^
+      colorHex.hashCode ^
+      isReadOnly.hashCode ^
+      isDefault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CalendarDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          accountId == other.accountId &&
+          href == other.href &&
+          displayName == other.displayName &&
+          colorHex == other.colorHex &&
+          isReadOnly == other.isReadOnly &&
+          isDefault == other.isDefault;
+}
+
+class CalendarEventDto {
+  final String id;
+  final String accountId;
+  final String calendarHref;
+  final String calendarName;
+  final String eventUid;
+  final String summary;
+  final String description;
+  final String location;
+  final PlatformInt64 startUnix;
+  final PlatformInt64 endUnix;
+  final bool allDay;
+  final String? organizer;
+  final String attendeesJson;
+  final String? rrule;
+  final String status;
+  final List<String> meetingUrls;
+  final bool isSynced;
+
+  const CalendarEventDto({
+    required this.id,
+    required this.accountId,
+    required this.calendarHref,
+    required this.calendarName,
+    required this.eventUid,
+    required this.summary,
+    required this.description,
+    required this.location,
+    required this.startUnix,
+    required this.endUnix,
+    required this.allDay,
+    this.organizer,
+    required this.attendeesJson,
+    this.rrule,
+    required this.status,
+    required this.meetingUrls,
+    required this.isSynced,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      accountId.hashCode ^
+      calendarHref.hashCode ^
+      calendarName.hashCode ^
+      eventUid.hashCode ^
+      summary.hashCode ^
+      description.hashCode ^
+      location.hashCode ^
+      startUnix.hashCode ^
+      endUnix.hashCode ^
+      allDay.hashCode ^
+      organizer.hashCode ^
+      attendeesJson.hashCode ^
+      rrule.hashCode ^
+      status.hashCode ^
+      meetingUrls.hashCode ^
+      isSynced.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CalendarEventDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          accountId == other.accountId &&
+          calendarHref == other.calendarHref &&
+          calendarName == other.calendarName &&
+          eventUid == other.eventUid &&
+          summary == other.summary &&
+          description == other.description &&
+          location == other.location &&
+          startUnix == other.startUnix &&
+          endUnix == other.endUnix &&
+          allDay == other.allDay &&
+          organizer == other.organizer &&
+          attendeesJson == other.attendeesJson &&
+          rrule == other.rrule &&
+          status == other.status &&
+          meetingUrls == other.meetingUrls &&
+          isSynced == other.isSynced;
+}
+
+class CalendarSyncOutcomeDto {
+  final int calendarsSynced;
+  final int eventsPulled;
+  final String authMode;
+  final String note;
+
+  const CalendarSyncOutcomeDto({
+    required this.calendarsSynced,
+    required this.eventsPulled,
+    required this.authMode,
+    required this.note,
+  });
+
+  @override
+  int get hashCode =>
+      calendarsSynced.hashCode ^
+      eventsPulled.hashCode ^
+      authMode.hashCode ^
+      note.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CalendarSyncOutcomeDto &&
+          runtimeType == other.runtimeType &&
+          calendarsSynced == other.calendarsSynced &&
+          eventsPulled == other.eventsPulled &&
+          authMode == other.authMode &&
+          note == other.note;
+}
+
+class ContactDto {
+  final String id;
+  final String accountId;
+  final String addressBookHref;
+  final String contactUid;
+  final String tier;
+  final String displayName;
+  final String email;
+  final List<String> additionalEmails;
+  final List<String> phones;
+  final String organization;
+  final String title;
+  final String notes;
+  final PlatformInt64 interactionCount;
+  final PlatformInt64 lastInteractedAt;
+  final bool isSynced;
+
+  const ContactDto({
+    required this.id,
+    required this.accountId,
+    required this.addressBookHref,
+    required this.contactUid,
+    required this.tier,
+    required this.displayName,
+    required this.email,
+    required this.additionalEmails,
+    required this.phones,
+    required this.organization,
+    required this.title,
+    required this.notes,
+    required this.interactionCount,
+    required this.lastInteractedAt,
+    required this.isSynced,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      accountId.hashCode ^
+      addressBookHref.hashCode ^
+      contactUid.hashCode ^
+      tier.hashCode ^
+      displayName.hashCode ^
+      email.hashCode ^
+      additionalEmails.hashCode ^
+      phones.hashCode ^
+      organization.hashCode ^
+      title.hashCode ^
+      notes.hashCode ^
+      interactionCount.hashCode ^
+      lastInteractedAt.hashCode ^
+      isSynced.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ContactDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          accountId == other.accountId &&
+          addressBookHref == other.addressBookHref &&
+          contactUid == other.contactUid &&
+          tier == other.tier &&
+          displayName == other.displayName &&
+          email == other.email &&
+          additionalEmails == other.additionalEmails &&
+          phones == other.phones &&
+          organization == other.organization &&
+          title == other.title &&
+          notes == other.notes &&
+          interactionCount == other.interactionCount &&
+          lastInteractedAt == other.lastInteractedAt &&
+          isSynced == other.isSynced;
+}
+
+class ContactSuggestionDto {
+  final String contactId;
+  final String displayName;
+  final String email;
+  final String tier;
+  final String organization;
+  final PlatformInt64 interactionCount;
+  final PlatformInt64 lastInteractedAt;
+
+  const ContactSuggestionDto({
+    required this.contactId,
+    required this.displayName,
+    required this.email,
+    required this.tier,
+    required this.organization,
+    required this.interactionCount,
+    required this.lastInteractedAt,
+  });
+
+  @override
+  int get hashCode =>
+      contactId.hashCode ^
+      displayName.hashCode ^
+      email.hashCode ^
+      tier.hashCode ^
+      organization.hashCode ^
+      interactionCount.hashCode ^
+      lastInteractedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ContactSuggestionDto &&
+          runtimeType == other.runtimeType &&
+          contactId == other.contactId &&
+          displayName == other.displayName &&
+          email == other.email &&
+          tier == other.tier &&
+          organization == other.organization &&
+          interactionCount == other.interactionCount &&
+          lastInteractedAt == other.lastInteractedAt;
+}
+
+class ContactsSyncOutcomeDto {
+  final int addressBooksSynced;
+  final int contactsPulled;
+  final int rememberedPushed;
+  final int sentBackfilled;
+  final String authMode;
+  final String note;
+
+  const ContactsSyncOutcomeDto({
+    required this.addressBooksSynced,
+    required this.contactsPulled,
+    required this.rememberedPushed,
+    required this.sentBackfilled,
+    required this.authMode,
+    required this.note,
+  });
+
+  @override
+  int get hashCode =>
+      addressBooksSynced.hashCode ^
+      contactsPulled.hashCode ^
+      rememberedPushed.hashCode ^
+      sentBackfilled.hashCode ^
+      authMode.hashCode ^
+      note.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ContactsSyncOutcomeDto &&
+          runtimeType == other.runtimeType &&
+          addressBooksSynced == other.addressBooksSynced &&
+          contactsPulled == other.contactsPulled &&
+          rememberedPushed == other.rememberedPushed &&
+          sentBackfilled == other.sentBackfilled &&
+          authMode == other.authMode &&
+          note == other.note;
 }
 
 class EngineHealthDto {
@@ -831,6 +1324,65 @@ class MailRuleDto {
           actionMarkSpam == other.actionMarkSpam &&
           actionDelete == other.actionDelete &&
           priority == other.priority;
+}
+
+class MessageCalendarInviteDto {
+  final String uid;
+  final String summary;
+  final String description;
+  final String location;
+  final PlatformInt64 startUnix;
+  final PlatformInt64 endUnix;
+  final bool allDay;
+  final String? organizerEmail;
+  final String? organizerName;
+  final String method;
+  final List<String> meetingUrls;
+
+  const MessageCalendarInviteDto({
+    required this.uid,
+    required this.summary,
+    required this.description,
+    required this.location,
+    required this.startUnix,
+    required this.endUnix,
+    required this.allDay,
+    this.organizerEmail,
+    this.organizerName,
+    required this.method,
+    required this.meetingUrls,
+  });
+
+  @override
+  int get hashCode =>
+      uid.hashCode ^
+      summary.hashCode ^
+      description.hashCode ^
+      location.hashCode ^
+      startUnix.hashCode ^
+      endUnix.hashCode ^
+      allDay.hashCode ^
+      organizerEmail.hashCode ^
+      organizerName.hashCode ^
+      method.hashCode ^
+      meetingUrls.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MessageCalendarInviteDto &&
+          runtimeType == other.runtimeType &&
+          uid == other.uid &&
+          summary == other.summary &&
+          description == other.description &&
+          location == other.location &&
+          startUnix == other.startUnix &&
+          endUnix == other.endUnix &&
+          allDay == other.allDay &&
+          organizerEmail == other.organizerEmail &&
+          organizerName == other.organizerName &&
+          method == other.method &&
+          meetingUrls == other.meetingUrls;
 }
 
 class MessageDetailDto {

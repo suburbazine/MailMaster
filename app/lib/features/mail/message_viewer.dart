@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/file_opener_service.dart';
@@ -52,6 +53,9 @@ class MessageViewer extends StatefulWidget {
 
 class _MessageViewerState extends State<MessageViewer> {
   rust_api.MessageDetailDto? _detail;
+  rust_api.MessageCalendarInviteDto? _calendarInvite;
+  String? _rsvpStatusText;
+  bool _sendingRsvp = false;
   Map<String, dynamic>? _safeAst;
   Map<String, dynamic>? _secReport;
   String _renderMode = 'plain_text';
@@ -91,6 +95,9 @@ class _MessageViewerState extends State<MessageViewer> {
     setState(() {
       _loading = true;
       _error = null;
+      _calendarInvite = null;
+      _rsvpStatusText = null;
+      _sendingRsvp = false;
       _allowRemoteImages = false;
       _senderTrustedForImages = false;
       _individuallyAllowedUrls.clear();
@@ -120,9 +127,14 @@ class _MessageViewerState extends State<MessageViewer> {
       final defaultTier = (sec['default_render_tier'] ?? 'plain_text').toString();
       final overallLevel = (sec['overall_level'] ?? 'low').toString();
       final autoImages = d.senderImagesAllowed;
+      rust_api.MessageCalendarInviteDto? invite;
+      try {
+        invite = await rust_api.getMessageCalendarInvite(messageId: d.id);
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _detail = d;
+        _calendarInvite = invite;
         _safeAst = ast;
         _secReport = sec;
         _senderTrustedForImages = autoImages;
@@ -478,6 +490,149 @@ class _MessageViewerState extends State<MessageViewer> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Future<void> _respondInvite(String partstat) async {
+    final detail = _detail;
+    if (detail == null || _sendingRsvp) return;
+    setState(() => _sendingRsvp = true);
+    try {
+      final msg = await rust_api.respondToCalendarInvite(
+        messageId: detail.id,
+        partstat: partstat,
+      );
+      if (!mounted) return;
+      setState(() {
+        _sendingRsvp = false;
+        _rsvpStatusText = msg;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sendingRsvp = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('RSVP failed: $e')),
+      );
+    }
+  }
+
+  Widget _buildCalendarInviteCard(rust_api.MessageCalendarInviteDto inv, String threatLevel) {
+    final start = DateTime.fromMillisecondsSinceEpoch(inv.startUnix * 1000).toLocal();
+    final end = DateTime.fromMillisecondsSinceEpoch(inv.endUnix * 1000).toLocal();
+    final whenStr = inv.allDay
+        ? '${DateFormat.yMMMEd().format(start)} (All Day)'
+        : '${DateFormat.yMMMEd().format(start)} · ${DateFormat.jm().format(start)} – ${DateFormat.jm().format(end)}';
+    final riskySender = threatLevel == 'high' || threatLevel == 'critical';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: MailMasterTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: (riskySender ? MailMasterTheme.warnAmber : MailMasterTheme.accentCyan).withValues(alpha: 0.6),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.event_available_rounded,
+                size: 18,
+                color: riskySender ? MailMasterTheme.warnAmber : MailMasterTheme.accentCyan,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Calendar Invite: ${inv.summary}',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(whenStr, style: const TextStyle(fontSize: 12.5, color: MailMasterTheme.accentCyan)),
+          if (inv.location.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text('Location: ${inv.location}', style: const TextStyle(fontSize: 12, color: Colors.white70)),
+          ],
+          if (inv.organizerEmail != null && inv.organizerEmail!.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              'Organizer: ${inv.organizerName ?? inv.organizerEmail} <${inv.organizerEmail}>',
+              style: const TextStyle(fontSize: 12, color: Colors.white60),
+            ),
+          ],
+          if (riskySender) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'Warning: Sender failed or raised security checks — MailMaster did NOT auto-add this invite to your calendar.',
+              style: TextStyle(fontSize: 11.5, color: MailMasterTheme.warnAmber, fontWeight: FontWeight.w600),
+            ),
+          ],
+          if (inv.meetingUrls.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: inv.meetingUrls
+                  .map(
+                    (u) => ActionChip(
+                      avatar: const Icon(Icons.shield_outlined, size: 14, color: MailMasterTheme.accentCyan),
+                      label: Text(Uri.tryParse(u)?.host ?? u, style: const TextStyle(fontSize: 11.5)),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => LinkInterstitialDialog.inspectAndShow(
+                        context,
+                        visibleText: u,
+                        rawHref: u,
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              FilledButton.icon(
+                onPressed: _sendingRsvp ? null : () => _respondInvite('ACCEPTED'),
+                icon: const Icon(Icons.check_rounded, size: 15),
+                label: const Text('Accept', style: TextStyle(fontSize: 12)),
+                style: FilledButton.styleFrom(
+                  backgroundColor: MailMasterTheme.safeGreen,
+                  foregroundColor: Colors.black,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _sendingRsvp ? null : () => _respondInvite('TENTATIVE'),
+                icon: const Icon(Icons.help_outline_rounded, size: 15),
+                label: const Text('Tentative', style: TextStyle(fontSize: 12)),
+                style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+              ),
+              OutlinedButton.icon(
+                onPressed: _sendingRsvp ? null : () => _respondInvite('DECLINED'),
+                icon: const Icon(Icons.close_rounded, size: 15),
+                label: const Text('Decline', style: TextStyle(fontSize: 12)),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: MailMasterTheme.criticalRed,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            ],
+          ),
+          if (_rsvpStatusText != null) ...[
+            const SizedBox(height: 6),
+            Text(_rsvpStatusText!, style: const TextStyle(fontSize: 11.5, color: MailMasterTheme.safeGreen)),
+          ],
+        ],
       ),
     );
   }
@@ -838,6 +993,12 @@ class _MessageViewerState extends State<MessageViewer> {
                 // Remote Images Opt-In Control Banner
                 if (blockedRemotes.isNotEmpty) ...[
                   _buildRemoteImageControlBanner(detail, blockedRemotes.length, trackers.length),
+                  const SizedBox(height: 10),
+                ],
+
+                // Explicit Calendar Invite RSVP Card (Never auto-injected into calendar!)
+                if (_calendarInvite != null) ...[
+                  _buildCalendarInviteCard(_calendarInvite!, overall),
                   const SizedBox(height: 10),
                 ],
 

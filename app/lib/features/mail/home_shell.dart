@@ -7,6 +7,8 @@ import '../../core/theme.dart';
 import '../../core/vault_service.dart';
 import '../../src/rust/api.dart' as rust_api;
 import '../accounts/account_setup_dialog.dart';
+import '../calendar/calendar_view.dart';
+import '../contacts/contacts_view.dart';
 import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
 import 'compose_dialog.dart';
@@ -30,7 +32,7 @@ class _HomeShellState extends State<HomeShell> {
   List<rust_api.MessageSummaryDto> _messages = [];
   String? _selectedMessageId;
 
-  int _navIndex = 0; // 0 = Mail, 1 = Rules & Organize, 2 = Mailcow Security Center
+  int _navIndex = 0; // 0 = Mail, 1 = Calendar, 2 = Contacts, 3 = Rules & Organize, 4 = Mailcow Security Center
   int _syncWindowDays = 90; // Default 3 months (0 = Entire Mailbox)
   _InboxFilter _activeFilter = _InboxFilter.all;
   bool _selectionMode = false;
@@ -164,6 +166,8 @@ class _HomeShellState extends State<HomeShell> {
       // Automatically stream fresh mail in background if an active real account is configured
       if (active != null && (active.hasOauthTokens || active.imapHost != 'mail.example.com')) {
         _streamSyncActiveFolder();
+        // Warm Outlook-style remembered contacts from Sent folder + CardDAV silently in background
+        rust_api.syncAccountContacts(accountId: active.id).ignore();
       }
     } catch (e) {
       if (!mounted) return;
@@ -209,6 +213,7 @@ class _HomeShellState extends State<HomeShell> {
     });
     if (autoSync && (acc.hasOauthTokens || acc.imapHost != 'mail.example.com')) {
       _streamSyncActiveFolder();
+      rust_api.syncAccountContacts(accountId: acc.id).ignore();
     }
   }
 
@@ -843,9 +848,13 @@ class _HomeShellState extends State<HomeShell> {
               child: Text(
                 isWide
                     ? 'MailMaster'
-                    : (_navIndex == 0
-                        ? _activeFolderImapName
-                        : (_navIndex == 1 ? 'Rules' : 'Mailcow')),
+                    : switch (_navIndex) {
+                        0 => _activeFolderImapName,
+                        1 => 'Calendar',
+                        2 => 'Contacts',
+                        3 => 'Rules',
+                        _ => 'Mailcow',
+                      },
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
                 overflow: TextOverflow.ellipsis,
               ),
@@ -925,18 +934,20 @@ class _HomeShellState extends State<HomeShell> {
             ),
         ],
       ),
-      floatingActionButton: isWide
-          ? FloatingActionButton.extended(
-              onPressed: _openCompose,
-              icon: const Icon(Icons.edit_rounded),
-              label: const Text('Compose'),
-            )
-          : FloatingActionButton(
-              mini: true,
-              tooltip: 'Compose',
-              onPressed: _openCompose,
-              child: const Icon(Icons.edit_rounded, size: 20),
-            ),
+      floatingActionButton: (_navIndex == 1 || _navIndex == 2)
+          ? null
+          : (isWide
+              ? FloatingActionButton.extended(
+                  onPressed: _openCompose,
+                  icon: const Icon(Icons.edit_rounded),
+                  label: const Text('Compose'),
+                )
+              : FloatingActionButton(
+                  mini: true,
+                  tooltip: 'Compose',
+                  onPressed: _openCompose,
+                  child: const Icon(Icons.edit_rounded, size: 20),
+                )),
       bottomNavigationBar: isWide
           ? null
           : NavigationBar(
@@ -945,6 +956,8 @@ class _HomeShellState extends State<HomeShell> {
               onDestinationSelected: (i) => setState(() => _navIndex = i),
               destinations: const [
                 NavigationDestination(icon: Icon(Icons.inbox_rounded, size: 20), label: 'Mail'),
+                NavigationDestination(icon: Icon(Icons.calendar_month_rounded, size: 20), label: 'Calendar'),
+                NavigationDestination(icon: Icon(Icons.contacts_rounded, size: 20), label: 'Contacts'),
                 NavigationDestination(icon: Icon(Icons.rule_folder_outlined, size: 20), label: 'Rules'),
                 NavigationDestination(icon: Icon(Icons.dns_rounded, size: 20), label: 'Mailcow'),
               ],
@@ -968,8 +981,8 @@ class _HomeShellState extends State<HomeShell> {
         ),
         ListTile(
           selected: _navIndex == 1,
-          leading: const Icon(Icons.rule_folder_outlined),
-          title: const Text('Filter Rules & Organize'),
+          leading: const Icon(Icons.calendar_month_rounded),
+          title: const Text('Calendar (CalDAV)'),
           onTap: () {
             setState(() => _navIndex = 1);
             if (closeDrawer) Navigator.of(context).pop();
@@ -977,10 +990,28 @@ class _HomeShellState extends State<HomeShell> {
         ),
         ListTile(
           selected: _navIndex == 2,
+          leading: const Icon(Icons.contacts_rounded),
+          title: const Text('Contacts & Memory List'),
+          onTap: () {
+            setState(() => _navIndex = 2);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        ListTile(
+          selected: _navIndex == 3,
+          leading: const Icon(Icons.rule_folder_outlined),
+          title: const Text('Filter Rules & Organize'),
+          onTap: () {
+            setState(() => _navIndex = 3);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        ListTile(
+          selected: _navIndex == 4,
           leading: const Icon(Icons.dns_rounded),
           title: const Text('Mailcow Security'),
           onTap: () {
-            setState(() => _navIndex = 2);
+            setState(() => _navIndex = 4);
             if (closeDrawer) Navigator.of(context).pop();
           },
         ),
@@ -1111,6 +1142,15 @@ class _HomeShellState extends State<HomeShell> {
           child: _buildSidebarContents(closeDrawer: false),
         ),
         if (_navIndex == 1)
+          Expanded(child: CalendarView(account: _activeAccount))
+        else if (_navIndex == 2)
+          Expanded(
+            child: ContactsView(
+              account: _activeAccount,
+              onComposeTo: (recipient) => _openCompose(initialTo: recipient),
+            ),
+          )
+        else if (_navIndex == 3)
           Expanded(
             child: MailRulesView(
               account: _activeAccount,
@@ -1120,7 +1160,7 @@ class _HomeShellState extends State<HomeShell> {
               onMessagesChanged: _reloadActiveFolderFromVault,
             ),
           )
-        else if (_navIndex == 2)
+        else if (_navIndex == 4)
           Expanded(child: MailcowToolsView(account: _activeAccount))
         else ...[
           SizedBox(
@@ -1157,6 +1197,15 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildMobileBody() {
     if (_navIndex == 1) {
+      return CalendarView(account: _activeAccount);
+    }
+    if (_navIndex == 2) {
+      return ContactsView(
+        account: _activeAccount,
+        onComposeTo: (recipient) => _openCompose(initialTo: recipient),
+      );
+    }
+    if (_navIndex == 3) {
       return MailRulesView(
         account: _activeAccount,
         folders: _folders,
@@ -1165,7 +1214,7 @@ class _HomeShellState extends State<HomeShell> {
         onMessagesChanged: _reloadActiveFolderFromVault,
       );
     }
-    if (_navIndex == 2) {
+    if (_navIndex == 4) {
       return MailcowToolsView(account: _activeAccount);
     }
     return _buildMessageList(openDetailPage: true);

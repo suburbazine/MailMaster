@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 213404550;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 362373731;
 
 // Section: executor
 
@@ -47,6 +47,79 @@ flutter_rust_bridge::frb_generated_default_handler!();
 
 // Section: wire_funcs
 
+fn wire__crate__api__autocomplete_contacts_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "autocomplete_contacts",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_query = <String>::sse_decode(&mut deserializer);
+            let api_limit = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::autocomplete_contacts(api_account_id, api_query, api_limit)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__backfill_remembered_contacts_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "backfill_remembered_contacts",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::backfill_remembered_contacts(api_account_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__create_account_folder_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -78,6 +151,82 @@ fn wire__crate__api__create_account_folder_impl(
                         let output_ok =
                             crate::api::create_account_folder(api_account_id, api_folder_name)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__delete_calendar_event_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "delete_calendar_event",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_event_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::delete_calendar_event(api_account_id, api_event_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__delete_contact_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "delete_contact",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_contact_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::delete_contact(api_account_id, api_contact_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -385,6 +534,45 @@ fn wire__crate__api__fetch_remote_image_safe_png_impl(
         },
     )
 }
+fn wire__crate__api__forget_remembered_contact_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "forget_remembered_contact",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_contact_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::forget_remembered_contact(api_account_id, api_contact_id)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__get_inline_cid_image_png_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -420,6 +608,39 @@ fn wire__crate__api__get_inline_cid_image_png_impl(
                     })()
                     .await,
                 )
+            }
+        },
+    )
+}
+fn wire__crate__api__get_message_calendar_invite_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_message_calendar_invite",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_message_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::get_message_calendar_invite(api_message_id)?;
+                    std::result::Result::Ok(output_ok)
+                })())
             }
         },
     )
@@ -626,6 +847,72 @@ fn wire__crate__api__inspect_link_json_impl(
         },
     )
 }
+fn wire__crate__api__list_account_address_books_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "list_account_address_books",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::list_account_address_books(api_account_id)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__list_account_calendars_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "list_account_calendars",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::list_account_calendars(api_account_id)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__list_account_folders_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -685,6 +972,86 @@ fn wire__crate__api__list_accounts_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::list_accounts()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__list_calendar_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "list_calendar_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_window_start_unix = <i64>::sse_decode(&mut deserializer);
+            let api_window_end_unix = <i64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::list_calendar_events(
+                        api_account_id,
+                        api_window_start_unix,
+                        api_window_end_unix,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__list_contacts_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "list_contacts",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_tier_filter = <Option<String>>::sse_decode(&mut deserializer);
+            let api_query = <Option<String>>::sse_decode(&mut deserializer);
+            let api_limit = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::list_contacts(
+                        api_account_id,
+                        api_tier_filter,
+                        api_query,
+                        api_limit,
+                    )?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1302,6 +1669,45 @@ fn wire__crate__api__preview_outgoing_html_json_impl(
         },
     )
 }
+fn wire__crate__api__promote_remembered_contact_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "promote_remembered_contact",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_contact_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::promote_remembered_contact(api_account_id, api_contact_id)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__report_messages_as_spam_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1332,6 +1738,45 @@ fn wire__crate__api__report_messages_as_spam_impl(
                     (move || async move {
                         let output_ok =
                             crate::api::report_messages_as_spam(api_account_id, api_message_ids)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__respond_to_calendar_invite_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "respond_to_calendar_invite",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_message_id = <String>::sse_decode(&mut deserializer);
+            let api_partstat = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::respond_to_calendar_invite(api_message_id, api_partstat)
                                 .await?;
                         std::result::Result::Ok(output_ok)
                     })()
@@ -1533,6 +1978,82 @@ fn wire__crate__api__save_account_impl(
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
+            }
+        },
+    )
+}
+fn wire__crate__api__save_calendar_event_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "save_calendar_event",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_event = <crate::api::CalendarEventDto>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::save_calendar_event(api_account_id, api_event).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__save_contact_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "save_contact",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_contact = <crate::api::ContactDto>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::save_contact(api_account_id, api_contact).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -1901,6 +2422,78 @@ fn wire__crate__api__stream_sync_account_folder_impl(
         },
     )
 }
+fn wire__crate__api__sync_account_calendars_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_account_calendars",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::sync_account_calendars(api_account_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__sync_account_contacts_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_account_contacts",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::sync_account_contacts(api_account_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__sync_account_folder_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2025,6 +2618,26 @@ impl SseDecode for crate::api::AccountDto {
     }
 }
 
+impl SseDecode for crate::api::AddressBookDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_accountId = <String>::sse_decode(deserializer);
+        let mut var_href = <String>::sse_decode(deserializer);
+        let mut var_displayName = <String>::sse_decode(deserializer);
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_isReadOnly = <bool>::sse_decode(deserializer);
+        return crate::api::AddressBookDto {
+            id: var_id,
+            account_id: var_accountId,
+            href: var_href,
+            display_name: var_displayName,
+            kind: var_kind,
+            is_read_only: var_isReadOnly,
+        };
+    }
+}
+
 impl SseDecode for crate::api::AttachmentPreviewDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2055,6 +2668,166 @@ impl SseDecode for bool {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_u8().unwrap() != 0
+    }
+}
+
+impl SseDecode for crate::api::CalendarDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_accountId = <String>::sse_decode(deserializer);
+        let mut var_href = <String>::sse_decode(deserializer);
+        let mut var_displayName = <String>::sse_decode(deserializer);
+        let mut var_colorHex = <String>::sse_decode(deserializer);
+        let mut var_isReadOnly = <bool>::sse_decode(deserializer);
+        let mut var_isDefault = <bool>::sse_decode(deserializer);
+        return crate::api::CalendarDto {
+            id: var_id,
+            account_id: var_accountId,
+            href: var_href,
+            display_name: var_displayName,
+            color_hex: var_colorHex,
+            is_read_only: var_isReadOnly,
+            is_default: var_isDefault,
+        };
+    }
+}
+
+impl SseDecode for crate::api::CalendarEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_accountId = <String>::sse_decode(deserializer);
+        let mut var_calendarHref = <String>::sse_decode(deserializer);
+        let mut var_calendarName = <String>::sse_decode(deserializer);
+        let mut var_eventUid = <String>::sse_decode(deserializer);
+        let mut var_summary = <String>::sse_decode(deserializer);
+        let mut var_description = <String>::sse_decode(deserializer);
+        let mut var_location = <String>::sse_decode(deserializer);
+        let mut var_startUnix = <i64>::sse_decode(deserializer);
+        let mut var_endUnix = <i64>::sse_decode(deserializer);
+        let mut var_allDay = <bool>::sse_decode(deserializer);
+        let mut var_organizer = <Option<String>>::sse_decode(deserializer);
+        let mut var_attendeesJson = <String>::sse_decode(deserializer);
+        let mut var_rrule = <Option<String>>::sse_decode(deserializer);
+        let mut var_status = <String>::sse_decode(deserializer);
+        let mut var_meetingUrls = <Vec<String>>::sse_decode(deserializer);
+        let mut var_isSynced = <bool>::sse_decode(deserializer);
+        return crate::api::CalendarEventDto {
+            id: var_id,
+            account_id: var_accountId,
+            calendar_href: var_calendarHref,
+            calendar_name: var_calendarName,
+            event_uid: var_eventUid,
+            summary: var_summary,
+            description: var_description,
+            location: var_location,
+            start_unix: var_startUnix,
+            end_unix: var_endUnix,
+            all_day: var_allDay,
+            organizer: var_organizer,
+            attendees_json: var_attendeesJson,
+            rrule: var_rrule,
+            status: var_status,
+            meeting_urls: var_meetingUrls,
+            is_synced: var_isSynced,
+        };
+    }
+}
+
+impl SseDecode for crate::api::CalendarSyncOutcomeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_calendarsSynced = <u32>::sse_decode(deserializer);
+        let mut var_eventsPulled = <u32>::sse_decode(deserializer);
+        let mut var_authMode = <String>::sse_decode(deserializer);
+        let mut var_note = <String>::sse_decode(deserializer);
+        return crate::api::CalendarSyncOutcomeDto {
+            calendars_synced: var_calendarsSynced,
+            events_pulled: var_eventsPulled,
+            auth_mode: var_authMode,
+            note: var_note,
+        };
+    }
+}
+
+impl SseDecode for crate::api::ContactDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_accountId = <String>::sse_decode(deserializer);
+        let mut var_addressBookHref = <String>::sse_decode(deserializer);
+        let mut var_contactUid = <String>::sse_decode(deserializer);
+        let mut var_tier = <String>::sse_decode(deserializer);
+        let mut var_displayName = <String>::sse_decode(deserializer);
+        let mut var_email = <String>::sse_decode(deserializer);
+        let mut var_additionalEmails = <Vec<String>>::sse_decode(deserializer);
+        let mut var_phones = <Vec<String>>::sse_decode(deserializer);
+        let mut var_organization = <String>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_notes = <String>::sse_decode(deserializer);
+        let mut var_interactionCount = <i64>::sse_decode(deserializer);
+        let mut var_lastInteractedAt = <i64>::sse_decode(deserializer);
+        let mut var_isSynced = <bool>::sse_decode(deserializer);
+        return crate::api::ContactDto {
+            id: var_id,
+            account_id: var_accountId,
+            address_book_href: var_addressBookHref,
+            contact_uid: var_contactUid,
+            tier: var_tier,
+            display_name: var_displayName,
+            email: var_email,
+            additional_emails: var_additionalEmails,
+            phones: var_phones,
+            organization: var_organization,
+            title: var_title,
+            notes: var_notes,
+            interaction_count: var_interactionCount,
+            last_interacted_at: var_lastInteractedAt,
+            is_synced: var_isSynced,
+        };
+    }
+}
+
+impl SseDecode for crate::api::ContactSuggestionDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_contactId = <String>::sse_decode(deserializer);
+        let mut var_displayName = <String>::sse_decode(deserializer);
+        let mut var_email = <String>::sse_decode(deserializer);
+        let mut var_tier = <String>::sse_decode(deserializer);
+        let mut var_organization = <String>::sse_decode(deserializer);
+        let mut var_interactionCount = <i64>::sse_decode(deserializer);
+        let mut var_lastInteractedAt = <i64>::sse_decode(deserializer);
+        return crate::api::ContactSuggestionDto {
+            contact_id: var_contactId,
+            display_name: var_displayName,
+            email: var_email,
+            tier: var_tier,
+            organization: var_organization,
+            interaction_count: var_interactionCount,
+            last_interacted_at: var_lastInteractedAt,
+        };
+    }
+}
+
+impl SseDecode for crate::api::ContactsSyncOutcomeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_addressBooksSynced = <u32>::sse_decode(deserializer);
+        let mut var_contactsPulled = <u32>::sse_decode(deserializer);
+        let mut var_rememberedPushed = <u32>::sse_decode(deserializer);
+        let mut var_sentBackfilled = <u32>::sse_decode(deserializer);
+        let mut var_authMode = <String>::sse_decode(deserializer);
+        let mut var_note = <String>::sse_decode(deserializer);
+        return crate::api::ContactsSyncOutcomeDto {
+            address_books_synced: var_addressBooksSynced,
+            contacts_pulled: var_contactsPulled,
+            remembered_pushed: var_rememberedPushed,
+            sent_backfilled: var_sentBackfilled,
+            auth_mode: var_authMode,
+            note: var_note,
+        };
     }
 }
 
@@ -2156,6 +2929,66 @@ impl SseDecode for Vec<crate::api::AccountDto> {
     }
 }
 
+impl SseDecode for Vec<crate::api::AddressBookDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::AddressBookDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::CalendarDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::CalendarDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::CalendarEventDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::CalendarEventDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::ContactDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::ContactDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::ContactSuggestionDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::ContactSuggestionDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::FolderDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2238,6 +3071,36 @@ impl SseDecode for crate::api::MailRuleDto {
             action_mark_spam: var_actionMarkSpam,
             action_delete: var_actionDelete,
             priority: var_priority,
+        };
+    }
+}
+
+impl SseDecode for crate::api::MessageCalendarInviteDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_uid = <String>::sse_decode(deserializer);
+        let mut var_summary = <String>::sse_decode(deserializer);
+        let mut var_description = <String>::sse_decode(deserializer);
+        let mut var_location = <String>::sse_decode(deserializer);
+        let mut var_startUnix = <i64>::sse_decode(deserializer);
+        let mut var_endUnix = <i64>::sse_decode(deserializer);
+        let mut var_allDay = <bool>::sse_decode(deserializer);
+        let mut var_organizerEmail = <Option<String>>::sse_decode(deserializer);
+        let mut var_organizerName = <Option<String>>::sse_decode(deserializer);
+        let mut var_method = <String>::sse_decode(deserializer);
+        let mut var_meetingUrls = <Vec<String>>::sse_decode(deserializer);
+        return crate::api::MessageCalendarInviteDto {
+            uid: var_uid,
+            summary: var_summary,
+            description: var_description,
+            location: var_location,
+            start_unix: var_startUnix,
+            end_unix: var_endUnix,
+            all_day: var_allDay,
+            organizer_email: var_organizerEmail,
+            organizer_name: var_organizerName,
+            method: var_method,
+            meeting_urls: var_meetingUrls,
         };
     }
 }
@@ -2387,6 +3250,19 @@ impl SseDecode for Option<f64> {
     }
 }
 
+impl SseDecode for Option<crate::api::MessageCalendarInviteDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::MessageCalendarInviteDto>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::MessageSummaryDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2523,71 +3399,89 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        1 => wire__crate__api__create_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        2 => wire__crate__api__delete_mail_rule_impl(port, ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__delete_messages_impl(port, ptr, rust_vec_len, data_len),
-        4 => {
+        1 => wire__crate__api__autocomplete_contacts_impl(port, ptr, rust_vec_len, data_len),
+        2 => wire__crate__api__backfill_remembered_contacts_impl(port, ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__create_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__delete_calendar_event_impl(port, ptr, rust_vec_len, data_len),
+        5 => wire__crate__api__delete_contact_impl(port, ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__delete_mail_rule_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__delete_messages_impl(port, ptr, rust_vec_len, data_len),
+        8 => {
             wire__crate__api__discover_email_autoconfig_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        5 => wire__crate__api__discover_mailcow_json_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__discover_oauth_portal_json_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__export_message_attachment_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__fetch_message_body_on_demand_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__fetch_remote_image_safe_png_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__get_inline_cid_image_png_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__get_message_detail_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__get_service_bookmarks_json_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__get_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
-        23 => {
+        9 => wire__crate__api__discover_mailcow_json_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__discover_oauth_portal_json_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__export_message_attachment_impl(port, ptr, rust_vec_len, data_len),
+        12 => {
+            wire__crate__api__fetch_message_body_on_demand_impl(port, ptr, rust_vec_len, data_len)
+        }
+        13 => wire__crate__api__fetch_remote_image_safe_png_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__forget_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__get_inline_cid_image_png_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__get_message_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__get_message_detail_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__get_service_bookmarks_json_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__get_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__list_account_address_books_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__list_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__list_calendar_events_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__list_contacts_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
+        33 => {
             wire__crate__api__mailcow_list_quarantine_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        24 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        28 => {
+        34 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        38 => {
             wire__crate__api__oauth_complete_callback_flow_impl(port, ptr, rust_vec_len, data_len)
         }
-        29 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
-        35 => {
+        39 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__promote_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__respond_to_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
+        47 => {
             wire__crate__api__run_all_mail_rules_on_folder_impl(port, ptr, rust_vec_len, data_len)
         }
-        36 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
+        48 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        37 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
-        44 => {
+        49 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__save_calendar_event_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__save_contact_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
+        58 => {
             wire__crate__api__set_sender_allow_remote_images_impl(port, ptr, rust_vec_len, data_len)
         }
-        45 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        46 => {
+        59 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
+        60 => {
             wire__crate__api__stream_search_account_server_impl(port, ptr, rust_vec_len, data_len)
         }
-        47 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2643,6 +3537,26 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::AccountDto> for crate::api::A
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::AddressBookDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.account_id.into_into_dart().into_dart(),
+            self.href.into_into_dart().into_dart(),
+            self.display_name.into_into_dart().into_dart(),
+            self.kind.into_into_dart().into_dart(),
+            self.is_read_only.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::AddressBookDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::AddressBookDto> for crate::api::AddressBookDto {
+    fn into_into_dart(self) -> crate::api::AddressBookDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::AttachmentPreviewDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -2667,6 +3581,163 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::AttachmentPreviewDto>
     for crate::api::AttachmentPreviewDto
 {
     fn into_into_dart(self) -> crate::api::AttachmentPreviewDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::CalendarDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.account_id.into_into_dart().into_dart(),
+            self.href.into_into_dart().into_dart(),
+            self.display_name.into_into_dart().into_dart(),
+            self.color_hex.into_into_dart().into_dart(),
+            self.is_read_only.into_into_dart().into_dart(),
+            self.is_default.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::CalendarDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::CalendarDto> for crate::api::CalendarDto {
+    fn into_into_dart(self) -> crate::api::CalendarDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::CalendarEventDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.account_id.into_into_dart().into_dart(),
+            self.calendar_href.into_into_dart().into_dart(),
+            self.calendar_name.into_into_dart().into_dart(),
+            self.event_uid.into_into_dart().into_dart(),
+            self.summary.into_into_dart().into_dart(),
+            self.description.into_into_dart().into_dart(),
+            self.location.into_into_dart().into_dart(),
+            self.start_unix.into_into_dart().into_dart(),
+            self.end_unix.into_into_dart().into_dart(),
+            self.all_day.into_into_dart().into_dart(),
+            self.organizer.into_into_dart().into_dart(),
+            self.attendees_json.into_into_dart().into_dart(),
+            self.rrule.into_into_dart().into_dart(),
+            self.status.into_into_dart().into_dart(),
+            self.meeting_urls.into_into_dart().into_dart(),
+            self.is_synced.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::CalendarEventDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::CalendarEventDto>
+    for crate::api::CalendarEventDto
+{
+    fn into_into_dart(self) -> crate::api::CalendarEventDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::CalendarSyncOutcomeDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.calendars_synced.into_into_dart().into_dart(),
+            self.events_pulled.into_into_dart().into_dart(),
+            self.auth_mode.into_into_dart().into_dart(),
+            self.note.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::CalendarSyncOutcomeDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::CalendarSyncOutcomeDto>
+    for crate::api::CalendarSyncOutcomeDto
+{
+    fn into_into_dart(self) -> crate::api::CalendarSyncOutcomeDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::ContactDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.account_id.into_into_dart().into_dart(),
+            self.address_book_href.into_into_dart().into_dart(),
+            self.contact_uid.into_into_dart().into_dart(),
+            self.tier.into_into_dart().into_dart(),
+            self.display_name.into_into_dart().into_dart(),
+            self.email.into_into_dart().into_dart(),
+            self.additional_emails.into_into_dart().into_dart(),
+            self.phones.into_into_dart().into_dart(),
+            self.organization.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.notes.into_into_dart().into_dart(),
+            self.interaction_count.into_into_dart().into_dart(),
+            self.last_interacted_at.into_into_dart().into_dart(),
+            self.is_synced.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::ContactDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::ContactDto> for crate::api::ContactDto {
+    fn into_into_dart(self) -> crate::api::ContactDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::ContactSuggestionDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.contact_id.into_into_dart().into_dart(),
+            self.display_name.into_into_dart().into_dart(),
+            self.email.into_into_dart().into_dart(),
+            self.tier.into_into_dart().into_dart(),
+            self.organization.into_into_dart().into_dart(),
+            self.interaction_count.into_into_dart().into_dart(),
+            self.last_interacted_at.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::ContactSuggestionDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::ContactSuggestionDto>
+    for crate::api::ContactSuggestionDto
+{
+    fn into_into_dart(self) -> crate::api::ContactSuggestionDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::ContactsSyncOutcomeDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.address_books_synced.into_into_dart().into_dart(),
+            self.contacts_pulled.into_into_dart().into_dart(),
+            self.remembered_pushed.into_into_dart().into_dart(),
+            self.sent_backfilled.into_into_dart().into_dart(),
+            self.auth_mode.into_into_dart().into_dart(),
+            self.note.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::ContactsSyncOutcomeDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::ContactsSyncOutcomeDto>
+    for crate::api::ContactsSyncOutcomeDto
+{
+    fn into_into_dart(self) -> crate::api::ContactsSyncOutcomeDto {
         self
     }
 }
@@ -2763,6 +3834,36 @@ impl flutter_rust_bridge::IntoDart for crate::api::MailRuleDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::MailRuleDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::MailRuleDto> for crate::api::MailRuleDto {
     fn into_into_dart(self) -> crate::api::MailRuleDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::MessageCalendarInviteDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.uid.into_into_dart().into_dart(),
+            self.summary.into_into_dart().into_dart(),
+            self.description.into_into_dart().into_dart(),
+            self.location.into_into_dart().into_dart(),
+            self.start_unix.into_into_dart().into_dart(),
+            self.end_unix.into_into_dart().into_dart(),
+            self.all_day.into_into_dart().into_dart(),
+            self.organizer_email.into_into_dart().into_dart(),
+            self.organizer_name.into_into_dart().into_dart(),
+            self.method.into_into_dart().into_dart(),
+            self.meeting_urls.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::MessageCalendarInviteDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::MessageCalendarInviteDto>
+    for crate::api::MessageCalendarInviteDto
+{
+    fn into_into_dart(self) -> crate::api::MessageCalendarInviteDto {
         self
     }
 }
@@ -2989,6 +4090,18 @@ impl SseEncode for crate::api::AccountDto {
     }
 }
 
+impl SseEncode for crate::api::AddressBookDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.account_id, serializer);
+        <String>::sse_encode(self.href, serializer);
+        <String>::sse_encode(self.display_name, serializer);
+        <String>::sse_encode(self.kind, serializer);
+        <bool>::sse_encode(self.is_read_only, serializer);
+    }
+}
+
 impl SseEncode for crate::api::AttachmentPreviewDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3008,6 +4121,98 @@ impl SseEncode for bool {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_u8(self as _).unwrap();
+    }
+}
+
+impl SseEncode for crate::api::CalendarDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.account_id, serializer);
+        <String>::sse_encode(self.href, serializer);
+        <String>::sse_encode(self.display_name, serializer);
+        <String>::sse_encode(self.color_hex, serializer);
+        <bool>::sse_encode(self.is_read_only, serializer);
+        <bool>::sse_encode(self.is_default, serializer);
+    }
+}
+
+impl SseEncode for crate::api::CalendarEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.account_id, serializer);
+        <String>::sse_encode(self.calendar_href, serializer);
+        <String>::sse_encode(self.calendar_name, serializer);
+        <String>::sse_encode(self.event_uid, serializer);
+        <String>::sse_encode(self.summary, serializer);
+        <String>::sse_encode(self.description, serializer);
+        <String>::sse_encode(self.location, serializer);
+        <i64>::sse_encode(self.start_unix, serializer);
+        <i64>::sse_encode(self.end_unix, serializer);
+        <bool>::sse_encode(self.all_day, serializer);
+        <Option<String>>::sse_encode(self.organizer, serializer);
+        <String>::sse_encode(self.attendees_json, serializer);
+        <Option<String>>::sse_encode(self.rrule, serializer);
+        <String>::sse_encode(self.status, serializer);
+        <Vec<String>>::sse_encode(self.meeting_urls, serializer);
+        <bool>::sse_encode(self.is_synced, serializer);
+    }
+}
+
+impl SseEncode for crate::api::CalendarSyncOutcomeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.calendars_synced, serializer);
+        <u32>::sse_encode(self.events_pulled, serializer);
+        <String>::sse_encode(self.auth_mode, serializer);
+        <String>::sse_encode(self.note, serializer);
+    }
+}
+
+impl SseEncode for crate::api::ContactDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.account_id, serializer);
+        <String>::sse_encode(self.address_book_href, serializer);
+        <String>::sse_encode(self.contact_uid, serializer);
+        <String>::sse_encode(self.tier, serializer);
+        <String>::sse_encode(self.display_name, serializer);
+        <String>::sse_encode(self.email, serializer);
+        <Vec<String>>::sse_encode(self.additional_emails, serializer);
+        <Vec<String>>::sse_encode(self.phones, serializer);
+        <String>::sse_encode(self.organization, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <String>::sse_encode(self.notes, serializer);
+        <i64>::sse_encode(self.interaction_count, serializer);
+        <i64>::sse_encode(self.last_interacted_at, serializer);
+        <bool>::sse_encode(self.is_synced, serializer);
+    }
+}
+
+impl SseEncode for crate::api::ContactSuggestionDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.contact_id, serializer);
+        <String>::sse_encode(self.display_name, serializer);
+        <String>::sse_encode(self.email, serializer);
+        <String>::sse_encode(self.tier, serializer);
+        <String>::sse_encode(self.organization, serializer);
+        <i64>::sse_encode(self.interaction_count, serializer);
+        <i64>::sse_encode(self.last_interacted_at, serializer);
+    }
+}
+
+impl SseEncode for crate::api::ContactsSyncOutcomeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.address_books_synced, serializer);
+        <u32>::sse_encode(self.contacts_pulled, serializer);
+        <u32>::sse_encode(self.remembered_pushed, serializer);
+        <u32>::sse_encode(self.sent_backfilled, serializer);
+        <String>::sse_encode(self.auth_mode, serializer);
+        <String>::sse_encode(self.note, serializer);
     }
 }
 
@@ -3081,6 +4286,56 @@ impl SseEncode for Vec<crate::api::AccountDto> {
     }
 }
 
+impl SseEncode for Vec<crate::api::AddressBookDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::AddressBookDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::CalendarDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::CalendarDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::CalendarEventDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::CalendarEventDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::ContactDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::ContactDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::ContactSuggestionDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::ContactSuggestionDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::FolderDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3139,6 +4394,23 @@ impl SseEncode for crate::api::MailRuleDto {
         <bool>::sse_encode(self.action_mark_spam, serializer);
         <bool>::sse_encode(self.action_delete, serializer);
         <i64>::sse_encode(self.priority, serializer);
+    }
+}
+
+impl SseEncode for crate::api::MessageCalendarInviteDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.uid, serializer);
+        <String>::sse_encode(self.summary, serializer);
+        <String>::sse_encode(self.description, serializer);
+        <String>::sse_encode(self.location, serializer);
+        <i64>::sse_encode(self.start_unix, serializer);
+        <i64>::sse_encode(self.end_unix, serializer);
+        <bool>::sse_encode(self.all_day, serializer);
+        <Option<String>>::sse_encode(self.organizer_email, serializer);
+        <Option<String>>::sse_encode(self.organizer_name, serializer);
+        <String>::sse_encode(self.method, serializer);
+        <Vec<String>>::sse_encode(self.meeting_urls, serializer);
     }
 }
 
@@ -3232,6 +4504,16 @@ impl SseEncode for Option<f64> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <f64>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::MessageCalendarInviteDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::MessageCalendarInviteDto>::sse_encode(value, serializer);
         }
     }
 }

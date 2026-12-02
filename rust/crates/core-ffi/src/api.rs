@@ -9,6 +9,7 @@ use crate::frb_generated::StreamSink;
 use core_crypto::MasterKey;
 use core_mailcow::{discover_mailcow_endpoints, run_live_diagnostics, MailcowApiClient};
 use core_mime::{html_to_plain_fallback, parse_email_bounded, preview_safe_document, sanitize_outgoing_html};
+use core_protocols::dav::{self, DavAuth, ParsedCalendarEvent, ParsedVCard};
 use core_protocols::imap::{self, FetchedRawMessage, ImapAuth, ImapStreamChunk};
 use core_protocols::oauth2::{
     self, OAuthProviderConfig, OAuthTokenBundle,
@@ -18,7 +19,9 @@ use core_protocols::smtp::{self, SmtpAuth};
 use core_security::analyze_message;
 use core_security::attachments::{cdr_transcode_image, export_with_motw, inspect_attachment};
 use core_storage::{
-    AccountRecord, AccountSecretsInput, EncryptedStore, FolderRow, MailRuleRow, MessageSummaryRow,
+    split_name_and_email, AccountRecord, AccountSecretsInput, AddressBookRow, CalendarEventRow,
+    CalendarRow, ContactRow, ContactSuggestionRow, EncryptedStore, FolderRow, MailRuleRow,
+    MessageSummaryRow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2330,17 +2333,25 @@ pub async fn send_email_message(
         body_plain
     };
 
+    let all_recipients: Vec<String> = to_addresses
+        .iter()
+        .chain(cc_addresses.iter())
+        .chain(bcc_addresses.iter())
+        .cloned()
+        .collect();
+
     let email = smtp::OutgoingEmail {
-        from_name: acc.display_name,
-        from_address: acc.email,
+        from_name: acc.display_name.clone(),
+        from_address: acc.email.clone(),
         to_addresses,
         cc_addresses,
         bcc_addresses,
         subject,
         body_plain: effective_plain,
         body_html: clean_html,
+        calendar_ics: None,
     };
-    smtp::send_email(
+    let send_res = smtp::send_email(
         &acc.smtp_host,
         acc.smtp_port,
         &acc.smtp_tls_mode,
@@ -2348,7 +2359,38 @@ pub async fn send_email_message(
         &smtp_auth,
         &email,
     )
-    .await
+    .await?;
+
+    // Outlook-style memory list: automatically remember every recipient we explicitly sent to
+    // and best-effort sync to our CardDAV `mailmaster-collected/` address book across devices.
+    let now = chrono::Utc::now().timestamp();
+    let collected_href = store
+        .list_address_books(&acc.id)
+        .ok()
+        .and_then(|books| books.into_iter().find(|b| b.kind == "collected").map(|b| b.href))
+        .unwrap_or_else(|| "collected".to_owned());
+    let mut newly_remembered = Vec::new();
+    for raw_rcpt in all_recipients {
+        let (disp, addr) = split_name_and_email(&raw_rcpt);
+        if addr.is_empty() || addr.eq_ignore_ascii_case(&acc.email) {
+            continue;
+        }
+        if let Ok(Some(row)) = store.record_contact_interaction(
+            &acc.id,
+            &collected_href,
+            &addr,
+            disp.as_deref(),
+            now,
+            true,
+        ) {
+            newly_remembered.push(row);
+        }
+    }
+    if !newly_remembered.is_empty() {
+        let _ = push_remembered_contacts_best_effort(&store, &acc, &newly_remembered).await;
+    }
+
+    Ok(send_res)
 }
 
 /// List Mailcow Quarantine items (JSON array) using the account's sealed Mailcow API key.
@@ -2424,4 +2466,1222 @@ fn build_mailcow_client(account_id: &str) -> Result<MailcowApiClient, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No Mailcow API key saved for this account (add a scoped API key in Account Settings)".to_owned())?;
     MailcowApiClient::new(&base_url, &api_key).map_err(|e| e.to_string())
+}
+
+
+// =============================================================================
+// Calendar (CalDAV), Contacts (CardDAV), Synced Memory List & Email .ics RSVP
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressBookDto {
+    pub id: String,
+    pub account_id: String,
+    pub href: String,
+    pub display_name: String,
+    pub kind: String,
+    pub is_read_only: bool,
+}
+
+impl From<AddressBookRow> for AddressBookDto {
+    fn from(r: AddressBookRow) -> Self {
+        Self {
+            id: r.id,
+            account_id: r.account_id,
+            href: r.href,
+            display_name: r.display_name,
+            kind: r.kind,
+            is_read_only: r.is_read_only,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactDto {
+    pub id: String,
+    pub account_id: String,
+    pub address_book_href: String,
+    pub contact_uid: String,
+    pub tier: String,
+    pub display_name: String,
+    pub email: String,
+    pub additional_emails: Vec<String>,
+    pub phones: Vec<String>,
+    pub organization: String,
+    pub title: String,
+    pub notes: String,
+    pub interaction_count: i64,
+    pub last_interacted_at: i64,
+    pub is_synced: bool,
+}
+
+impl From<ContactRow> for ContactDto {
+    fn from(r: ContactRow) -> Self {
+        let additional_emails: Vec<String> =
+            serde_json::from_str(&r.additional_emails_json).unwrap_or_default();
+        let phones: Vec<String> = serde_json::from_str(&r.phones_json).unwrap_or_default();
+        let is_synced = r
+            .resource_href
+            .as_deref()
+            .map(|h| !h.trim().is_empty())
+            .unwrap_or(false);
+        Self {
+            id: r.id,
+            account_id: r.account_id,
+            address_book_href: r.address_book_href,
+            contact_uid: r.contact_uid,
+            tier: r.tier,
+            display_name: r.display_name,
+            email: r.email,
+            additional_emails,
+            phones,
+            organization: r.organization,
+            title: r.title,
+            notes: r.notes,
+            interaction_count: r.interaction_count,
+            last_interacted_at: r.last_interacted_at,
+            is_synced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactSuggestionDto {
+    pub contact_id: String,
+    pub display_name: String,
+    pub email: String,
+    pub tier: String,
+    pub organization: String,
+    pub interaction_count: i64,
+    pub last_interacted_at: i64,
+}
+
+impl From<ContactSuggestionRow> for ContactSuggestionDto {
+    fn from(r: ContactSuggestionRow) -> Self {
+        Self {
+            contact_id: r.contact_id,
+            display_name: r.display_name,
+            email: r.email,
+            tier: r.tier,
+            organization: r.organization,
+            interaction_count: r.interaction_count,
+            last_interacted_at: r.last_interacted_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactsSyncOutcomeDto {
+    pub address_books_synced: u32,
+    pub contacts_pulled: u32,
+    pub remembered_pushed: u32,
+    pub sent_backfilled: u32,
+    pub auth_mode: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarDto {
+    pub id: String,
+    pub account_id: String,
+    pub href: String,
+    pub display_name: String,
+    pub color_hex: String,
+    pub is_read_only: bool,
+    pub is_default: bool,
+}
+
+impl From<CalendarRow> for CalendarDto {
+    fn from(r: CalendarRow) -> Self {
+        Self {
+            id: r.id,
+            account_id: r.account_id,
+            href: r.href,
+            display_name: r.display_name,
+            color_hex: r.color_hex,
+            is_read_only: r.is_read_only,
+            is_default: r.is_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEventDto {
+    pub id: String,
+    pub account_id: String,
+    pub calendar_href: String,
+    pub calendar_name: String,
+    pub event_uid: String,
+    pub summary: String,
+    pub description: String,
+    pub location: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub all_day: bool,
+    pub organizer: Option<String>,
+    pub attendees_json: String,
+    pub rrule: Option<String>,
+    pub status: String,
+    pub meeting_urls: Vec<String>,
+    pub is_synced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarSyncOutcomeDto {
+    pub calendars_synced: u32,
+    pub events_pulled: u32,
+    pub auth_mode: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageCalendarInviteDto {
+    pub uid: String,
+    pub summary: String,
+    pub description: String,
+    pub location: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub all_day: bool,
+    pub organizer_email: Option<String>,
+    pub organizer_name: Option<String>,
+    pub method: String,
+    pub meeting_urls: Vec<String>,
+}
+
+fn find_account_record(store: &EncryptedStore, account_id: &str) -> Result<AccountRecord, String> {
+    store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())
+}
+
+/// Resolve DAV auth (OAuth2 Bearer when account uses OAuth2, otherwise Basic Auth)
+/// so Mailcow/SOGo accounts require ZERO static App Passwords.
+async fn resolve_dav_auth(
+    store: &EncryptedStore,
+    acc: &AccountRecord,
+) -> Result<(DavAuth, String), String> {
+    let (_, smtp_auth) = resolve_imap_and_smtp_auth(store, acc).await?;
+    match smtp_auth {
+        SmtpAuth::OAuth2 { access_token } => Ok((DavAuth::Bearer(access_token), "oauth2_bearer".into())),
+        SmtpAuth::Password(pw) => Ok((
+            DavAuth::Basic {
+                username: acc.username.clone(),
+                password: pw,
+            },
+            "basic".into(),
+        )),
+    }
+}
+
+fn effective_dav_home_urls(acc: &AccountRecord) -> (Option<String>, Option<String>) {
+    let cal = acc.caldav_url.clone().filter(|s| !s.trim().is_empty());
+    let card = acc.carddav_url.clone().filter(|s| !s.trim().is_empty());
+    if cal.is_some() || card.is_some() {
+        return (cal, card);
+    }
+    if acc.account_kind == "mailcow" || acc.mailcow_base_url.is_some() {
+        let host = acc
+            .mailcow_base_url
+            .as_deref()
+            .unwrap_or(&acc.imap_host);
+        let cfg = discover_mailcow_endpoints(host, &acc.email);
+        return (Some(cfg.caldav_url), Some(cfg.carddav_url));
+    }
+    (None, None)
+}
+
+fn contact_row_to_vcard(row: &ContactRow) -> ParsedVCard {
+    let additional_emails: Vec<String> =
+        serde_json::from_str(&row.additional_emails_json).unwrap_or_default();
+    let phones: Vec<String> = serde_json::from_str(&row.phones_json).unwrap_or_default();
+    ParsedVCard {
+        uid: row.contact_uid.clone(),
+        display_name: row.display_name.clone(),
+        email: row.email.clone(),
+        additional_emails,
+        phones,
+        organization: row.organization.clone(),
+        title: row.title.clone(),
+        notes: row.notes.clone(),
+        interaction_count: row.interaction_count,
+        last_interacted_at: row.last_interacted_at,
+        tier: row.tier.clone(),
+    }
+}
+
+async fn push_remembered_contacts_best_effort(
+    store: &EncryptedStore,
+    acc: &AccountRecord,
+    rows: &[ContactRow],
+) -> Result<u32, String> {
+    let (_, Some(carddav_home)) = effective_dav_home_urls(acc) else {
+        return Ok(0);
+    };
+    let (auth, _) = resolve_dav_auth(store, acc).await?;
+    let books = store.list_address_books(&acc.id).unwrap_or_default();
+    let collected_href = if let Some(b) = books.iter().find(|b| b.kind == "collected" && !b.is_read_only) {
+        b.href.clone()
+    } else {
+        let discovered = dav::discover_collections(&carddav_home, false, &auth).await?;
+        let Some(col) = dav::ensure_collected_address_book(&carddav_home, &discovered, &auth).await? else {
+            return Ok(0);
+        };
+        let _ = store.upsert_address_book(&AddressBookRow {
+            id: format!("{}::{}", acc.id, col.href),
+            account_id: acc.id.clone(),
+            href: col.href.clone(),
+            display_name: col.display_name.clone(),
+            kind: col.kind.clone(),
+            is_read_only: col.is_read_only,
+            ctag: col.ctag.clone(),
+        });
+        col.href
+    };
+
+    let col_url = dav::resolve_dav_url(&carddav_home, &collected_href)?;
+    let mut pushed = 0u32;
+    for row in rows {
+        let vcard = contact_row_to_vcard(row);
+        let body = dav::serialize_vcard(&vcard);
+        let filename = format!("{}.vcf", row.contact_uid);
+        let res_href = if collected_href.ends_with('/') {
+            format!("{collected_href}{filename}")
+        } else {
+            format!("{collected_href}/{filename}")
+        };
+        let res_url = dav::resolve_dav_url(&col_url, &res_href)?;
+        if let Ok(new_etag) = dav::put_dav_resource(
+            &res_url,
+            "text/vcard; charset=utf-8",
+            &body,
+            row.etag.as_deref(),
+            &auth,
+        )
+        .await
+        {
+            let _ = store.mark_contact_synced(
+                &row.id,
+                &collected_href,
+                &res_href,
+                new_etag.as_deref(),
+                &body,
+            );
+            pushed += 1;
+        }
+    }
+    Ok(pushed)
+}
+
+/// Two-way CardDAV sync for Saved Contacts, Domain Directory, AND Outlook-style Remembered Contacts
+/// (`mailmaster-collected/`), using OAuth2 Bearer auth (zero App Passwords on OAuth-enabled SOGo)
+/// or Basic Auth fallback.
+pub async fn sync_account_contacts(account_id: String) -> Result<ContactsSyncOutcomeDto, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let (_, carddav_home_opt) = effective_dav_home_urls(&acc);
+
+    // Always run encrypted Sent-folder backfill locally so Day-1 autocomplete works even offline.
+    let existing_books = store.list_address_books(&acc.id).unwrap_or_default();
+    let initial_collected_href = existing_books
+        .iter()
+        .find(|b| b.kind == "collected")
+        .map(|b| b.href.clone())
+        .unwrap_or_else(|| "collected".to_owned());
+    let sent_backfilled_rows = store
+        .backfill_remembered_contacts_from_sent(&acc.id, &acc.email, &initial_collected_href)
+        .map_err(|e| e.to_string())?;
+    let sent_backfilled = sent_backfilled_rows.len() as u32;
+
+    let Some(carddav_home) = carddav_home_opt else {
+        return Ok(ContactsSyncOutcomeDto {
+            address_books_synced: 0,
+            contacts_pulled: 0,
+            remembered_pushed: 0,
+            sent_backfilled,
+            auth_mode: "local_only".into(),
+            note: "No CardDAV server URL configured for this account — using local encrypted Contacts & Sent-folder memory list.".into(),
+        });
+    };
+
+    let (auth, auth_mode) = resolve_dav_auth(&store, &acc).await?;
+    let mut collections = dav::discover_collections(&carddav_home, false, &auth).await?;
+    if let Ok(Some(collected_col)) =
+        dav::ensure_collected_address_book(&carddav_home, &collections, &auth).await
+    {
+        if !collections.iter().any(|c| c.href == collected_col.href) {
+            collections.push(collected_col);
+        }
+    }
+
+    let mut books_synced = 0u32;
+    let mut contacts_pulled = 0u32;
+
+    for col in &collections {
+        store
+            .upsert_address_book(&AddressBookRow {
+                id: format!("{}::{}", acc.id, col.href),
+                account_id: acc.id.clone(),
+                href: col.href.clone(),
+                display_name: col.display_name.clone(),
+                kind: col.kind.clone(),
+                is_read_only: col.is_read_only,
+                ctag: col.ctag.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+
+        let col_url = dav::resolve_dav_url(&carddav_home, &col.href)?;
+        let remote_metas = match dav::list_collection_etags(&col_url, &auth).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let local_etags = store
+            .list_address_book_etags(&acc.id, &col.href)
+            .unwrap_or_default();
+
+        // Remove local entries deleted on another device
+        let remote_href_set: std::collections::HashSet<&str> =
+            remote_metas.iter().map(|m| m.href.as_str()).collect();
+        for local_href in local_etags.keys() {
+            if !remote_href_set.contains(local_href.as_str()) {
+                let _ = store.delete_contact_by_href(&acc.id, local_href);
+            }
+        }
+
+        // Delta-fetch only new or ETag-changed vCards
+        let mut to_fetch = Vec::new();
+        for meta in &remote_metas {
+            let unchanged = local_etags
+                .get(&meta.href)
+                .map(|loc_etag| loc_etag.is_some() && loc_etag == &meta.etag)
+                .unwrap_or(false);
+            if !unchanged {
+                to_fetch.push(meta.href.clone());
+            }
+        }
+
+        let fetched = dav::fetch_dav_resources(&col_url, &to_fetch, false, &auth).await?;
+        for res in fetched {
+            let Some(parsed) = dav::parse_vcard(&res.body) else {
+                continue;
+            };
+            let tier = if col.kind == "collected" {
+                "remembered".to_owned()
+            } else if col.kind == "directory" {
+                "directory".to_owned()
+            } else {
+                "saved".to_owned()
+            };
+            let row = ContactRow {
+                id: format!("{}::{}::{}", acc.id, col.href, parsed.uid),
+                account_id: acc.id.clone(),
+                address_book_href: col.href.clone(),
+                contact_uid: parsed.uid,
+                resource_href: Some(res.href),
+                etag: res.etag,
+                tier,
+                display_name: parsed.display_name,
+                email: parsed.email,
+                additional_emails_json: serde_json::to_string(&parsed.additional_emails)
+                    .unwrap_or_else(|_| "[]".into()),
+                phones_json: serde_json::to_string(&parsed.phones).unwrap_or_else(|_| "[]".into()),
+                organization: parsed.organization,
+                title: parsed.title,
+                notes: parsed.notes,
+                interaction_count: parsed.interaction_count,
+                last_interacted_at: parsed.last_interacted_at,
+                suppressed: false,
+                raw_vcard: res.body,
+            };
+            store.upsert_contact(&row).map_err(|e| e.to_string())?;
+            contacts_pulled += 1;
+        }
+        books_synced += 1;
+    }
+
+    // Push any local unsynced remembered contacts to `mailmaster-collected/` so all devices share them!
+    let unsynced = store
+        .list_unsynced_remembered_contacts(&acc.id)
+        .unwrap_or_default();
+    let remembered_pushed = push_remembered_contacts_best_effort(&store, &acc, &unsynced)
+        .await
+        .unwrap_or(0);
+
+    Ok(ContactsSyncOutcomeDto {
+        address_books_synced: books_synced,
+        contacts_pulled,
+        remembered_pushed,
+        sent_backfilled,
+        auth_mode: auth_mode.clone(),
+        note: format!(
+            "Synced {books_synced} address book(s) via {auth_mode}: {contacts_pulled} pulled, {remembered_pushed} remembered pushed."
+        ),
+    })
+}
+
+pub fn list_account_address_books(account_id: String) -> Result<Vec<AddressBookDto>, String> {
+    let store = get_store()?;
+    let books = store
+        .list_address_books(&account_id)
+        .map_err(|e| e.to_string())?;
+    Ok(books.into_iter().map(Into::into).collect())
+}
+
+pub fn list_contacts(
+    account_id: String,
+    tier_filter: Option<String>,
+    query: Option<String>,
+    limit: u32,
+) -> Result<Vec<ContactDto>, String> {
+    let store = get_store()?;
+    let rows = store
+        .list_contacts(
+            &account_id,
+            tier_filter.as_deref(),
+            query.as_deref(),
+            limit.clamp(1, 500) as usize,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub fn autocomplete_contacts(
+    account_id: String,
+    query: String,
+    limit: u32,
+) -> Result<Vec<ContactSuggestionDto>, String> {
+    let store = get_store()?;
+    let rows = store
+        .autocomplete_contacts(&account_id, &query, limit.clamp(1, 30) as usize)
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Create or update a Saved Contact in SQLCipher AND sync via CardDAV `PUT` to the server.
+pub async fn save_contact(account_id: String, contact: ContactDto) -> Result<ContactDto, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let existing = if !contact.id.trim().is_empty() {
+        store.get_contact(&contact.id).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+
+    let books = store.list_address_books(&account_id).unwrap_or_default();
+    let target_book_href = if !contact.address_book_href.trim().is_empty() {
+        contact.address_book_href.clone()
+    } else if let Some(b) = books.iter().find(|b| b.kind == "personal" && !b.is_read_only) {
+        b.href.clone()
+    } else {
+        "local".to_owned()
+    };
+
+    let uid = if !contact.contact_uid.trim().is_empty() {
+        contact.contact_uid.clone()
+    } else if let Some(ref ex) = existing {
+        ex.contact_uid.clone()
+    } else {
+        format!("mm-contact-{}", Uuid::new_v4())
+    };
+    let id = existing
+        .as_ref()
+        .map(|e| e.id.clone())
+        .unwrap_or_else(|| format!("{account_id}::{target_book_href}::{uid}"));
+
+    let vcard = ParsedVCard {
+        uid: uid.clone(),
+        display_name: contact.display_name.trim().to_owned(),
+        email: contact.email.trim().to_ascii_lowercase(),
+        additional_emails: contact.additional_emails.clone(),
+        phones: contact.phones.clone(),
+        organization: contact.organization.trim().to_owned(),
+        title: contact.title.trim().to_owned(),
+        notes: contact.notes.trim().to_owned(),
+        interaction_count: existing
+            .as_ref()
+            .map(|e| e.interaction_count)
+            .unwrap_or(contact.interaction_count),
+        last_interacted_at: existing
+            .as_ref()
+            .map(|e| e.last_interacted_at)
+            .unwrap_or(contact.last_interacted_at),
+        tier: "saved".to_owned(),
+    };
+    let raw_vcard = dav::serialize_vcard(&vcard);
+
+    let mut resource_href = existing.as_ref().and_then(|e| e.resource_href.clone());
+    let mut etag = existing.as_ref().and_then(|e| e.etag.clone());
+
+    if let (_, Some(carddav_home)) = effective_dav_home_urls(&acc) {
+        if target_book_href != "local" {
+            if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+                let res_href = resource_href.clone().unwrap_or_else(|| {
+                    if target_book_href.ends_with('/') {
+                        format!("{target_book_href}{uid}.vcf")
+                    } else {
+                        format!("{target_book_href}/{uid}.vcf")
+                    }
+                });
+                let res_url = dav::resolve_dav_url(&carddav_home, &res_href)?;
+                let new_etag = dav::put_dav_resource(
+                    &res_url,
+                    "text/vcard; charset=utf-8",
+                    &raw_vcard,
+                    etag.as_deref(),
+                    &auth,
+                )
+                .await?;
+                resource_href = Some(res_href);
+                if new_etag.is_some() {
+                    etag = new_etag;
+                }
+            }
+        }
+    }
+
+    let row = ContactRow {
+        id: id.clone(),
+        account_id,
+        address_book_href: target_book_href,
+        contact_uid: uid,
+        resource_href,
+        etag,
+        tier: "saved".to_owned(),
+        display_name: vcard.display_name,
+        email: vcard.email,
+        additional_emails_json: serde_json::to_string(&vcard.additional_emails)
+            .unwrap_or_else(|_| "[]".into()),
+        phones_json: serde_json::to_string(&vcard.phones).unwrap_or_else(|_| "[]".into()),
+        organization: vcard.organization,
+        title: vcard.title,
+        notes: vcard.notes,
+        interaction_count: vcard.interaction_count,
+        last_interacted_at: vcard.last_interacted_at,
+        suppressed: false,
+        raw_vcard,
+    };
+    store.upsert_contact(&row).map_err(|e| e.to_string())?;
+    Ok(row.into())
+}
+
+pub async fn delete_contact(account_id: String, contact_id: String) -> Result<(), String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    if let Some(row) = store.get_contact(&contact_id).map_err(|e| e.to_string())? {
+        if let (Some(res_href), (_, Some(carddav_home))) =
+            (row.resource_href.as_deref(), effective_dav_home_urls(&acc))
+        {
+            if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+                if let Ok(url) = dav::resolve_dav_url(&carddav_home, res_href) {
+                    let _ = dav::delete_dav_resource(&url, &auth).await;
+                }
+            }
+        }
+    }
+    store.delete_contact(&contact_id).map_err(|e| e.to_string())
+}
+
+/// Forget a remembered address (Outlook-style `×`): suppresses locally AND removes from
+/// server `mailmaster-collected/` so it stays forgotten across all connected devices.
+pub async fn forget_remembered_contact(
+    account_id: String,
+    contact_id: String,
+) -> Result<(), String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    if let Some(old) = store
+        .suppress_remembered_contact(&contact_id)
+        .map_err(|e| e.to_string())?
+    {
+        if let (Some(res_href), (_, Some(carddav_home))) =
+            (old.resource_href.as_deref(), effective_dav_home_urls(&acc))
+        {
+            if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+                if let Ok(url) = dav::resolve_dav_url(&carddav_home, res_href) {
+                    let _ = dav::delete_dav_resource(&url, &auth).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Promote a remembered contact into the Personal Saved Address Book (local + CardDAV server).
+pub async fn promote_remembered_contact(
+    account_id: String,
+    contact_id: String,
+) -> Result<ContactDto, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let books = store.list_address_books(&account_id).unwrap_or_default();
+    let personal_href = books
+        .iter()
+        .find(|b| b.kind == "personal" && !b.is_read_only)
+        .map(|b| b.href.clone())
+        .unwrap_or_else(|| "local".to_owned());
+
+    let Some((promoted, old_href)) = store
+        .promote_remembered_contact(&contact_id, &personal_href)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("Contact not found".into());
+    };
+
+    if let (Some(rem_href), (_, Some(carddav_home))) =
+        (old_href.as_deref(), effective_dav_home_urls(&acc))
+    {
+        if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+            if let Ok(url) = dav::resolve_dav_url(&carddav_home, rem_href) {
+                let _ = dav::delete_dav_resource(&url, &auth).await;
+            }
+        }
+    }
+
+    save_contact(account_id, promoted.into()).await
+}
+
+/// Scan the encrypted Sent folder to populate Remembered Contacts and push them to CardDAV.
+pub async fn backfill_remembered_contacts(account_id: String) -> Result<u32, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let books = store.list_address_books(&account_id).unwrap_or_default();
+    let collected_href = books
+        .iter()
+        .find(|b| b.kind == "collected")
+        .map(|b| b.href.clone())
+        .unwrap_or_else(|| "collected".to_owned());
+    let rows = store
+        .backfill_remembered_contacts_from_sent(&acc.id, &acc.email, &collected_href)
+        .map_err(|e| e.to_string())?;
+    let count = rows.len() as u32;
+    if !rows.is_empty() {
+        let _ = push_remembered_contacts_best_effort(&store, &acc, &rows).await;
+    }
+    Ok(count)
+}
+
+/// Two-way CalDAV sync using OAuth2 Bearer auth (zero App Password on OAuth-enabled SOGo)
+/// or Basic Auth fallback.
+pub async fn sync_account_calendars(account_id: String) -> Result<CalendarSyncOutcomeDto, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let (caldav_home_opt, _) = effective_dav_home_urls(&acc);
+    let Some(caldav_home) = caldav_home_opt else {
+        return Ok(CalendarSyncOutcomeDto {
+            calendars_synced: 0,
+            events_pulled: 0,
+            auth_mode: "local_only".into(),
+            note: "No CalDAV server URL configured for this account — using local encrypted Calendar.".into(),
+        });
+    };
+
+    let (auth, auth_mode) = resolve_dav_auth(&store, &acc).await?;
+    let collections = dav::discover_collections(&caldav_home, true, &auth).await?;
+
+    let mut calendars_synced = 0u32;
+    let mut events_pulled = 0u32;
+    let default_palette = ["#4F8CFF", "#22C55E", "#F59E0B", "#EC4899", "#8B5CF6"];
+
+    for (idx, col) in collections.iter().enumerate() {
+        let color = col
+            .color_hex
+            .clone()
+            .unwrap_or_else(|| default_palette[idx % default_palette.len()].to_owned());
+        let is_default = col.href.to_ascii_lowercase().contains("/personal/") || idx == 0;
+        store
+            .upsert_calendar(&CalendarRow {
+                id: format!("{}::{}", acc.id, col.href),
+                account_id: acc.id.clone(),
+                href: col.href.clone(),
+                display_name: col.display_name.clone(),
+                color_hex: color,
+                is_read_only: col.is_read_only,
+                is_default,
+                ctag: col.ctag.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+
+        let col_url = dav::resolve_dav_url(&caldav_home, &col.href)?;
+        let remote_metas = match dav::list_collection_etags(&col_url, &auth).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let local_etags = store
+            .list_calendar_event_etags(&acc.id, &col.href)
+            .unwrap_or_default();
+
+        let remote_href_set: std::collections::HashSet<&str> =
+            remote_metas.iter().map(|m| m.href.as_str()).collect();
+        for local_href in local_etags.keys() {
+            if !remote_href_set.contains(local_href.as_str()) {
+                let _ = store.delete_calendar_event_by_href(&acc.id, local_href);
+            }
+        }
+
+        let mut to_fetch = Vec::new();
+        for meta in &remote_metas {
+            let unchanged = local_etags
+                .get(&meta.href)
+                .map(|loc_etag| loc_etag.is_some() && loc_etag == &meta.etag)
+                .unwrap_or(false);
+            if !unchanged {
+                to_fetch.push(meta.href.clone());
+            }
+        }
+
+        let fetched = dav::fetch_dav_resources(&col_url, &to_fetch, true, &auth).await?;
+        for res in fetched {
+            for ev in dav::parse_ics_events(&res.body) {
+                let attendees_json =
+                    serde_json::to_string(&ev.attendees).unwrap_or_else(|_| "[]".into());
+                let row = CalendarEventRow {
+                    id: format!("{}::{}", acc.id, ev.uid),
+                    account_id: acc.id.clone(),
+                    calendar_href: col.href.clone(),
+                    calendar_name: col.display_name.clone(),
+                    event_uid: ev.uid,
+                    resource_href: Some(res.href.clone()),
+                    etag: res.etag.clone(),
+                    summary: ev.summary,
+                    description: ev.description,
+                    location: ev.location,
+                    start_unix: ev.start_unix,
+                    end_unix: ev.end_unix,
+                    all_day: ev.all_day,
+                    organizer: ev.organizer_email,
+                    attendees_json,
+                    rrule: ev.rrule,
+                    status: ev.status,
+                    raw_ics: res.body.clone(),
+                };
+                store
+                    .upsert_calendar_event(&row)
+                    .map_err(|e| e.to_string())?;
+                events_pulled += 1;
+            }
+        }
+        calendars_synced += 1;
+    }
+
+    Ok(CalendarSyncOutcomeDto {
+        calendars_synced,
+        events_pulled,
+        auth_mode: auth_mode.clone(),
+        note: format!(
+            "Synced {calendars_synced} calendar(s) via {auth_mode}: {events_pulled} event(s) updated."
+        ),
+    })
+}
+
+pub fn list_account_calendars(account_id: String) -> Result<Vec<CalendarDto>, String> {
+    let store = get_store()?;
+    let cals = store.list_calendars(&account_id).map_err(|e| e.to_string())?;
+    Ok(cals.into_iter().map(Into::into).collect())
+}
+
+/// List calendar events within `[window_start_unix, window_end_unix]`, expanding bounded `RRULE`
+/// recurrences cleanly and extracting meeting URLs for Link Security Interstitial handling.
+pub fn list_calendar_events(
+    account_id: String,
+    window_start_unix: i64,
+    window_end_unix: i64,
+) -> Result<Vec<CalendarEventDto>, String> {
+    let store = get_store()?;
+    let rows = store
+        .list_calendar_events(&account_id)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        let occs = dav::expand_event_occurrences(
+            r.start_unix,
+            r.end_unix,
+            r.rrule.as_deref(),
+            window_start_unix,
+            window_end_unix,
+        );
+        if occs.is_empty() {
+            continue;
+        }
+        let mut urls = dav::extract_urls_from_text(&r.location);
+        for u in dav::extract_urls_from_text(&r.description) {
+            if !urls.contains(&u) {
+                urls.push(u);
+            }
+        }
+        let is_synced = r
+            .resource_href
+            .as_deref()
+            .map(|h| !h.trim().is_empty())
+            .unwrap_or(false);
+        for occ in occs {
+            out.push(CalendarEventDto {
+                id: r.id.clone(),
+                account_id: r.account_id.clone(),
+                calendar_href: r.calendar_href.clone(),
+                calendar_name: r.calendar_name.clone(),
+                event_uid: r.event_uid.clone(),
+                summary: r.summary.clone(),
+                description: r.description.clone(),
+                location: r.location.clone(),
+                start_unix: occ.start_unix,
+                end_unix: occ.end_unix,
+                all_day: r.all_day,
+                organizer: r.organizer.clone(),
+                attendees_json: r.attendees_json.clone(),
+                rrule: r.rrule.clone(),
+                status: r.status.clone(),
+                meeting_urls: urls.clone(),
+                is_synced,
+            });
+        }
+    }
+    out.sort_by_key(|e| (e.start_unix, e.summary.clone()));
+    Ok(out)
+}
+
+/// Create or update a calendar event in encrypted SQLCipher AND sync via CalDAV `PUT`.
+pub async fn save_calendar_event(
+    account_id: String,
+    event: CalendarEventDto,
+) -> Result<CalendarEventDto, String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    let existing = if !event.id.trim().is_empty() {
+        store
+            .get_calendar_event(&event.id)
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+
+    let cals = store.list_calendars(&account_id).unwrap_or_default();
+    let (target_cal_href, target_cal_name) = if !event.calendar_href.trim().is_empty() {
+        let name = cals
+            .iter()
+            .find(|c| c.href == event.calendar_href)
+            .map(|c| c.display_name.clone())
+            .unwrap_or_else(|| {
+                if event.calendar_name.is_empty() {
+                    "Personal".into()
+                } else {
+                    event.calendar_name.clone()
+                }
+            });
+        (event.calendar_href.clone(), name)
+    } else if let Some(c) = cals.iter().find(|c| c.is_default && !c.is_read_only).or_else(|| cals.iter().find(|c| !c.is_read_only)) {
+        (c.href.clone(), c.display_name.clone())
+    } else {
+        ("local".to_owned(), "Personal".to_owned())
+    };
+
+    let uid = if !event.event_uid.trim().is_empty() {
+        event.event_uid.clone()
+    } else if let Some(ref ex) = existing {
+        ex.event_uid.clone()
+    } else {
+        format!("mm-evt-{}", Uuid::new_v4())
+    };
+    let id = existing
+        .as_ref()
+        .map(|e| e.id.clone())
+        .unwrap_or_else(|| format!("{account_id}::{uid}"));
+
+    let attendees: Vec<dav::CalendarAttendee> =
+        serde_json::from_str(&event.attendees_json).unwrap_or_default();
+    let parsed_ev = ParsedCalendarEvent {
+        uid: uid.clone(),
+        summary: event.summary.trim().to_owned(),
+        description: event.description.trim().to_owned(),
+        location: event.location.trim().to_owned(),
+        start_unix: event.start_unix,
+        end_unix: event.end_unix.max(event.start_unix + 900),
+        all_day: event.all_day,
+        organizer_email: event.organizer.clone().or_else(|| Some(acc.email.clone())),
+        organizer_name: Some(acc.display_name.clone()),
+        attendees,
+        rrule: event.rrule.clone().filter(|r| !r.trim().is_empty()),
+        status: if event.status.trim().is_empty() {
+            "CONFIRMED".to_owned()
+        } else {
+            event.status.trim().to_ascii_uppercase()
+        },
+        method: None,
+        raw_ics: String::new(),
+    };
+    let raw_ics = dav::serialize_ics_event(&parsed_ev);
+
+    let mut resource_href = existing.as_ref().and_then(|e| e.resource_href.clone());
+    let mut etag = existing.as_ref().and_then(|e| e.etag.clone());
+
+    if let (Some(caldav_home), _) = effective_dav_home_urls(&acc) {
+        if target_cal_href != "local" {
+            if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+                let res_href = resource_href.clone().unwrap_or_else(|| {
+                    if target_cal_href.ends_with('/') {
+                        format!("{target_cal_href}{uid}.ics")
+                    } else {
+                        format!("{target_cal_href}/{uid}.ics")
+                    }
+                });
+                let res_url = dav::resolve_dav_url(&caldav_home, &res_href)?;
+                let new_etag = dav::put_dav_resource(
+                    &res_url,
+                    "text/calendar; charset=utf-8",
+                    &raw_ics,
+                    etag.as_deref(),
+                    &auth,
+                )
+                .await?;
+                resource_href = Some(res_href);
+                if new_etag.is_some() {
+                    etag = new_etag;
+                }
+            }
+        }
+    }
+
+    let is_synced = resource_href
+        .as_deref()
+        .map(|h| !h.trim().is_empty())
+        .unwrap_or(false);
+    let mut urls = dav::extract_urls_from_text(&parsed_ev.location);
+    for u in dav::extract_urls_from_text(&parsed_ev.description) {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+
+    let row = CalendarEventRow {
+        id: id.clone(),
+        account_id: account_id.clone(),
+        calendar_href: target_cal_href.clone(),
+        calendar_name: target_cal_name.clone(),
+        event_uid: uid.clone(),
+        resource_href,
+        etag,
+        summary: parsed_ev.summary.clone(),
+        description: parsed_ev.description.clone(),
+        location: parsed_ev.location.clone(),
+        start_unix: parsed_ev.start_unix,
+        end_unix: parsed_ev.end_unix,
+        all_day: parsed_ev.all_day,
+        organizer: parsed_ev.organizer_email.clone(),
+        attendees_json: event.attendees_json.clone(),
+        rrule: parsed_ev.rrule.clone(),
+        status: parsed_ev.status.clone(),
+        raw_ics,
+    };
+    store
+        .upsert_calendar_event(&row)
+        .map_err(|e| e.to_string())?;
+
+    Ok(CalendarEventDto {
+        id,
+        account_id,
+        calendar_href: target_cal_href,
+        calendar_name: target_cal_name,
+        event_uid: uid,
+        summary: parsed_ev.summary,
+        description: parsed_ev.description,
+        location: parsed_ev.location,
+        start_unix: parsed_ev.start_unix,
+        end_unix: parsed_ev.end_unix,
+        all_day: parsed_ev.all_day,
+        organizer: parsed_ev.organizer_email,
+        attendees_json: event.attendees_json,
+        rrule: parsed_ev.rrule,
+        status: parsed_ev.status,
+        meeting_urls: urls,
+        is_synced,
+    })
+}
+
+pub async fn delete_calendar_event(account_id: String, event_id: String) -> Result<(), String> {
+    let store = get_store()?;
+    let acc = find_account_record(&store, &account_id)?;
+    if let Some(row) = store
+        .get_calendar_event(&event_id)
+        .map_err(|e| e.to_string())?
+    {
+        if let (Some(res_href), (Some(caldav_home), _)) =
+            (row.resource_href.as_deref(), effective_dav_home_urls(&acc))
+        {
+            if let Ok((auth, _)) = resolve_dav_auth(&store, &acc).await {
+                if let Ok(url) = dav::resolve_dav_url(&caldav_home, res_href) {
+                    let _ = dav::delete_dav_resource(&url, &auth).await;
+                }
+            }
+        }
+    }
+    store
+        .delete_calendar_event(&event_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Extract an `.ics` / `text/calendar` invitation from a decrypted message inside `EncryptedBlobVault`.
+/// Never auto-adds events to the calendar — requires explicit user RSVP action.
+pub fn get_message_calendar_invite(
+    message_id: String,
+) -> Result<Option<MessageCalendarInviteDto>, String> {
+    let store = get_store()?;
+    let Some(detail) = store
+        .get_message_full_detail(&message_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(blob_id) = detail.raw_eml_blob_id.as_deref() else {
+        return Ok(None);
+    };
+    let raw_bytes = match store.read_quarantine_blob(blob_id, "raw_eml") {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let parsed = parse_email_bounded(&raw_bytes).map_err(|e| e.to_string())?;
+    let ics_text = parsed.attachments.iter().find_map(|att| {
+        let mime_l = att.declared_mime.to_ascii_lowercase();
+        let name_l = att.filename.to_ascii_lowercase();
+        if mime_l.contains("text/calendar")
+            || mime_l.contains("application/ics")
+            || name_l.ends_with(".ics")
+        {
+            String::from_utf8(att.bytes.clone()).ok()
+        } else {
+            None
+        }
+    });
+    let Some(ics) = ics_text else {
+        return Ok(None);
+    };
+    let Some(ev) = dav::parse_ics_events(&ics).into_iter().next() else {
+        return Ok(None);
+    };
+    let mut urls = dav::extract_urls_from_text(&ev.location);
+    for u in dav::extract_urls_from_text(&ev.description) {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    Ok(Some(MessageCalendarInviteDto {
+        uid: ev.uid,
+        summary: ev.summary,
+        description: ev.description,
+        location: ev.location,
+        start_unix: ev.start_unix,
+        end_unix: ev.end_unix,
+        all_day: ev.all_day,
+        organizer_email: ev.organizer_email,
+        organizer_name: ev.organizer_name,
+        method: ev.method.unwrap_or_else(|| "REQUEST".into()),
+        meeting_urls: urls,
+    }))
+}
+
+/// Explicitly respond (`ACCEPTED` / `TENTATIVE` / `DECLINED`) to an email `.ics` invitation:
+/// 1. If Accepted or Tentative, saves the event into the user's CalDAV calendar (synced to server).
+/// 2. Sends an RFC 5546 iTIP `METHOD:REPLY` (`text/calendar; method=REPLY`) to the organizer via SMTP.
+pub async fn respond_to_calendar_invite(
+    message_id: String,
+    partstat: String,
+) -> Result<String, String> {
+    let store = get_store()?;
+    let detail = store
+        .get_message_full_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Message not found".to_owned())?;
+    let acc = find_account_record(&store, &detail.account_id)?;
+    let invite = get_message_calendar_invite(message_id)?
+        .ok_or_else(|| "No calendar invite found in this message".to_owned())?;
+
+    let norm_stat = match partstat.trim().to_ascii_uppercase().as_str() {
+        "ACCEPTED" | "ACCEPT" => "ACCEPTED",
+        "TENTATIVE" | "MAYBE" => "TENTATIVE",
+        "DECLINED" | "DECLINE" => "DECLINED",
+        _ => return Err("Invalid RSVP status (use ACCEPTED, TENTATIVE, or DECLINED)".into()),
+    };
+
+    if norm_stat != "DECLINED" {
+        let dto = CalendarEventDto {
+            id: format!("{}::{}", acc.id, invite.uid),
+            account_id: acc.id.clone(),
+            calendar_href: String::new(),
+            calendar_name: String::new(),
+            event_uid: invite.uid.clone(),
+            summary: invite.summary.clone(),
+            description: invite.description.clone(),
+            location: invite.location.clone(),
+            start_unix: invite.start_unix,
+            end_unix: invite.end_unix,
+            all_day: invite.all_day,
+            organizer: invite.organizer_email.clone(),
+            attendees_json: "[]".into(),
+            rrule: None,
+            status: if norm_stat == "TENTATIVE" {
+                "TENTATIVE".into()
+            } else {
+                "CONFIRMED".into()
+            },
+            meeting_urls: invite.meeting_urls.clone(),
+            is_synced: false,
+        };
+        let _ = save_calendar_event(acc.id.clone(), dto).await?;
+    }
+
+    let organizer = invite
+        .organizer_email
+        .clone()
+        .filter(|e| e.contains('@'))
+        .unwrap_or_else(|| detail.from_address.clone());
+
+    if organizer.contains('@') && !organizer.eq_ignore_ascii_case(&acc.email) {
+        let (_, smtp_auth) = resolve_imap_and_smtp_auth(&store, &acc).await?;
+        let parsed_inv = ParsedCalendarEvent {
+            uid: invite.uid,
+            summary: invite.summary.clone(),
+            description: invite.description,
+            location: invite.location,
+            start_unix: invite.start_unix,
+            end_unix: invite.end_unix,
+            all_day: invite.all_day,
+            organizer_email: Some(organizer.clone()),
+            organizer_name: invite.organizer_name,
+            attendees: Vec::new(),
+            rrule: None,
+            status: "CONFIRMED".into(),
+            method: Some("REQUEST".into()),
+            raw_ics: String::new(),
+        };
+        let reply_ics = dav::build_itip_reply_ics(&parsed_inv, &acc.email, &acc.display_name, norm_stat);
+        let label = match norm_stat {
+            "ACCEPTED" => "Accepted",
+            "TENTATIVE" => "Tentatively accepted",
+            _ => "Declined",
+        };
+        let email = smtp::OutgoingEmail {
+            from_name: acc.display_name.clone(),
+            from_address: acc.email.clone(),
+            to_addresses: vec![organizer.clone()],
+            cc_addresses: Vec::new(),
+            bcc_addresses: Vec::new(),
+            subject: format!("{label}: {}", invite.summary),
+            body_plain: format!("{} has {label} the invitation: {}.", acc.display_name, invite.summary),
+            body_html: None,
+            calendar_ics: Some(("REPLY".into(), reply_ics)),
+        };
+        smtp::send_email(
+            &acc.smtp_host,
+            acc.smtp_port,
+            &acc.smtp_tls_mode,
+            &acc.username,
+            &smtp_auth,
+            &email,
+        )
+        .await?;
+        return Ok(format!("{label} and sent RSVP reply to {organizer}"));
+    }
+
+    Ok(format!("Updated event status to {norm_stat}"))
 }
