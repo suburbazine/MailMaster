@@ -978,17 +978,7 @@ class _HomeShellState extends State<HomeShell> {
         elevation: 0,
         scrolledUnderElevation: 0,
         backgroundColor: palette.surface,
-        leading: isWide
-            ? IconButton(
-                key: const Key('desktop_burger_menu_button'),
-                tooltip: _navMenuExpanded ? 'Collapse Navigation Menu' : 'Navigation Menu',
-                onPressed: () => setState(() => _navMenuExpanded = !_navMenuExpanded),
-                icon: Icon(
-                  _navMenuExpanded ? Icons.menu_open_rounded : Icons.menu_rounded,
-                  color: _navMenuExpanded ? palette.accent : null,
-                ),
-              )
-            : null,
+        automaticallyImplyLeading: !isWide,
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
           child: Divider(height: 1, color: palette.border),
@@ -1198,13 +1188,13 @@ class _HomeShellState extends State<HomeShell> {
               child: Row(
                 children: [
                   Icon(
-                    _navMenuExpanded ? Icons.menu_open_rounded : Icons.menu_rounded,
+                    closeDrawer
+                        ? activeDest.$2
+                        : (_navMenuExpanded ? Icons.menu_open_rounded : Icons.menu_rounded),
                     size: 19,
                     color: palette.accent,
                   ),
                   const SizedBox(width: 10),
-                  Icon(activeDest.$2, size: 17, color: palette.textSecondary),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       activeDest.$3,

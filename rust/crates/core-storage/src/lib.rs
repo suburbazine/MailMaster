@@ -267,6 +267,7 @@ impl EncryptedStore {
         let conn = SqlCipherConn::open(&db_path, &master_key)?;
         conn.exec_batch(schema::SCHEMA_V1)?;
         Self::ensure_oauth_columns(&conn);
+        Self::heal_outbound_folder_threat_levels(&conn);
         let vault = EncryptedBlobVault::open(data_dir.join("vault"))?;
         Ok(Self {
             db: Mutex::new(conn),
@@ -274,6 +275,107 @@ impl EncryptedStore {
             master_key,
             data_dir,
         })
+    }
+
+    /// Idempotent self-heal for vaults containing Sent/Drafts messages previously flagged
+    /// as `critical` / `high` / `medium` (e.g. legacy `SELF_SENDER_SPOOF` / `OWN_DOMAIN_SPOOF`
+    /// findings before outbound folders were exempted from inbound spoofing checks).
+    fn heal_outbound_folder_threat_levels(conn: &SqlCipherConn) {
+        const INBOUND_ONLY_CODES: &[&str] = &[
+            "SELF_SENDER_SPOOF",
+            "OWN_DOMAIN_SPOOF",
+            "AUTH_DMARC_FAIL",
+            "AUTH_SPF_FAIL",
+            "AUTH_DKIM_FAIL",
+            "AUTH_UNTRUSTED_BOUNDARY",
+            "RSPAMD_HIGH_SCORE",
+            "RSPAMD_ELEVATED_SCORE",
+            "UPSTREAM_SPAM_FLAG",
+            "SUBJECT_SPAM_TAG",
+            "QUOTED_SPAM_SUBJECT",
+            "LOCAL_CLIENT_MDN_RECEIPT",
+            "FIRST_TIME_SENDER",
+            "REPLY_TO_MISMATCH",
+            "RETURN_PATH_DIFFERENT",
+            "DISPLAY_NAME_SPOOF",
+            "HOMOGRAPH_DOMAIN",
+            "LOOKALIKE_DOMAIN",
+            "MISSING_FROM",
+        ];
+        let Ok(rows) = conn.query(
+            r#"SELECT m.id, m.threat_level, m.security_report_json, f.role, f.imap_name
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               WHERE (
+                   lower(f.role) IN ('sent', 'drafts')
+                   OR lower(f.imap_name) IN (
+                       'sent', 'sent items', 'sent messages', 'sent mail',
+                       '[gmail]/sent mail', 'inbox.sent', 'inbox/sent',
+                       'drafts', 'draft', 'outbox'
+                   )
+               )
+               AND (
+                   m.threat_level IN ('critical', 'high', 'medium')
+                   OR m.security_report_json LIKE '%SELF_SENDER_SPOOF%'
+                   OR m.security_report_json LIKE '%OWN_DOMAIN_SPOOF%'
+                   OR m.security_report_json LIKE '%FIRST_TIME_SENDER%'
+               )"#,
+            &[],
+        ) else {
+            return;
+        };
+
+        for r in rows {
+            let (Ok(msg_id), Ok(report_json)) = (r.get_text(0), r.get_text(2)) else {
+                continue;
+            };
+            let (new_level, new_json) =
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&report_json) {
+                    let mut remaining_findings = false;
+                    if let Some(arr) = val.get_mut("findings").and_then(|v| v.as_array_mut()) {
+                        arr.retain(|item| {
+                            let code = item.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                            !INBOUND_ONLY_CODES.contains(&code)
+                        });
+                        for item in arr.iter_mut() {
+                            if let Some(obj) = item.as_object_mut() {
+                                if matches!(
+                                    obj.get("severity").and_then(|s| s.as_str()),
+                                    Some("critical" | "high" | "medium")
+                                ) {
+                                    obj.insert(
+                                        "severity".into(),
+                                        serde_json::Value::String("low".into()),
+                                    );
+                                }
+                            }
+                        }
+                        remaining_findings = !arr.is_empty();
+                    }
+                    let lvl = if remaining_findings { "low" } else { "safe" };
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "overall_level".into(),
+                            serde_json::Value::String(lvl.into()),
+                        );
+                        obj.insert(
+                            "default_render_tier".into(),
+                            serde_json::Value::String("safe_ast".into()),
+                        );
+                    }
+                    (
+                        lvl.to_owned(),
+                        serde_json::to_string(&val).unwrap_or(report_json),
+                    )
+                } else {
+                    ("safe".to_owned(), report_json)
+                };
+
+            let _ = conn.execute(
+                "UPDATE messages SET threat_level = ?1, security_report_json = ?2 WHERE id = ?3",
+                &[new_level.into(), new_json.into(), msg_id.into()],
+            );
+        }
     }
 
     /// Idempotent schema migrations for vaults created on earlier versions.
@@ -763,6 +865,18 @@ impl EncryptedStore {
             });
         }
         Ok(out)
+    }
+
+    pub fn get_folder_role(&self, folder_id: &str) -> Result<Option<String>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT role FROM folders WHERE id = ?1 LIMIT 1",
+            &[folder_id.into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some(r.get_text(0)?));
+        }
+        Ok(None)
     }
 
     /// Prune cached folders for `account_id` that no longer exist in the authoritative
@@ -1608,7 +1722,7 @@ mod tests {
         let wrong_key = MasterKey::generate();
         assert!(EncryptedStore::open(&dir, wrong_key).is_err());
 
-        let reopened = EncryptedStore::open(&dir, mk).expect("reopen");
+        let reopened = EncryptedStore::open(&dir, mk.clone()).expect("reopen");
         let list = reopened.list_accounts().expect("list");
         assert_eq!(list.len(), 1);
         assert!(list[0].has_oauth_tokens);
@@ -1968,6 +2082,91 @@ mod tests {
         assert_eq!(with_junk[0].message_id, "m-threat-crit");
         assert_eq!(with_junk[1].message_id, "m-threat-junk");
         assert_eq!(with_junk[2].message_id, "m-threat-med");
+
+        // Verify self-healing of legacy Critical Sent-folder messages on vault reopen
+        reopened
+            .upsert_folder("f-sent", "acc-1", "Sent", "Sent", "sent", 0, 3)
+            .expect("sent folder");
+        reopened
+            .upsert_message(
+                "m-sent-legacy-crit",
+                "acc-1",
+                "f-sent",
+                501,
+                "Outbound Hello",
+                "Me",
+                "me@example.com",
+                None,
+                "[]",
+                "[]",
+                1_796_270_000,
+                "hi",
+                "hi",
+                "[]",
+                None,
+                true,
+                false,
+                false,
+                0,
+                "critical",
+                r#"{"overall_level":"critical","default_render_tier":"plain_text","findings":[{"code":"SELF_SENDER_SPOOF","severity":"critical","title":"Spoofed self-sender"},{"code":"FIRST_TIME_SENDER","severity":"low","title":"First time"}]}"#,
+                None,
+            )
+            .expect("legacy sent crit");
+        reopened
+            .upsert_message(
+                "m-sent-quoted-link",
+                "acc-1",
+                "f-sent",
+                502,
+                "Fwd: link",
+                "Me",
+                "me@example.com",
+                None,
+                "[]",
+                "[]",
+                1_796_270_100,
+                "link",
+                "link",
+                "[]",
+                None,
+                true,
+                false,
+                false,
+                0,
+                "critical",
+                r#"{"overall_level":"critical","default_render_tier":"plain_text","findings":[{"code":"SELF_SENDER_SPOOF","severity":"critical","title":"Spoof"},{"code":"SUSPICIOUS_LINK","severity":"critical","title":"Deceptive link"}]}"#,
+                None,
+            )
+            .expect("legacy sent link");
+        drop(reopened);
+
+        let healed = EncryptedStore::open(&dir, mk.clone()).expect("reopen heal");
+        assert_eq!(
+            healed.get_folder_role("f-sent").expect("role").as_deref(),
+            Some("sent")
+        );
+        let sent_msgs = healed.list_folder_messages("f-sent", 10).expect("sent list");
+        let sent_clean = sent_msgs.iter().find(|m| m.id == "m-sent-legacy-crit").expect("clean");
+        assert_eq!(sent_clean.threat_level, "safe");
+        let sent_link = sent_msgs.iter().find(|m| m.id == "m-sent-quoted-link").expect("link");
+        assert_eq!(sent_link.threat_level, "low");
+
+        let clean_detail = healed
+            .get_message_full_detail("m-sent-legacy-crit")
+            .expect("detail")
+            .expect("present");
+        assert!(!clean_detail.security_report_json.contains("SELF_SENDER_SPOOF"));
+        assert!(clean_detail.security_report_json.contains("\"overall_level\":\"safe\""));
+        assert!(clean_detail.security_report_json.contains("\"default_render_tier\":\"safe_ast\""));
+
+        // Inbox critical threat must remain untouched!
+        let inbox_threats = healed
+            .list_account_flagged_threats("acc-1", false, 50)
+            .expect("inbox threats");
+        assert_eq!(inbox_threats.len(), 2);
+        assert!(inbox_threats.iter().any(|t| t.message_id == "m-threat-crit"));
+        assert!(!inbox_threats.iter().any(|t| t.folder_role == "sent"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

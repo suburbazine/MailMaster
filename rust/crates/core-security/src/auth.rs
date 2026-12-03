@@ -226,6 +226,130 @@ pub fn has_authenticated_local_submission(headers: &[(String, String)]) -> bool 
     saw_auth_submission
 }
 
+fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+        }
+    }
+}
+
+/// Detect an authentic reply injected internally by Mailcow's `secure-relay` HTTPS pickup portal.
+///
+/// Security invariants (prevents external attackers from spoofing `X-SecureMail-Portal-Reply: true`):
+/// 1. `X-SecureMail-Portal-Reply: true` header must be present.
+/// 2. `Message-ID` must originate from the internal portal (`@secure-portal.local`).
+/// 3. At least one `Received:` header must exist.
+/// 4. **Every** `Received:` hop must be strictly internal (private/loopback IP or local `LMTP`
+///    delivery) with **zero** public/routable IP addresses anywhere in the chain (Postfix always
+///    prepends the remote peer's public IP for external SMTP traffic).
+/// 5. At least one internal private-IP hop must be received by `trusted_authserv_id` (when
+///    configured) or carry `secure-relay`.
+pub fn has_verified_internal_portal_reply(
+    headers: &[(String, String)],
+    trusted_authserv_id: Option<&str>,
+) -> bool {
+    let has_portal_hdr = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("X-SecureMail-Portal-Reply")
+            && v.trim().eq_ignore_ascii_case("true")
+    });
+    if !has_portal_hdr {
+        return false;
+    }
+
+    let has_portal_msgid = headers.iter().any(|(k, v)| {
+        if !k.eq_ignore_ascii_case("Message-ID") {
+            return false;
+        }
+        let cleaned = v.trim().trim_matches(&['<', '>', ' '][..]).to_ascii_lowercase();
+        cleaned.ends_with("@secure-portal.local")
+    });
+    if !has_portal_msgid {
+        return false;
+    }
+
+    let received: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Received"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .collect();
+    if received.is_empty() {
+        return false;
+    }
+
+    let Ok(ipv4_re) = Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b") else {
+        return false;
+    };
+    let Ok(from_ip_re) = Regex::new(r"from_ip:\s*some\(([^)]+)\)") else {
+        return false;
+    };
+    let Ok(ipv6_re) = Regex::new(r"(?:v6\(|\[)([0-9a-f:]*:[0-9a-f:]+)(?:\)|\])") else {
+        return false;
+    };
+
+    let trusted_host = trusted_authserv_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut saw_internal_server_hop = false;
+    for hop in &received {
+        let mut hop_has_internal_ip = false;
+
+        for cap in from_ip_re.captures_iter(hop) {
+            let raw_ip = cap[1].trim().trim_matches('"');
+            if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                if !is_internal_ip(ip) {
+                    return false;
+                }
+                hop_has_internal_ip = true;
+            }
+        }
+        for cap in ipv4_re.captures_iter(hop) {
+            if let Ok(ip) = cap[1].parse::<std::net::IpAddr>() {
+                if !is_internal_ip(ip) {
+                    return false;
+                }
+                hop_has_internal_ip = true;
+            }
+        }
+        for cap in ipv6_re.captures_iter(hop) {
+            if let Ok(ip) = cap[1].parse::<std::net::IpAddr>() {
+                if !is_internal_ip(ip) {
+                    return false;
+                }
+                hop_has_internal_ip = true;
+            }
+        }
+
+        let is_lmtp_or_local = hop.contains("with lmtp")
+            || hop.contains("with: some(lmtp)")
+            || hop.contains("with local")
+            || hop.contains("with: some(local)");
+
+        if !hop_has_internal_ip && !is_lmtp_or_local {
+            return false;
+        }
+
+        if hop_has_internal_ip {
+            let matches_trusted = trusted_host
+                .as_deref()
+                .map(|t| hop.contains(t))
+                .unwrap_or(true);
+            if matches_trusted || hop.contains("secure-relay") {
+                saw_internal_server_hop = true;
+            }
+        }
+    }
+
+    saw_internal_server_hop
+}
+
 /// Check standard upstream spam-flag headers (`X-Spam-Flag: YES`, `X-Spam: Yes`, `X-Spam-Status: Yes`,
 /// `X-Rspamd-Action: add header|rewrite subject|reject`) in case `X-Spamd-Result` is absent.
 pub fn has_upstream_spam_header(headers: &[(String, String)]) -> bool {

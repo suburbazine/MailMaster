@@ -892,12 +892,15 @@ fn ingest_raw_message_with_existing_blob(
         .filter(|s| !s.is_empty())
         .unwrap_or(from_addr);
     let known = store.is_known_contact(from_addr).unwrap_or(false);
+    let folder_role = store.get_folder_role(folder_id).ok().flatten();
+    let outbound = core_security::is_outbound_folder(folder_role.as_deref(), Some(folder_name));
     let report = analyze_message(
         &parsed,
         acc.trusted_authserv_id.as_deref(),
         known,
         protected_domains,
         Some(&acc.email),
+        outbound,
     );
     let e2ee = core_e2ee::inspect_e2ee(&parsed);
     let is_high_risk = report.overall_level >= core_security::ThreatLevel::High;
@@ -1714,12 +1717,17 @@ pub async fn stream_scan_account_threats(
             };
             let from_addr = parsed.from.first().map(|a| a.address.as_str()).unwrap_or("");
             let known = store.is_known_contact(from_addr).unwrap_or(false);
+            let outbound = core_security::is_outbound_folder(
+                Some(&row.folder_role),
+                Some(&row.folder_imap_name),
+            );
             let report = analyze_message(
                 &parsed,
                 acc.trusted_authserv_id.as_deref(),
                 known,
                 &protected_domains,
                 Some(&acc.email),
+                outbound,
             );
             let lvl = report.overall_level.as_str().to_owned();
             skip_uids_by_folder
@@ -1919,12 +1927,17 @@ pub async fn stream_scan_account_threats(
                 };
                 let from_addr = parsed.from.first().map(|a| a.address.as_str()).unwrap_or("");
                 let known = store.is_known_contact(from_addr).unwrap_or(false);
+                let outbound = core_security::is_outbound_folder(
+                    Some(&folder_role),
+                    Some(&folder_name),
+                );
                 let report = analyze_message(
                     &parsed,
                     acc.trusted_authserv_id.as_deref(),
                     known,
                     &protected_domains,
                     Some(&acc.email),
+                    outbound,
                 );
                 let lvl = report.overall_level.as_str().to_owned();
                 let folder_id = format!("{}:{folder_name}", acc.id);
@@ -2114,12 +2127,17 @@ pub async fn stream_scan_account_threats(
                     };
                     let from_addr = parsed.from.first().map(|a| a.address.as_str()).unwrap_or("");
                     let known = store.is_known_contact(from_addr).unwrap_or(false);
+                    let outbound = core_security::is_outbound_folder(
+                        Some(&folder_role),
+                        Some(&folder_name),
+                    );
                     let report = analyze_message(
                         &parsed,
                         acc.trusted_authserv_id.as_deref(),
                         known,
                         &protected_domains,
                         Some(&acc.email),
+                        outbound,
                     );
                     let lvl = report.overall_level.as_str().to_owned();
                     let Ok((summary, _)) = ingest_raw_message(
@@ -2212,9 +2230,81 @@ pub async fn stream_scan_account_threats(
 
 pub fn list_folder_messages(folder_id: String, limit: u32) -> Result<Vec<MessageSummaryDto>, String> {
     let store = get_store()?;
-    let rows = store
+    let mut rows = store
         .list_folder_messages(&folder_id, limit as usize)
         .map_err(|e| e.to_string())?;
+
+    // Self-heal legacy cached internal Secure Mail Portal replies that were previously flagged
+    // Critical (`SELF_SENDER_SPOOF` / `DISPLAY_NAME_SPOOF`) before `VERIFIED_PORTAL_REPLY` support.
+    let stale_portal_ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.threat_level == "critical" && r.from_display.contains(" via "))
+        .map(|r| r.id.clone())
+        .collect();
+    if !stale_portal_ids.is_empty() {
+        let mut healed_any = false;
+        if let Ok(accounts) = store.list_accounts() {
+            for msg_id in stale_portal_ids {
+                if let Ok(Some(detail)) = store.get_message_full_detail(&msg_id) {
+                    if let Some(ref blob_id) = detail.raw_eml_blob_id {
+                        if let (Ok(raw_bytes), Some(acc)) = (
+                            store.read_quarantine_blob(blob_id, "raw_eml"),
+                            accounts.iter().find(|a| a.id == detail.account_id),
+                        ) {
+                            let has_portal_hdr = raw_bytes
+                                .windows(b"x-securemail-portal-reply".len())
+                                .any(|w| w.eq_ignore_ascii_case(b"x-securemail-portal-reply"));
+                            if !has_portal_hdr {
+                                continue;
+                            }
+                            let folder_name = detail
+                                .folder_id
+                                .strip_prefix(&format!("{}:", acc.id))
+                                .unwrap_or("INBOX")
+                                .to_owned();
+                            let own_domain = acc
+                                .email
+                                .rsplit_once('@')
+                                .map(|(_, d)| d.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let protected_domains = if own_domain.is_empty() {
+                                vec![]
+                            } else {
+                                vec![own_domain]
+                            };
+                            let raw = FetchedRawMessage {
+                                uid: detail.imap_uid,
+                                is_read: detail.is_read,
+                                is_flagged: detail.is_starred,
+                                internal_date_unix: None,
+                                raw_rfc822: raw_bytes.to_vec(),
+                            };
+                            if ingest_raw_message_with_existing_blob(
+                                &store,
+                                acc,
+                                &folder_name,
+                                &detail.folder_id,
+                                &protected_domains,
+                                &raw,
+                                false,
+                                Some(blob_id),
+                            )
+                            .is_ok()
+                            {
+                                healed_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if healed_any {
+            rows = store
+                .list_folder_messages(&folder_id, limit as usize)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
@@ -2243,10 +2333,30 @@ pub fn get_message_detail(message_id: String) -> Result<MessageDetailDto, String
         .ok_or_else(|| format!("Message not found: {message_id}"))?;
 
     // Self-heal legacy cached messages whose encrypted full `.eml` blob is already on disk
-    // but whose security report stayed stuck on a Pass-1 header-only `0 B` / unparsed TNEF stub
-    // or whose SafeDocument AST predates v2 (which preserves exact inline image placement & linked images).
+    // but whose security report stayed stuck on a Pass-1 header-only `0 B` / unparsed TNEF stub,
+    // whose SafeDocument AST predates v2 (which preserves exact inline image placement & linked images),
+    // or whose Sent/Drafts copy still carries a legacy inbound spoofing/critical verdict.
+    let folder_role = store.get_folder_role(&row.folder_id).ok().flatten();
+    let folder_name_hint = row
+        .folder_id
+        .strip_prefix(&format!("{}:", row.account_id))
+        .unwrap_or("INBOX");
+    let outbound_stale_flag = core_security::is_outbound_folder(
+        folder_role.as_deref(),
+        Some(folder_name_hint),
+    ) && (row.security_report_json.contains("\"overall_level\":\"critical\"")
+        || row.security_report_json.contains("\"overall_level\":\"high\"")
+        || row.security_report_json.contains("\"overall_level\":\"medium\"")
+        || row.security_report_json.contains("SELF_SENDER_SPOOF")
+        || row.security_report_json.contains("OWN_DOMAIN_SPOOF"));
+    let portal_reply_stale_flag = row.from_display.contains(" via ")
+        && !row.security_report_json.contains("VERIFIED_PORTAL_REPLY")
+        && (row.security_report_json.contains("SELF_SENDER_SPOOF")
+            || row.security_report_json.contains("DISPLAY_NAME_SPOOF"));
     let needs_local_reanalysis = row.raw_eml_blob_id.is_some()
-        && (!row.safe_ast_json.contains("\"ast_version\":2")
+        && (outbound_stale_flag
+            || portal_reply_stale_flag
+            || !row.safe_ast_json.contains("\"ast_version\":2")
             || row.security_report_json.contains("\"size_bytes\":0")
             || (row.security_report_json.contains("application/ms-tnef")
                 && row.security_report_json.contains("\"detected_mime\":null")));

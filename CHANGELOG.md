@@ -2,6 +2,18 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.7] - 2026-12-03
+
+### Fixed
+- **Sent & Drafts Folder Severity Exemption (`core-security` + `core-storage` + `core-ffi`):**
+  - Added `is_outbound_folder` detection (RFC 6154 `sent`/`drafts` roles across all locales plus standard IMAP folder name fallbacks) so client-saved copies in `Sent` and `Drafts` never trigger false `SELF_SENDER_SPOOF` (`Critical`), `OWN_DOMAIN_SPOOF` (`High`), or `FIRST_TIME_SENDER` warnings and default cleanly to `Safe` / `safe_ast` while keeping link unwrapping and attachment inspection active.
+  - Added automatic vault self-healing on startup (`heal_outbound_folder_threat_levels`) so previously cached `Sent` / `Drafts` messages immediately clear stale `Critical`/`High`/`Medium` badges in both the folder list and Threat Scanner while preserving all real `INBOX` threat alerts.
+- **Verified Internal Secure Mail Portal Replies (`core-security/auth.rs` + `core-ffi`):**
+  - Added topological internal-hop verification (`has_verified_internal_portal_reply`) requiring `X-SecureMail-Portal-Reply: true`, an internal `@secure-portal.local` `Message-ID`, a trusted-server private-IP hop, and **zero** external/public IPs anywhere in the `Received:` chain — allowing authentic OTP-verified portal replies to score `Safe` (`VERIFIED_PORTAL_REPLY`) while external spoofs attempting to forge the header remain flagged `Critical` and malicious links/attachments in replies remain strictly enforced.
+  - Added automatic self-healing for already-synced portal replies in `list_folder_messages` and `get_message_detail`.
+- **Single Left-Menu Burger Dropdown (`HomeShell`):**
+  - Removed the duplicate desktop `AppBar` burger button so desktop displays a single clean burger dropdown at the top of the left sidebar and mobile shows the active section icon inside the drawer instead of a second burger icon.
+
 ## [0.2.6] - 2026-12-03
 
 ### Fixed
