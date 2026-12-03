@@ -1012,6 +1012,69 @@ async fn list_folders_on_session(
     Ok(out)
 }
 
+/// Append a sent RFC 5322 message to the account's canonical `\Sent` IMAP folder with the `\Seen`
+/// flag (required for Postfix/Mailcow and standard IMAP servers that do not auto-copy SMTP mail).
+#[allow(clippy::too_many_arguments)]
+pub async fn append_sent_message(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    preferred_sent_folder: Option<&str>,
+    raw_rfc5322: &[u8],
+    pinned_cert_sha256: Option<String>,
+) -> Result<String, String> {
+    let (mut session, _tls) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+
+    let mut target = preferred_sent_folder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref folder) = target {
+        let append_res = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            session.append(folder, Some("(\\Seen)"), None, raw_rfc5322),
+        )
+        .await;
+        if matches!(append_res, Ok(Ok(()))) {
+            let _ = session.logout().await;
+            return Ok(folder.clone());
+        }
+    }
+
+    // Discover the authoritative RFC 6154 `\Sent` folder from the server (or create `Sent`).
+    let discovered = list_folders_on_session(&mut session)
+        .await
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|f| f.role == "sent")
+                .map(|f| f.imap_name)
+        });
+    let resolved = match discovered {
+        Some(name) => name,
+        None => {
+            let fallback = target.take().unwrap_or_else(|| "Sent".to_owned());
+            let _ = session.create(&fallback).await;
+            let _ = session.subscribe(&fallback).await;
+            fallback
+        }
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        session.append(&resolved, Some("(\\Seen)"), None, raw_rfc5322),
+    )
+    .await
+    .map_err(|_| format!("Timed out appending sent copy to {resolved}"))?
+    .map_err(|e| format!("IMAP APPEND to {resolved} failed: {e}"))?;
+
+    let _ = session.logout().await;
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

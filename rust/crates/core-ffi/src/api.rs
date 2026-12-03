@@ -2764,6 +2764,61 @@ pub fn preview_outgoing_html_json(raw_html: String) -> String {
     .to_string()
 }
 
+/// Submit an outgoing email over SMTP and, for servers that do not auto-save SMTP mail
+/// (Mailcow / Postfix / standard IMAP — skipping Gmail & Microsoft 365 to avoid duplicates),
+/// append a `\Seen` copy to the account's canonical `\Sent` IMAP folder.
+async fn send_email_and_archive_sent(
+    store: &EncryptedStore,
+    acc: &AccountRecord,
+    imap_auth: &ImapAuth,
+    smtp_auth: &SmtpAuth,
+    email: &smtp::OutgoingEmail,
+) -> Result<String, String> {
+    let receipt = smtp::send_email_with_copy(
+        &acc.smtp_host,
+        acc.smtp_port,
+        &acc.smtp_tls_mode,
+        &acc.username,
+        smtp_auth,
+        email,
+    )
+    .await?;
+
+    if smtp::provider_auto_saves_sent(&acc.account_kind, &acc.smtp_host) {
+        return Ok(receipt.smtp_response);
+    }
+
+    let preferred_sent = store
+        .list_folders(&acc.id)
+        .ok()
+        .and_then(|folders| {
+            folders
+                .into_iter()
+                .find(|f| f.role == "sent")
+                .map(|f| f.imap_name)
+        });
+    let sent_copy_bytes =
+        smtp::prepare_sent_copy_bytes(&receipt.raw_rfc5322, &email.bcc_addresses);
+
+    match imap::append_sent_message(
+        &acc.imap_host,
+        acc.imap_port,
+        &acc.username,
+        imap_auth,
+        preferred_sent.as_deref(),
+        &sent_copy_bytes,
+        acc.pinned_spki_sha256.clone(),
+    )
+    .await
+    {
+        Ok(folder) => Ok(format!("{} (saved to {folder})", receipt.smtp_response)),
+        Err(err) => Ok(format!(
+            "{} (delivered, but could not save copy to Sent: {err})",
+            receipt.smtp_response
+        )),
+    }
+}
+
 /// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO mailmaster.client`),
 /// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc, and
 /// RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
@@ -2782,7 +2837,7 @@ pub async fn send_email_message(
         .into_iter()
         .find(|a| a.id == account_id)
         .ok_or_else(|| "Account not found".to_owned())?;
-    let (_, smtp_auth) = resolve_imap_and_smtp_auth(&store, &acc).await?;
+    let (imap_auth, smtp_auth) = resolve_imap_and_smtp_auth(&store, &acc).await?;
 
     let clean_html = body_html
         .as_deref()
@@ -2815,15 +2870,8 @@ pub async fn send_email_message(
         body_html: clean_html,
         calendar_ics: None,
     };
-    let send_res = smtp::send_email(
-        &acc.smtp_host,
-        acc.smtp_port,
-        &acc.smtp_tls_mode,
-        &acc.username,
-        &smtp_auth,
-        &email,
-    )
-    .await?;
+    let send_res =
+        send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
 
     // Outlook-style memory list: automatically remember every recipient we explicitly sent to
     // and best-effort sync to our CardDAV `mailmaster-collected/` address book across devices.
@@ -4101,7 +4149,7 @@ pub async fn respond_to_calendar_invite(
         .unwrap_or_else(|| detail.from_address.clone());
 
     if organizer.contains('@') && !organizer.eq_ignore_ascii_case(&acc.email) {
-        let (_, smtp_auth) = resolve_imap_and_smtp_auth(&store, &acc).await?;
+        let (imap_auth, smtp_auth) = resolve_imap_and_smtp_auth(&store, &acc).await?;
         let parsed_inv = ParsedCalendarEvent {
             uid: invite.uid,
             summary: invite.summary.clone(),
@@ -4135,15 +4183,7 @@ pub async fn respond_to_calendar_invite(
             body_html: None,
             calendar_ics: Some(("REPLY".into(), reply_ics)),
         };
-        smtp::send_email(
-            &acc.smtp_host,
-            acc.smtp_port,
-            &acc.smtp_tls_mode,
-            &acc.username,
-            &smtp_auth,
-            &email,
-        )
-        .await?;
+        send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
         return Ok(format!("{label} and sent RSVP reply to {organizer}"));
     }
 

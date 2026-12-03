@@ -164,17 +164,87 @@ pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
     }
 }
 
-/// Send an email over implicit TLS (465) or mandatory STARTTLS (587) using Password or OAuth2 XOAUTH2.
-pub async fn send_email(
+/// SMTP submission outcome together with the exact formatted RFC 5322 bytes for IMAP `APPEND Sent`.
+#[derive(Debug, Clone)]
+pub struct SentEmailReceipt {
+    pub smtp_response: String,
+    pub raw_rfc5322: Vec<u8>,
+}
+
+/// Returns `true` for SMTP submission servers that automatically archive sent mail server-side
+/// (preventing duplicate Sent items when a client would otherwise run IMAP `APPEND`).
+pub fn provider_auto_saves_sent(account_kind: &str, smtp_host: &str) -> bool {
+    if account_kind.eq_ignore_ascii_case("oauth_google") {
+        return true;
+    }
+    let host = smtp_host.trim().to_ascii_lowercase();
+    host == "smtp.gmail.com"
+        || host.ends_with(".gmail.com")
+        || host == "smtp.googlemail.com"
+        || host.ends_with(".googlemail.com")
+        || host == "smtp.office365.com"
+        || host.ends_with(".office365.com")
+        || host == "smtp-mail.outlook.com"
+        || host.ends_with(".outlook.com")
+        || host == "smtp.live.com"
+        || host.ends_with(".live.com")
+}
+
+/// Prepare an RFC 3501 compliant CRLF byte buffer for appending to the user's private `Sent`
+/// mailbox. Restores `Bcc:` ONLY in this private archived copy (never on the SMTP wire).
+pub fn prepare_sent_copy_bytes(raw_rfc5322: &[u8], bcc_addresses: &[String]) -> Vec<u8> {
+    // Normalize any lone LF to CRLF for strict RFC 3501 IMAP APPEND compliance.
+    let mut normalized = Vec::with_capacity(raw_rfc5322.len() + 64);
+    let mut prev = 0u8;
+    for &b in raw_rfc5322 {
+        if b == b'\n' && prev != b'\r' {
+            normalized.push(b'\r');
+        }
+        normalized.push(b);
+        prev = b;
+    }
+
+    let clean_bcc: Vec<String> = bcc_addresses
+        .iter()
+        .map(|s| s.replace(['\r', '\n'], "").trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_bcc.is_empty() {
+        return normalized;
+    }
+
+    let Some(sep_idx) = normalized.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return normalized;
+    };
+    let header_block = String::from_utf8_lossy(&normalized[..sep_idx]);
+    let already_has_bcc = header_block
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("bcc:"));
+    if already_has_bcc {
+        return normalized;
+    }
+
+    let bcc_header = format!("\r\nBcc: {}", clean_bcc.join(", "));
+    let mut out = Vec::with_capacity(normalized.len() + bcc_header.len());
+    out.extend_from_slice(&normalized[..sep_idx]);
+    out.extend_from_slice(bcc_header.as_bytes());
+    out.extend_from_slice(&normalized[sep_idx..]);
+    out
+}
+
+/// Send an email over implicit TLS (465) or mandatory STARTTLS (587) using Password or OAuth2 XOAUTH2,
+/// returning both the SMTP response and the exact RFC 5322 bytes for optional IMAP `APPEND Sent`.
+pub async fn send_email_with_copy(
     host: &str,
     port: u16,
     tls_mode: &str,
     username: &str,
     auth: &SmtpAuth,
     email: &OutgoingEmail,
-) -> Result<String, String> {
+) -> Result<SentEmailReceipt, String> {
     ensure_crypto_provider();
     let msg = build_rfc5322_message(email)?;
+    let raw_rfc5322 = msg.formatted();
 
     let tls_params = TlsParameters::new(host.to_owned())
         .map_err(|e| format!("Failed configuring SMTP TLS parameters: {e}"))?;
@@ -203,7 +273,23 @@ pub async fn send_email(
         .send(msg)
         .await
         .map_err(|e| format!("SMTP send failed: {e}"))?;
-    Ok(resp.message().collect::<Vec<_>>().join(" "))
+    Ok(SentEmailReceipt {
+        smtp_response: resp.message().collect::<Vec<_>>().join(" "),
+        raw_rfc5322,
+    })
+}
+
+/// Send an email over implicit TLS (465) or mandatory STARTTLS (587) using Password or OAuth2 XOAUTH2.
+pub async fn send_email(
+    host: &str,
+    port: u16,
+    tls_mode: &str,
+    username: &str,
+    auth: &SmtpAuth,
+    email: &OutgoingEmail,
+) -> Result<String, String> {
+    let receipt = send_email_with_copy(host, port, tls_mode, username, auth, email).await?;
+    Ok(receipt.smtp_response)
 }
 
 /// Send a pre-constructed raw RFC 5322 / RFC 5965 MIME payload (used for SpamCop `message/rfc822`
@@ -287,5 +373,24 @@ mod tests {
         assert!(raw.contains("cc@example.com"));
         // RFC 5322/5321: Bcc is in envelope, stripped from formatted headers by lettre
         assert!(!raw.contains("bcc@example.com"));
+
+        // Archived Sent-folder copy restores Bcc privately and keeps CRLF endings
+        let sent_copy = prepare_sent_copy_bytes(&msg.formatted(), &email.bcc_addresses);
+        let sent_str = String::from_utf8_lossy(&sent_copy);
+        assert!(sent_str.contains("\r\nBcc: bcc@example.com\r\n\r\n"));
+
+        // Re-running prepare_sent_copy_bytes does not duplicate an existing Bcc header
+        let sent_copy_twice = prepare_sent_copy_bytes(&sent_copy, &email.bcc_addresses);
+        assert_eq!(sent_copy_twice, sent_copy);
+    }
+
+    #[test]
+    fn provider_auto_saves_sent_skips_gmail_and_m365_but_not_mailcow() {
+        assert!(provider_auto_saves_sent("oauth_google", "smtp.gmail.com"));
+        assert!(provider_auto_saves_sent("standard_imap", "smtp.gmail.com"));
+        assert!(provider_auto_saves_sent("standard_imap", "smtp.office365.com"));
+        assert!(provider_auto_saves_sent("standard_imap", "smtp-mail.outlook.com"));
+        assert!(!provider_auto_saves_sent("mailcow", "mail.xtremission.com"));
+        assert!(!provider_auto_saves_sent("standard_imap", "mail.example.com"));
     }
 }
