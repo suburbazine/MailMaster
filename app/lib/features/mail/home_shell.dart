@@ -14,6 +14,7 @@ import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
 import '../security/threat_scanner_view.dart';
 import '../settings/settings_view.dart';
+import '../updates/update_banner.dart';
 import 'compose_dialog.dart';
 import 'message_viewer.dart';
 import 'spam_reporting_dialogs.dart';
@@ -52,6 +53,9 @@ class _HomeShellState extends State<HomeShell> {
   String? _syncStatusText;
   String? _searchStatusText;
   String? _bootError;
+  rust_api.AppUpdateInfoDto? _updateInfo;
+  bool _checkingUpdate = false;
+  String? _updateError;
 
   List<rust_api.MessageSummaryDto> get _visibleMessages {
     switch (_activeFilter) {
@@ -175,6 +179,8 @@ class _HomeShellState extends State<HomeShell> {
         // Warm Outlook-style remembered contacts from Sent folder + CardDAV silently in background
         rust_api.syncAccountContacts(accountId: active.id).ignore();
       }
+      // Silently check GitHub Releases for a newer signed MailMaster build
+      _checkForUpdates(silent: true);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -182,6 +188,67 @@ class _HomeShellState extends State<HomeShell> {
         _booting = false;
       });
     }
+  }
+
+  Future<void> _checkForUpdates({required bool silent}) async {
+    if (_checkingUpdate) return;
+    if (!silent) {
+      setState(() {
+        _checkingUpdate = true;
+        _updateError = null;
+      });
+    } else {
+      _checkingUpdate = true;
+    }
+    try {
+      final info = await rust_api.checkForAppUpdate();
+      if (!mounted) return;
+      setState(() {
+        _updateInfo = info;
+        _checkingUpdate = false;
+        _updateError = null;
+      });
+      if (!silent && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              info.updateAvailable
+                  ? 'New MailMaster release ${info.latestTag} is available on GitHub!'
+                  : 'MailMaster v${info.currentVersion} is up to date.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _checkingUpdate = false;
+        if (!silent) _updateError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _dismissUpdateBanner() async {
+    final info = _updateInfo;
+    if (info == null) return;
+    setState(() {
+      _updateInfo = rust_api.AppUpdateInfoDto(
+        currentVersion: info.currentVersion,
+        latestVersion: info.latestVersion,
+        latestTag: info.latestTag,
+        updateAvailable: info.updateAvailable,
+        isDismissed: true,
+        releaseName: info.releaseName,
+        releaseUrl: info.releaseUrl,
+        downloadUrl: info.downloadUrl,
+        downloadFilename: info.downloadFilename,
+        publishedAt: info.publishedAt,
+        summaryMarkdown: info.summaryMarkdown,
+      );
+    });
+    try {
+      await rust_api.dismissAppUpdateTag(tag: info.latestTag);
+    } catch (_) {}
   }
 
   Future<void> _changeSyncWindow(int days) async {
@@ -1018,12 +1085,19 @@ class _HomeShellState extends State<HomeShell> {
             ),
           ),
           IconButton(
-            tooltip: 'Appearance & Layout Settings',
+            tooltip: _updateInfo?.updateAvailable == true
+                ? 'Settings (Update ${_updateInfo!.latestTag} available)'
+                : 'Appearance & Layout Settings',
             onPressed: () => setState(() => _navIndex = _navIndex == 6 ? 0 : 6),
-            icon: Icon(
-              Icons.tune_rounded,
-              size: 21,
-              color: _navIndex == 6 ? palette.accent : null,
+            icon: Badge(
+              isLabelVisible: _updateInfo?.updateAvailable == true,
+              smallSize: 8,
+              backgroundColor: palette.accent,
+              child: Icon(
+                Icons.tune_rounded,
+                size: 21,
+                color: _navIndex == 6 ? palette.accent : null,
+              ),
             ),
           ),
           if (_navIndex == 0)
@@ -1066,7 +1140,24 @@ class _HomeShellState extends State<HomeShell> {
                 NavigationDestination(icon: Icon(Icons.dns_rounded, size: 20), label: 'Mailcow'),
               ],
             ),
-      body: isWide ? _buildDesktopBody(prefs, palette) : _buildMobileBody(prefs, palette),
+      body: Column(
+        children: [
+          if (_updateInfo != null && _updateInfo!.updateAvailable && !_updateInfo!.isDismissed)
+            UpdateAvailableBanner(
+              currentVersion: _updateInfo!.currentVersion,
+              latestTag: _updateInfo!.latestTag,
+              releaseName: _updateInfo!.releaseName,
+              releaseUrl: _updateInfo!.releaseUrl,
+              downloadUrl: _updateInfo!.downloadUrl,
+              downloadFilename: _updateInfo!.downloadFilename,
+              summaryMarkdown: _updateInfo!.summaryMarkdown,
+              onDismiss: _dismissUpdateBanner,
+            ),
+          Expanded(
+            child: isWide ? _buildDesktopBody(prefs, palette) : _buildMobileBody(prefs, palette),
+          ),
+        ],
+      ),
         );
       },
     );
@@ -1368,6 +1459,11 @@ class _HomeShellState extends State<HomeShell> {
       syncWindowDays: _syncWindowDays,
       onChangeSyncWindow: _changeSyncWindow,
       onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
+      currentVersion: _health?.engineVersion,
+      updateInfo: _updateInfo,
+      checkingUpdate: _checkingUpdate,
+      updateError: _updateError,
+      onCheckForUpdates: () => _checkForUpdates(silent: false),
     );
   }
 

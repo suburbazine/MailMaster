@@ -935,4 +935,24 @@ mod tests {
         assert!(!parsed2.has_date_header);
         assert_eq!(parsed2.date_unix, 0);
     }
+
+    #[test]
+    fn extracts_single_part_root_winmail_attachment() {
+        let raw_tnef = concat!(
+            "From: <alice@example.com>\r\n",
+            "To: <alice@example.com>\r\n",
+            "Subject: Not read: Test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: application/ms-tnef; name=\"winmail.dat\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "Content-Disposition: attachment; filename=\"winmail.dat\"\r\n",
+            "\r\n",
+            "eJ8+IgEA\r\n"
+        );
+        let parsed = parse_email_bounded(raw_tnef.as_bytes()).expect("parse root tnef");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "winmail.dat");
+        assert_eq!(parsed.attachments[0].declared_mime, "application/ms-tnef");
+        assert_eq!(parsed.attachments[0].bytes, vec![0x78, 0x9F, 0x3E, 0x22, 0x01, 0x00]);
+    }
 }

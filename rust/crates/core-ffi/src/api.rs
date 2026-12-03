@@ -17,6 +17,7 @@ use core_protocols::oauth2::{
 use core_protocols::remote_media;
 use core_protocols::smtp::{self, SmtpAuth};
 use core_protocols::spam_report::{self, SpamReportConfig};
+use core_protocols::updater;
 use core_security::analyze_message;
 use core_security::attachments::{cdr_transcode_image, export_with_motw, inspect_attachment};
 use core_storage::{
@@ -270,6 +271,22 @@ pub struct MessageDetailDto {
     pub is_read: bool,
     pub is_starred: bool,
     pub sender_images_allowed: bool,
+    pub has_raw_blob: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfoDto {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub is_dismissed: bool,
+    pub release_name: String,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub download_filename: Option<String>,
+    pub published_at: Option<String>,
+    pub summary_markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -839,6 +856,29 @@ fn ingest_raw_message(
     raw: &FetchedRawMessage,
     store_raw_blob: bool,
 ) -> Result<(MessageSummaryDto, bool), String> {
+    ingest_raw_message_with_existing_blob(
+        store,
+        acc,
+        folder_name,
+        folder_id,
+        protected_domains,
+        raw,
+        store_raw_blob,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_raw_message_with_existing_blob(
+    store: &EncryptedStore,
+    acc: &AccountRecord,
+    folder_name: &str,
+    folder_id: &str,
+    protected_domains: &[String],
+    raw: &FetchedRawMessage,
+    store_raw_blob: bool,
+    existing_raw_blob_id: Option<&str>,
+) -> Result<(MessageSummaryDto, bool), String> {
     let parsed = parse_email_bounded(&raw.raw_rfc822).map_err(|e| e.to_string())?;
     let from_addr = parsed
         .from
@@ -857,6 +897,7 @@ fn ingest_raw_message(
         acc.trusted_authserv_id.as_deref(),
         known,
         protected_domains,
+        Some(&acc.email),
     );
     let e2ee = core_e2ee::inspect_e2ee(&parsed);
     let is_high_risk = report.overall_level >= core_security::ThreatLevel::High;
@@ -867,7 +908,7 @@ fn ingest_raw_message(
             .ok()
             .map(|m| m.blob_id)
     } else {
-        None
+        existing_raw_blob_id.map(|s| s.to_owned())
     };
 
     let msg_id = format!("{}:{}:{}", acc.id, folder_name, raw.uid);
@@ -1678,6 +1719,7 @@ pub async fn stream_scan_account_threats(
                 acc.trusted_authserv_id.as_deref(),
                 known,
                 &protected_domains,
+                Some(&acc.email),
             );
             let lvl = report.overall_level.as_str().to_owned();
             skip_uids_by_folder
@@ -1694,8 +1736,8 @@ pub async fn stream_scan_account_threats(
                 &mut safe_low_count,
             );
 
-            // Refresh stored threat metadata (preserving existing encrypted blob via store_raw_blob = false).
-            let _ = ingest_raw_message(
+            // Refresh stored threat metadata (preserving existing encrypted blob ID so empty-body attachments update too).
+            let _ = ingest_raw_message_with_existing_blob(
                 &store,
                 &acc,
                 &row.folder_imap_name,
@@ -1703,6 +1745,7 @@ pub async fn stream_scan_account_threats(
                 &protected_domains,
                 &raw,
                 false,
+                Some(&row.raw_eml_blob_id),
             );
 
             if report.overall_level >= core_security::ThreatLevel::Medium {
@@ -1881,6 +1924,7 @@ pub async fn stream_scan_account_threats(
                     acc.trusted_authserv_id.as_deref(),
                     known,
                     &protected_domains,
+                    Some(&acc.email),
                 );
                 let lvl = report.overall_level.as_str().to_owned();
                 let folder_id = format!("{}:{folder_name}", acc.id);
@@ -2075,6 +2119,7 @@ pub async fn stream_scan_account_threats(
                         acc.trusted_authserv_id.as_deref(),
                         known,
                         &protected_domains,
+                        Some(&acc.email),
                     );
                     let lvl = report.overall_level.as_str().to_owned();
                     let Ok((summary, _)) = ingest_raw_message(
@@ -2192,13 +2237,70 @@ fn parse_email_addresses_json(json_str: &str) -> Vec<String> {
 
 pub fn get_message_detail(message_id: String) -> Result<MessageDetailDto, String> {
     let store = get_store()?;
-    let row = store
+    let mut row = store
         .get_message_full_detail(&message_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Message not found: {message_id}"))?;
+
+    // Self-heal legacy cached messages whose encrypted full `.eml` blob is already on disk
+    // but whose security report stayed stuck on a Pass-1 header-only `0 B` / unparsed TNEF stub.
+    let needs_local_reanalysis = row.raw_eml_blob_id.is_some()
+        && (row.security_report_json.contains("\"size_bytes\":0")
+            || (row.security_report_json.contains("application/ms-tnef")
+                && row.security_report_json.contains("\"detected_mime\":null")));
+    if needs_local_reanalysis {
+        if let Some(ref blob_id) = row.raw_eml_blob_id {
+            if let Ok(raw_bytes) = store.read_quarantine_blob(blob_id, "raw_eml") {
+                if let Ok(accounts) = store.list_accounts() {
+                    if let Some(acc) = accounts.into_iter().find(|a| a.id == row.account_id) {
+                        let folder_name = row
+                            .folder_id
+                            .strip_prefix(&format!("{}:", acc.id))
+                            .unwrap_or("INBOX")
+                            .to_owned();
+                        let own_domain = acc
+                            .email
+                            .rsplit_once('@')
+                            .map(|(_, d)| d.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let protected_domains = if own_domain.is_empty() {
+                            vec![]
+                        } else {
+                            vec![own_domain]
+                        };
+                        let raw = FetchedRawMessage {
+                            uid: row.imap_uid,
+                            is_read: row.is_read,
+                            is_flagged: row.is_starred,
+                            internal_date_unix: None,
+                            raw_rfc822: raw_bytes.to_vec(),
+                        };
+                        if ingest_raw_message_with_existing_blob(
+                            &store,
+                            &acc,
+                            &folder_name,
+                            &row.folder_id,
+                            &protected_domains,
+                            &raw,
+                            false,
+                            Some(blob_id),
+                        )
+                        .is_ok()
+                        {
+                            if let Ok(Some(refreshed)) = store.get_message_full_detail(&message_id) {
+                                row = refreshed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let sender_images_allowed = store
         .is_sender_remote_images_allowed(&row.from_address)
         .unwrap_or(false);
+    let has_raw_blob = row.raw_eml_blob_id.is_some();
     Ok(MessageDetailDto {
         id: row.id,
         account_id: row.account_id,
@@ -2216,7 +2318,41 @@ pub fn get_message_detail(message_id: String) -> Result<MessageDetailDto, String
         is_read: row.is_read,
         is_starred: row.is_starred,
         sender_images_allowed,
+        has_raw_blob,
     })
+}
+
+/// Check GitHub Releases (`suburbazine/MailMaster`) over TLS 1.3 for a newer official release.
+pub async fn check_for_app_update() -> Result<AppUpdateInfoDto, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let info = updater::check_github_latest_release(current).await?;
+    let dismissed = get_store()
+        .ok()
+        .and_then(|s| s.get_setting("dismissed_update_tag").ok().flatten())
+        .unwrap_or_default();
+    let is_dismissed = !dismissed.is_empty() && dismissed.eq_ignore_ascii_case(&info.latest_tag);
+    Ok(AppUpdateInfoDto {
+        current_version: info.current_version,
+        latest_version: info.latest_version,
+        latest_tag: info.latest_tag,
+        update_available: info.update_available,
+        is_dismissed,
+        release_name: info.release_name,
+        release_url: info.release_url,
+        download_url: info.download_url,
+        download_filename: info.download_filename,
+        published_at: info.published_at,
+        summary_markdown: info.summary_markdown,
+    })
+}
+
+/// Dismiss the update notification banner for a specific release tag (e.g. `"v0.2.6"`).
+/// Automatically shows again when a newer tag is published.
+pub fn dismiss_app_update_tag(tag: String) -> Result<(), String> {
+    let store = get_store()?;
+    store
+        .set_setting("dismissed_update_tag", tag.trim())
+        .map_err(|e| e.to_string())
 }
 
 /// Allow or revoke automatic remote image loading for a specific sender email address.

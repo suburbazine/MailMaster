@@ -12,6 +12,9 @@ pub const MAX_CDR_IMAGE_DIM: u32 = 8192;
 pub const MAX_ARCHIVE_ENTRIES: usize = 512;
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 250 * 1024 * 1024; // 250 MiB
 pub const MAX_COMPRESSION_RATIO: f64 = 100.0;
+pub const MAX_TNEF_ATTRIBUTES: usize = 256;
+pub const MAX_TNEF_ATTACHMENTS: usize = 64;
+const TNEF_SIGNATURE: [u8; 4] = [0x78, 0x9F, 0x3E, 0x22]; // 0x223E9F78 LE
 
 #[derive(Debug, Error)]
 pub enum AttachmentError {
@@ -49,18 +52,32 @@ pub fn inspect_attachment(
     declared_mime: &str,
     bytes: &[u8],
 ) -> AttachmentThreatReport {
+    inspect_attachment_depth(filename, declared_mime, bytes, 0)
+}
+
+fn inspect_attachment_depth(
+    filename: &str,
+    declared_mime: &str,
+    bytes: &[u8],
+    depth: u8,
+) -> AttachmentThreatReport {
     let mut findings = Vec::new();
     let mut risk = ThreatLevel::Safe;
     let mut blocked = false;
 
     let lower_name = filename.to_ascii_lowercase();
+    let lower_mime = declared_mime.to_ascii_lowercase();
     let ext = Path::new(&lower_name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    // 1. Magic-byte detection via `infer`
-    let detected_mime = infer::get(bytes).map(|t| t.mime_type().to_owned());
+    // 1. Magic-byte detection via `infer` + Microsoft TNEF signature check
+    let mut detected_mime = infer::get(bytes).map(|t| t.mime_type().to_owned());
+    let has_tnef_magic = bytes.len() >= 6 && bytes[0..4] == TNEF_SIGNATURE;
+    if has_tnef_magic {
+        detected_mime = Some("application/ms-tnef".to_owned());
+    }
 
     // 2. Double extension spoofing (e.g. invoice.pdf.exe or doc.txt.lnk)
     let segments: Vec<&str> = lower_name.split('.').collect();
@@ -133,6 +150,14 @@ pub fn inspect_attachment(
     // 6. PDF structural threat inspection
     if bytes.starts_with(b"%PDF-") || ext == "pdf" {
         inspect_pdf_structure(bytes, &mut findings, &mut risk);
+    }
+
+    // 7. Microsoft TNEF (`winmail.dat` / `application/ms-tnef`) container inspection
+    let is_tnef_declared = lower_name == "winmail.dat"
+        || lower_mime == "application/ms-tnef"
+        || lower_mime == "application/vnd.ms-tnef";
+    if has_tnef_magic || is_tnef_declared {
+        inspect_tnef_container(bytes, has_tnef_magic, depth, &mut findings, &mut risk, &mut blocked);
     }
 
     let can_safe_preview_cdr = matches!(
@@ -297,6 +322,336 @@ fn inspect_pdf_structure(bytes: &[u8], findings: &mut Vec<String>, risk: &mut Th
     }
 }
 
+fn inspect_tnef_container(
+    bytes: &[u8],
+    has_tnef_magic: bool,
+    depth: u8,
+    findings: &mut Vec<String>,
+    risk: &mut ThreatLevel,
+    blocked: &mut bool,
+) {
+    if bytes.is_empty() {
+        findings.push(
+            "Microsoft TNEF (winmail.dat) container not yet downloaded or empty — inspect full body before opening".into(),
+        );
+        *risk = (*risk).max(ThreatLevel::Medium);
+        return;
+    }
+
+    if !has_tnef_magic {
+        findings.push(
+            "File claims Microsoft TNEF (winmail.dat) but lacks valid TNEF magic signature (0x223E9F78) — possible disguised payload".into(),
+        );
+        *risk = (*risk).max(ThreatLevel::High);
+        *blocked = true;
+        return;
+    }
+
+    if depth >= 1 {
+        findings.push("Nested TNEF container inside TNEF (evasion technique)".into());
+        *risk = (*risk).max(ThreatLevel::High);
+        *blocked = true;
+        return;
+    }
+
+    // Parse MS-OXTNEF stream: 4-byte signature + 2-byte legacy key + bounded TLV attributes
+    let mut pos = 6usize;
+    let mut attr_count = 0usize;
+    let mut truncated = false;
+    let mut bad_checksums = 0usize;
+    let mut message_class: Option<String> = None;
+
+    struct TnefEmbedded {
+        filename: String,
+        data: Vec<u8>,
+    }
+    let mut embedded: Vec<TnefEmbedded> = Vec::new();
+    let mut cur_title: Option<String> = None;
+    let mut cur_data: Option<Vec<u8>> = None;
+
+    let flush_embedded = |cur_title: &mut Option<String>,
+                          cur_data: &mut Option<Vec<u8>>,
+                          embedded: &mut Vec<TnefEmbedded>| {
+        if let Some(data) = cur_data.take() {
+            if embedded.len() < MAX_TNEF_ATTACHMENTS {
+                let name = cur_title
+                    .take()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("tnef_embedded_{}.bin", embedded.len() + 1));
+                embedded.push(TnefEmbedded {
+                    filename: name,
+                    data,
+                });
+            }
+        } else {
+            cur_title.take();
+        }
+    };
+
+    while pos < bytes.len() && attr_count < MAX_TNEF_ATTRIBUTES {
+        // Need level (1) + id_and_type (4) + length (4) = 9 bytes minimum
+        if pos + 9 > bytes.len() {
+            truncated = true;
+            break;
+        }
+        let level = bytes[pos];
+        if level != 0x01 && level != 0x02 {
+            truncated = true;
+            break;
+        }
+        let attr_full = u32::from_le_bytes([
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+        ]);
+        let attr_id = (attr_full & 0xFFFF) as u16;
+        let attr_len = u32::from_le_bytes([
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+        ]) as usize;
+        pos += 9;
+
+        if attr_len > 16 * 1024 * 1024 || pos.saturating_add(attr_len).saturating_add(2) > bytes.len() {
+            truncated = true;
+            break;
+        }
+        let data = &bytes[pos..pos + attr_len];
+        let expected_cksum = u16::from_le_bytes([bytes[pos + attr_len], bytes[pos + attr_len + 1]]);
+        let computed_cksum: u16 = data.iter().fold(0u16, |acc, &b| acc.wrapping_add(b as u16));
+        if computed_cksum != expected_cksum {
+            bad_checksums += 1;
+        }
+        pos += attr_len + 2;
+        attr_count += 1;
+
+        match (level, attr_id) {
+            // attMessageClass (0x8008)
+            (0x01, 0x8008) => {
+                let s = decode_tnef_cstr(data);
+                if !s.is_empty() {
+                    message_class = Some(s);
+                }
+            }
+            // attAttachRenddata (0x9002) starts a new embedded attachment record
+            (0x02, 0x9002) => {
+                flush_embedded(&mut cur_title, &mut cur_data, &mut embedded);
+            }
+            // attAttachTitle (0x8010) short filename
+            (0x02, 0x8010) => {
+                let s = decode_tnef_cstr(data);
+                if !s.is_empty() {
+                    cur_title = Some(s);
+                }
+            }
+            // attAttachData (0x800F) raw embedded attachment bytes
+            (0x02, 0x800F) => {
+                cur_data = Some(data.to_vec());
+            }
+            // attAttachment (0x9005) attachment MAPI properties (may hold long filename PidTagAttachLongFilename 0x3707)
+            (0x02, 0x9005) => {
+                if let Some(long_name) = extract_mapi_long_filename(data) {
+                    cur_title = Some(long_name);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_embedded(&mut cur_title, &mut cur_data, &mut embedded);
+
+    if truncated {
+        findings.push("Malformed or truncated Microsoft TNEF (winmail.dat) stream".into());
+        *risk = (*risk).max(ThreatLevel::Medium);
+    }
+    if bad_checksums > 0 {
+        findings.push(format!(
+            "TNEF container has {bad_checksums} invalid attribute checksum(s)"
+        ));
+        *risk = (*risk).max(ThreatLevel::Medium);
+    }
+
+    // Recursively inspect every embedded attachment hidden inside winmail.dat!
+    for emb in &embedded {
+        let sub = inspect_attachment_depth(&emb.filename, "application/octet-stream", &emb.data, depth + 1);
+        if sub.risk_level >= ThreatLevel::Medium || !sub.findings.is_empty() {
+            findings.push(format!(
+                "Hidden file inside winmail.dat: \"{}\" ({} B, {}) — {}",
+                emb.filename,
+                emb.data.len(),
+                sub.risk_level.as_str(),
+                if sub.findings.is_empty() {
+                    "embedded payload".to_owned()
+                } else {
+                    sub.findings.join("; ")
+                }
+            ));
+            *risk = (*risk).max(sub.risk_level);
+            if sub.blocked_by_default {
+                *blocked = true;
+            }
+        } else {
+            findings.push(format!(
+                "Contains embedded file inside winmail.dat: \"{}\" ({} B)",
+                emb.filename,
+                emb.data.len()
+            ));
+            *risk = (*risk).max(ThreatLevel::Medium);
+        }
+    }
+
+    let is_outlook_mdn = message_class
+        .as_deref()
+        .map(|c| {
+            let up = c.to_ascii_uppercase();
+            up.starts_with("REPORT.IPM.NOTE.IPN") || up.starts_with("REPORT.IPM.NOTE.DR") || up.starts_with("REPORT.IPM.NOTE.NDR")
+        })
+        .unwrap_or(false);
+
+    if let Some(ref cls) = message_class {
+        if is_outlook_mdn && embedded.is_empty() && !truncated && bad_checksums == 0 {
+            findings.push(format!(
+                "Microsoft Outlook TNEF read/delivery receipt ({cls}) with no embedded files"
+            ));
+            *risk = (*risk).max(ThreatLevel::Low);
+        } else if embedded.is_empty() {
+            findings.push(format!(
+                "Opaque Microsoft TNEF (winmail.dat) container (class: {cls}) — binary MAPI format can obscure content from standard filters"
+            ));
+            *risk = (*risk).max(ThreatLevel::Medium);
+        }
+    } else if embedded.is_empty() {
+        findings.push(
+            "Opaque Microsoft TNEF (winmail.dat) container — binary MAPI format can obscure payloads from standard filters".into(),
+        );
+        *risk = (*risk).max(ThreatLevel::Medium);
+    }
+}
+
+fn decode_tnef_cstr(data: &[u8]) -> String {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).trim().to_owned()
+}
+
+/// Best-effort bounded parser over a TNEF `attAttachment` MAPI property block to recover
+/// `PidTagAttachLongFilename` (`0x3707`) or `PidTagAttachFilename` (`0x3704`).
+fn extract_mapi_long_filename(data: &[u8]) -> Option<String> {
+    if data.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let max_props = count.min(128);
+    let mut pos = 4usize;
+    let mut short_fallback: Option<String> = None;
+
+    for _ in 0..max_props {
+        if pos + 4 > data.len() {
+            break;
+        }
+        let raw_type = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let prop_id = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        pos += 4;
+
+        // Skip named-property GUID + kind/id header if prop_id >= 0x8000
+        if prop_id >= 0x8000 {
+            if pos + 20 > data.len() {
+                break;
+            }
+            let kind = u32::from_le_bytes([data[pos + 16], data[pos + 17], data[pos + 18], data[pos + 19]]);
+            pos += 20;
+            if kind == 0 {
+                if pos + 4 > data.len() {
+                    break;
+                }
+                pos += 4;
+            } else if kind == 1 {
+                if pos + 4 > data.len() {
+                    break;
+                }
+                let name_len = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+                let padded = (name_len + 3) & !3;
+                pos = pos.saturating_add(4).saturating_add(padded);
+                if pos > data.len() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let is_multi = (raw_type & 0x1000) != 0;
+        let base_type = raw_type & 0x0FFF;
+
+        match base_type {
+            // Fixed-size scalar types
+            0x0002 | 0x0003 | 0x0004 | 0x000A | 0x000B => {
+                if is_multi {
+                    break;
+                }
+                pos = pos.saturating_add(4);
+            }
+            0x0005 | 0x0006 | 0x0007 | 0x0014 | 0x0040 => {
+                if is_multi {
+                    break;
+                }
+                pos = pos.saturating_add(8);
+            }
+            0x0048 => {
+                if is_multi {
+                    break;
+                }
+                pos = pos.saturating_add(16);
+            }
+            // Variable-length string / binary types (prefixed with u32 value count)
+            0x001E | 0x001F | 0x0102 | 0x000D => {
+                if pos + 4 > data.len() {
+                    break;
+                }
+                let val_count = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+                pos += 4;
+                if val_count > 64 {
+                    break;
+                }
+                for _ in 0..val_count {
+                    if pos + 4 > data.len() {
+                        return short_fallback;
+                    }
+                    let vlen = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+                    pos += 4;
+                    let padded = (vlen + 3) & !3;
+                    if pos.saturating_add(vlen) > data.len() {
+                        return short_fallback;
+                    }
+                    let slice = &data[pos..pos + vlen];
+                    pos = pos.saturating_add(padded);
+
+                    if prop_id == 0x3707 || prop_id == 0x3704 {
+                        let parsed = if base_type == 0x001F {
+                            let u16s: Vec<u16> = slice
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .take_while(|&w| w != 0)
+                                .collect();
+                            String::from_utf16_lossy(&u16s).trim().to_owned()
+                        } else {
+                            decode_tnef_cstr(slice)
+                        };
+                        if !parsed.is_empty() {
+                            if prop_id == 0x3707 {
+                                return Some(parsed);
+                            }
+                            short_fallback = Some(parsed);
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    short_fallback
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -378,5 +733,48 @@ mod tests {
 
         let clean = cdr_transcode_image(&raw).expect("cdr");
         assert!(!contains_subslice(&clean, b"HIDDEN_POLYGLOT_SCRIPT_PAYLOAD"));
+    }
+
+    fn build_tnef_attr(level: u8, attr_id: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(level);
+        out.extend_from_slice(&attr_id.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        let cksum: u16 = data.iter().fold(0u16, |a, &b| a.wrapping_add(b as u16));
+        out.extend_from_slice(&cksum.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn inspects_tnef_winmail_receipts_and_catches_smuggled_executables() {
+        // 1. Benign Outlook "Not read" receipt (REPORT.IPM.Note.IPNNRN)
+        let mut mdn = Vec::new();
+        mdn.extend_from_slice(&TNEF_SIGNATURE);
+        mdn.extend_from_slice(&0x0001u16.to_le_bytes());
+        mdn.extend_from_slice(&build_tnef_attr(0x01, 0x0007_8008, b"REPORT.IPM.Note.IPNNRN\0"));
+        let r_mdn = inspect_attachment("winmail.dat", "application/ms-tnef", &mdn);
+        assert_eq!(r_mdn.detected_mime.as_deref(), Some("application/ms-tnef"));
+        assert_eq!(r_mdn.risk_level, ThreatLevel::Low);
+        assert!(!r_mdn.blocked_by_default);
+        assert!(r_mdn.findings.iter().any(|f| f.contains("REPORT.IPM.Note.IPNNRN")));
+
+        // 2. Hostile winmail.dat smuggling a double-extension executable!
+        let mut hostile = Vec::new();
+        hostile.extend_from_slice(&TNEF_SIGNATURE);
+        hostile.extend_from_slice(&0x0001u16.to_le_bytes());
+        hostile.extend_from_slice(&build_tnef_attr(0x01, 0x0007_8008, b"IPM.Note\0"));
+        hostile.extend_from_slice(&build_tnef_attr(0x02, 0x0006_9002, &[0u8; 14]));
+        hostile.extend_from_slice(&build_tnef_attr(0x02, 0x0001_8010, b"invoice.pdf.exe\0"));
+        hostile.extend_from_slice(&build_tnef_attr(0x02, 0x0006_800F, b"MZ\x90\x00fakepe"));
+        let r_hostile = inspect_attachment("winmail.dat", "application/ms-tnef", &hostile);
+        assert_eq!(r_hostile.risk_level, ThreatLevel::Critical);
+        assert!(r_hostile.blocked_by_default);
+        assert!(r_hostile.findings.iter().any(|f| f.contains("invoice.pdf.exe")));
+
+        // 3. Disguised non-TNEF payload masquerading as winmail.dat
+        let r_fake = inspect_attachment("winmail.dat", "application/ms-tnef", b"<html><script>alert(1)</script></html>");
+        assert_eq!(r_fake.risk_level, ThreatLevel::High);
+        assert!(r_fake.blocked_by_default);
     }
 }

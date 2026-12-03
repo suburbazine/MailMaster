@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -297,6 +297,15 @@ Future<MessageDetailDto> getMessageDetail({required String messageId}) =>
     MailMasterBridge.instance.api.crateApiGetMessageDetail(
       messageId: messageId,
     );
+
+/// Check GitHub Releases (`suburbazine/MailMaster`) over TLS 1.3 for a newer official release.
+Future<AppUpdateInfoDto> checkForAppUpdate() =>
+    MailMasterBridge.instance.api.crateApiCheckForAppUpdate();
+
+/// Dismiss the update notification banner for a specific release tag (e.g. `"v0.2.6"`).
+/// Automatically shows again when a newer tag is published.
+Future<void> dismissAppUpdateTag({required String tag}) =>
+    MailMasterBridge.instance.api.crateApiDismissAppUpdateTag(tag: tag);
 
 /// Allow or revoke automatic remote image loading for a specific sender email address.
 Future<bool> setSenderAllowRemoteImages({
@@ -1007,6 +1016,65 @@ class AddressBookDto {
           isReadOnly == other.isReadOnly;
 }
 
+class AppUpdateInfoDto {
+  final String currentVersion;
+  final String latestVersion;
+  final String latestTag;
+  final bool updateAvailable;
+  final bool isDismissed;
+  final String releaseName;
+  final String releaseUrl;
+  final String? downloadUrl;
+  final String? downloadFilename;
+  final String? publishedAt;
+  final String summaryMarkdown;
+
+  const AppUpdateInfoDto({
+    required this.currentVersion,
+    required this.latestVersion,
+    required this.latestTag,
+    required this.updateAvailable,
+    required this.isDismissed,
+    required this.releaseName,
+    required this.releaseUrl,
+    this.downloadUrl,
+    this.downloadFilename,
+    this.publishedAt,
+    required this.summaryMarkdown,
+  });
+
+  @override
+  int get hashCode =>
+      currentVersion.hashCode ^
+      latestVersion.hashCode ^
+      latestTag.hashCode ^
+      updateAvailable.hashCode ^
+      isDismissed.hashCode ^
+      releaseName.hashCode ^
+      releaseUrl.hashCode ^
+      downloadUrl.hashCode ^
+      downloadFilename.hashCode ^
+      publishedAt.hashCode ^
+      summaryMarkdown.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AppUpdateInfoDto &&
+          runtimeType == other.runtimeType &&
+          currentVersion == other.currentVersion &&
+          latestVersion == other.latestVersion &&
+          latestTag == other.latestTag &&
+          updateAvailable == other.updateAvailable &&
+          isDismissed == other.isDismissed &&
+          releaseName == other.releaseName &&
+          releaseUrl == other.releaseUrl &&
+          downloadUrl == other.downloadUrl &&
+          downloadFilename == other.downloadFilename &&
+          publishedAt == other.publishedAt &&
+          summaryMarkdown == other.summaryMarkdown;
+}
+
 class AttachmentPreviewDto {
   final String filename;
   final String mimeType;
@@ -1642,6 +1710,7 @@ class MessageDetailDto {
   final bool isRead;
   final bool isStarred;
   final bool senderImagesAllowed;
+  final bool hasRawBlob;
 
   const MessageDetailDto({
     required this.id,
@@ -1660,6 +1729,7 @@ class MessageDetailDto {
     required this.isRead,
     required this.isStarred,
     required this.senderImagesAllowed,
+    required this.hasRawBlob,
   });
 
   @override
@@ -1679,7 +1749,8 @@ class MessageDetailDto {
       securityReportJson.hashCode ^
       isRead.hashCode ^
       isStarred.hashCode ^
-      senderImagesAllowed.hashCode;
+      senderImagesAllowed.hashCode ^
+      hasRawBlob.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1701,7 +1772,8 @@ class MessageDetailDto {
           securityReportJson == other.securityReportJson &&
           isRead == other.isRead &&
           isStarred == other.isStarred &&
-          senderImagesAllowed == other.senderImagesAllowed;
+          senderImagesAllowed == other.senderImagesAllowed &&
+          hasRawBlob == other.hasRawBlob;
 }
 
 class MessageSummaryDto {

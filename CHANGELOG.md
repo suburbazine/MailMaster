@@ -2,6 +2,22 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.5] - 2026-12-03
+
+### Added
+- **Pure-Rust Microsoft TNEF (`winmail.dat` / `application/ms-tnef`) Container Inspector (`core-security/attachments.rs`):**
+  - Detects Microsoft TNEF magic (`0x223E9F78`), validates bounded TLV attributes & checksums, extracts MAPI long filenames (`PidTagAttachLongFilename`), and recursively scans every file hidden inside `winmail.dat` (flagging disguised non-TNEF payloads or smuggled executables/scripts/macros as **High/Critical** and blocking them by default).
+  - Clearly identifies benign Outlook delivery/read receipts (`REPORT.IPM.Note.IPNNRN`) while alerting on opaque or malformed TNEF containers instead of blindly marking them `SAFE`.
+- **Unauthenticated Self-Sender Spoofing & Upstream Spam Flag Detection (`core-security`):**
+  - Flags external/unauthenticated emails impersonating your own mailbox address as **Critical** (`SELF_SENDER_SPOOF`) and your own protected domain as **High** (`OWN_DOMAIN_SPOOF`), while distinguishing legitimate local authenticated (`ESMTPSA`) Outlook `Not read:` / `Read:` receipts cleanly without bogus first-time-sender warnings.
+  - Detects upstream `X-Spam-Flag: YES`, `X-Spam: Yes`, `X-Rspamd-Action`, and `***SPAM***` subject markers even when `X-Spamd-Result` is absent.
+- **GitHub Releases Auto-Update Notifier (`core-protocols/updater.rs` + `UpdateAvailableBanner` + `SettingsView`):**
+  - Privately checks `https://api.github.com/repos/suburbazine/MailMaster/releases/latest` over rustls TLS 1.3 (zero cookies, zero telemetry, strict `github.com/suburbazine/MailMaster/releases/` URL allowlist) on startup and via a manual **Check for Updates** button in **Settings**.
+  - Displays a non-intrusive top update banner with **What's New** release notes, platform-matched signed installer/APK download links, and per-version dismissal persisted in encrypted SQLCipher.
+
+### Fixed
+- **Attachment-Only / Single-Part Email `0 B` Report Bug (`core-storage` + `core-ffi` + `MessageViewer`):** Fixed SQLCipher `upsert_message` so full-body (`BODY.PEEK[]`) downloads and local vault rescans always update `security_report_json`, `threat_level`, and `has_attachments` even when an email has an empty plain-text body (such as single-part `winmail.dat` or image-only mail), and added automatic local self-healing when opening previously cached `0 B` attachment reports.
+
 ## [0.2.4] - 2026-12-02
 
 ### Added

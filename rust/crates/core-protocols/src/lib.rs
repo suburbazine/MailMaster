@@ -8,6 +8,7 @@ pub mod remote_media;
 pub mod smtp;
 pub mod spam_report;
 pub mod tls;
+pub mod updater;
 
 use base64::Engine;
 use rand::RngCore;

@@ -115,12 +115,12 @@ class _MessageViewerState extends State<MessageViewer> {
     });
     try {
       var d = await rust_api.getMessageDetail(messageId: widget.messageId);
-      // If Pass 1 streamed headers only and Pass 2 hasn't scanned this email yet, fetch on demand!
-      if (d.bodyText.trim().isEmpty) {
+      // If Pass 1 streamed headers only and Pass 2 hasn't cached the encrypted raw `.eml` yet, fetch on demand!
+      if (!d.hasRawBlob) {
         try {
           d = await rust_api.fetchMessageBodyOnDemand(messageId: widget.messageId);
         } catch (_) {
-          // Fall back cleanly to header-only detail if offline or sandbox lab message
+          // Fall back cleanly to header-only detail if offline
         }
       }
       final ast = d.safeAstJson.isNotEmpty

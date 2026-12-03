@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme.dart';
 import '../../core/ui_preferences.dart';
+import '../../src/rust/api.dart' as rust_api;
 
 /// Live Appearance, Typography, and Layout Settings pane persisted in encrypted SQLCipher.
 class SettingsView extends StatelessWidget {
@@ -10,12 +12,22 @@ class SettingsView extends StatelessWidget {
     this.syncWindowDays,
     this.onChangeSyncWindow,
     this.onOpenSpamSettings,
+    this.currentVersion,
+    this.updateInfo,
+    this.checkingUpdate = false,
+    this.updateError,
+    this.onCheckForUpdates,
     this.persistChanges = true,
   });
 
   final int? syncWindowDays;
   final ValueChanged<int>? onChangeSyncWindow;
   final VoidCallback? onOpenSpamSettings;
+  final String? currentVersion;
+  final rust_api.AppUpdateInfoDto? updateInfo;
+  final bool checkingUpdate;
+  final String? updateError;
+  final VoidCallback? onCheckForUpdates;
   final bool persistChanges;
 
   @override
@@ -469,6 +481,119 @@ class SettingsView extends StatelessWidget {
                             icon: const Icon(Icons.report_gmailerrorred_outlined, size: 17),
                             label: const Text('Configure Spam Feedback (SpamCop / ARF / AbuseIPDB)'),
                           ),
+                      ],
+                    ),
+                  ),
+                ],
+
+                // Section 6: Application Updates (GitHub Releases)
+                if (onCheckForUpdates != null || currentVersion != null || updateInfo != null) ...[
+                  const SizedBox(height: 16),
+                  _buildSectionCard(
+                    palette: palette,
+                    icon: Icons.system_update_alt_rounded,
+                    title: 'Application Updates (GitHub Releases)',
+                    subtitle: 'Checks github.com/suburbazine/MailMaster over TLS 1.3 with zero telemetry.',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: palette.surfaceElevated,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: palette.border),
+                              ),
+                              child: Text(
+                                'Installed: v${currentVersion ?? updateInfo?.currentVersion ?? '...'}',
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (updateInfo != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: (updateInfo!.updateAvailable
+                                          ? palette.accent
+                                          : MailMasterTheme.safeGreen)
+                                      .withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: (updateInfo!.updateAvailable
+                                            ? palette.accent
+                                            : MailMasterTheme.safeGreen)
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Text(
+                                  updateInfo!.updateAvailable
+                                      ? 'New release available: ${updateInfo!.latestTag}'
+                                      : 'Up to date (${updateInfo!.latestTag})',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: updateInfo!.updateAvailable
+                                        ? palette.accent
+                                        : MailMasterTheme.safeGreen,
+                                  ),
+                                ),
+                              ),
+                            if (onCheckForUpdates != null)
+                              FilledButton.tonalIcon(
+                                onPressed: checkingUpdate ? null : onCheckForUpdates,
+                                icon: checkingUpdate
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : const Icon(Icons.refresh_rounded, size: 16),
+                                label: Text(checkingUpdate ? 'Checking…' : 'Check for Updates'),
+                              ),
+                            if (updateInfo?.updateAvailable == true)
+                              FilledButton.icon(
+                                onPressed: () {
+                                  final url = (updateInfo!.downloadUrl ?? '').isNotEmpty
+                                      ? updateInfo!.downloadUrl!
+                                      : updateInfo!.releaseUrl;
+                                  final uri = Uri.tryParse(url);
+                                  if (uri != null && uri.scheme == 'https') {
+                                    launchUrl(uri, mode: LaunchMode.externalApplication);
+                                  }
+                                },
+                                icon: const Icon(Icons.download_rounded, size: 16),
+                                label: Text('Download ${updateInfo!.latestTag}'),
+                              ),
+                            OutlinedButton.icon(
+                              onPressed: () {
+                                final url = updateInfo?.releaseUrl ??
+                                    'https://github.com/suburbazine/MailMaster/releases';
+                                final uri = Uri.tryParse(url);
+                                if (uri != null && uri.scheme == 'https') {
+                                  launchUrl(uri, mode: LaunchMode.externalApplication);
+                                }
+                              },
+                              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                              label: const Text('GitHub Releases'),
+                            ),
+                          ],
+                        ),
+                        if (updateError != null && updateError!.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            updateError!,
+                            style: const TextStyle(fontSize: 12, color: MailMasterTheme.warnAmber),
+                          ),
+                        ],
                       ],
                     ),
                   ),

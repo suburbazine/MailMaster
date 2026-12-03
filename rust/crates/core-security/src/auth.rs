@@ -184,6 +184,71 @@ pub fn parse_rspamd_headers(headers: &[(String, String)]) -> Option<RspamdSummar
     })
 }
 
+/// Detect whether the message was submitted directly via authenticated SMTP (`ESMTPSA` / `SMTPSA` / `ESMTPA`)
+/// with zero unauthenticated external `Received:` relay hops (e.g. mail sent from the user's own
+/// Outlook/client through their mail server). External mail always has an inbound `ESMTP`/`ESMTPS` hop
+/// prepended by the receiving MX and will return `false`.
+pub fn has_authenticated_local_submission(headers: &[(String, String)]) -> bool {
+    let received: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Received"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .collect();
+    if received.is_empty() {
+        return false;
+    }
+
+    let mut saw_auth_submission = false;
+    for hop in &received {
+        let is_auth = hop.contains("with esmtpsa")
+            || hop.contains("with smtpsa")
+            || hop.contains("with esmtpa")
+            || hop.contains("with smtpa")
+            || hop.contains("with: some(esmtpsa)")
+            || hop.contains("with: some(smtpsa)")
+            || hop.contains("with: some(esmtpa)")
+            || hop.contains("with: some(smtpa)");
+        let is_internal = hop.contains("with lmtp")
+            || hop.contains("with: some(lmtp)")
+            || hop.contains("with local")
+            || hop.contains("with: some(local)")
+            || hop.contains("from [127.0.0.1]")
+            || hop.contains("from localhost")
+            || hop.contains("127.0.0.1")
+            || hop.contains("localhost");
+        if is_auth {
+            saw_auth_submission = true;
+        } else if !is_internal {
+            // An unauthenticated external relay hop was traversed!
+            return false;
+        }
+    }
+    saw_auth_submission
+}
+
+/// Check standard upstream spam-flag headers (`X-Spam-Flag: YES`, `X-Spam: Yes`, `X-Spam-Status: Yes`,
+/// `X-Rspamd-Action: add header|rewrite subject|reject`) in case `X-Spamd-Result` is absent.
+pub fn has_upstream_spam_header(headers: &[(String, String)]) -> bool {
+    for (k, v) in headers {
+        let kl = k.to_ascii_lowercase();
+        let vl = v.trim().to_ascii_lowercase();
+        if (kl == "x-spam-flag" || kl == "x-spam") && (vl == "yes" || vl.starts_with("yes,") || vl.starts_with("yes ")) {
+            return true;
+        }
+        if kl == "x-spam-status" && vl.starts_with("yes") {
+            return true;
+        }
+        if kl == "x-rspamd-action"
+            && (vl.contains("add header")
+                || vl.contains("rewrite subject")
+                || vl.contains("reject"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
