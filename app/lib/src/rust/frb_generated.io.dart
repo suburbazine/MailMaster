@@ -46,6 +46,9 @@ abstract class MailMasterBridgeApiImplPlatform
   AddressBookDto dco_decode_address_book_dto(dynamic raw);
 
   @protected
+  AppUpdateInfoDto dco_decode_app_update_info_dto(dynamic raw);
+
+  @protected
   AttachmentPreviewDto dco_decode_attachment_preview_dto(dynamic raw);
 
   @protected
@@ -259,6 +262,9 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   AddressBookDto sse_decode_address_book_dto(SseDeserializer deserializer);
+
+  @protected
+  AppUpdateInfoDto sse_decode_app_update_info_dto(SseDeserializer deserializer);
 
   @protected
   AttachmentPreviewDto sse_decode_attachment_preview_dto(
@@ -526,6 +532,12 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_address_book_dto(
     AddressBookDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_app_update_info_dto(
+    AppUpdateInfoDto self,
     SseSerializer serializer,
   );
 
