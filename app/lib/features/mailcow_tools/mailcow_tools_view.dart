@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme.dart';
@@ -8,9 +10,10 @@ import '../mail/spam_reporting_dialogs.dart';
 
 /// Dedicated Mailcow Operations & Security Dashboard:
 /// - Live Server Diagnostics (TLS 1.3 / IMAPS / SMTPS / ManageSieve) — zero pre-populated hostnames
-/// - Quarantine Center (list, release, delete)
-/// - Rspamd History (scores & symbols)
-/// - Alias & Burner (`spamalias`) Creator
+/// - Automatic per-mailbox OAuth2 Bearer access (zero API keys) OR optional admin API key fallback
+/// - Quarantine Center (list, release, whitelist, delete)
+/// - Per-user Rspamd History (scores & symbols)
+/// - Disposable Burner (`spamalias`) Creator & Manager (copy, extend, make permanent, delete)
 class MailcowToolsView extends StatefulWidget {
   final rust_api.AccountDto? account;
 
@@ -28,7 +31,42 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
   List<Map<String, dynamic>> _aliases = [];
   bool _loadingDiag = false;
   bool _loadingApi = false;
+  bool _hasFetchedApi = false;
+  bool _busyAlias = false;
+  int _burnerValidityHours = 24;
   String? _apiStatus;
+
+  bool _canUseMailcowApi(rust_api.AccountDto? acc) {
+    if (acc == null) return false;
+    if (acc.hasMailcowApiKey) return true;
+    final hasBase = (acc.mailcowBaseUrl ?? '').trim().isNotEmpty || acc.accountKind == 'mailcow';
+    return hasBase && acc.authMethod == 'oauth2' && acc.hasOauthTokens;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_canUseMailcowApi(widget.account)) {
+      _refreshMailcowApi();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MailcowToolsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.account?.id != widget.account?.id) {
+      setState(() {
+        _quarantine = [];
+        _rspamdLogs = [];
+        _aliases = [];
+        _hasFetchedApi = false;
+        _apiStatus = null;
+      });
+      if (_canUseMailcowApi(widget.account)) {
+        _refreshMailcowApi();
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -75,52 +113,138 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
       _loadingApi = true;
       _apiStatus = null;
     });
+    final errs = <String>[];
+    List<Map<String, dynamic>> nextQ = _quarantine;
+    List<Map<String, dynamic>> nextR = _rspamdLogs;
+    List<Map<String, dynamic>> nextA = _aliases;
+
     try {
       final qRaw = await rust_api.mailcowListQuarantineJson(accountId: acc.id);
-      final rRaw = await rust_api.mailcowRspamdHistoryJson(accountId: acc.id, count: 25);
-      final aRaw = await rust_api.mailcowListAliasesJson(accountId: acc.id);
-      if (!mounted) return;
-      setState(() {
-        _quarantine = (jsonDecode(qRaw) as List<dynamic>).cast<Map<String, dynamic>>();
-        _rspamdLogs = (jsonDecode(rRaw) as List<dynamic>).cast<Map<String, dynamic>>();
-        _aliases = (jsonDecode(aRaw) as List<dynamic>).cast<Map<String, dynamic>>();
-        _loadingApi = false;
-      });
+      nextQ = (jsonDecode(qRaw) as List<dynamic>).cast<Map<String, dynamic>>();
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _apiStatus = e.toString();
-        _loadingApi = false;
-      });
+      errs.add('Quarantine: $e');
     }
+
+    try {
+      final rRaw = await rust_api.mailcowRspamdHistoryJson(accountId: acc.id, count: 30);
+      nextR = (jsonDecode(rRaw) as List<dynamic>).cast<Map<String, dynamic>>();
+    } catch (e) {
+      errs.add('Rspamd: $e');
+    }
+
+    try {
+      final aRaw = await rust_api.mailcowListAliasesJson(accountId: acc.id);
+      nextA = (jsonDecode(aRaw) as List<dynamic>).cast<Map<String, dynamic>>();
+    } catch (e) {
+      errs.add('Aliases: $e');
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _quarantine = nextQ;
+      _rspamdLogs = nextR;
+      _aliases = nextA;
+      _hasFetchedApi = true;
+      _loadingApi = false;
+      _apiStatus = errs.isEmpty ? null : errs.join('\n');
+    });
   }
 
   Future<void> _createBurnerAlias() async {
     final acc = widget.account;
-    if (acc == null || !acc.email.contains('@')) return;
+    if (acc == null || !acc.email.contains('@') || _busyAlias) return;
     final domain = acc.email.split('@').last;
+    setState(() => _busyAlias = true);
     try {
       final res = await rust_api.mailcowCreateTempAlias(
         accountId: acc.id,
         domain: domain,
-        validityHours: 24,
+        validityHours: _burnerValidityHours,
       );
+      String? createdAddr;
+      try {
+        final decoded = jsonDecode(res);
+        if (decoded is Map<String, dynamic> && decoded['address'] is String) {
+          createdAddr = (decoded['address'] as String).trim();
+        }
+      } catch (_) {}
+
+      if (createdAddr != null && createdAddr.isNotEmpty) {
+        await Clipboard.setData(ClipboardData(text: createdAddr));
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Mailcow burner alias response: $res')),
+        SnackBar(
+          content: Text(
+            createdAddr != null && createdAddr.isNotEmpty
+                ? 'Created & copied burner alias: $createdAddr'
+                : 'Created temporary burner alias',
+          ),
+        ),
       );
       await _refreshMailcowApi();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed creating temp alias: $e')),
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Failed creating burner alias: $e'),
+        ),
       );
+    } finally {
+      if (mounted) setState(() => _busyAlias = false);
     }
+  }
+
+  Future<void> _manageTempAlias(String address, String action, {int hours = 24}) async {
+    final acc = widget.account;
+    if (acc == null || _busyAlias) return;
+    setState(() => _busyAlias = true);
+    try {
+      await rust_api.mailcowManageTempAlias(
+        accountId: acc.id,
+        address: address,
+        action: action,
+        validityHours: hours,
+      );
+      if (!mounted) return;
+      final msg = switch (action) {
+        'delete' => 'Deleted burner alias $address',
+        'permanent' => 'Marked $address as permanent',
+        _ => 'Extended $address by ${hours}h',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      await _refreshMailcowApi();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Alias update failed: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busyAlias = false);
+    }
+  }
+
+  String _formatValidity(dynamic validity, bool permanent) {
+    if (permanent) return 'Permanent';
+    if (validity is num && validity > 0) {
+      final dt = DateTime.fromMillisecondsSinceEpoch(validity.toInt() * 1000);
+      return 'Expires ${DateFormat('MMM d, HH:mm').format(dt)}';
+    }
+    return 'Temporary';
   }
 
   @override
   Widget build(BuildContext context) {
     final acc = widget.account;
+    final palette = MailMasterTheme.paletteOf(context);
+    final apiReady = _canUseMailcowApi(acc);
+    final usingOAuthZeroKey = apiReady && acc != null && !acc.hasMailcowApiKey;
+    final burnerAliases = _aliases.where((a) => a['is_temp'] == true).toList();
+    final regularAliases = _aliases.where((a) => a['is_temp'] != true).toList();
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
@@ -129,7 +253,7 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
         children: [
           Row(
             children: [
-              const Icon(Icons.dns_rounded, color: MailMasterTheme.accentCyan, size: 26),
+              Icon(Icons.dns_rounded, color: palette.accent, size: 26),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -141,13 +265,39 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                           : 'Mailcow Security Center',
                       style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
                     ),
-                    const Text(
-                      'Live TLS 1.3 diagnostics, Rspamd Quarantine, symbol history & burner aliases',
-                      style: TextStyle(color: Colors.white60, fontSize: 13),
+                    Text(
+                      'Per-mailbox Quarantine, Rspamd score history, disposable spam aliases & TLS 1.3 diagnostics',
+                      style: TextStyle(color: palette.textSecondary, fontSize: 13),
                     ),
                   ],
                 ),
               ),
+              if (apiReady)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: MailMasterTheme.safeGreen.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: MailMasterTheme.safeGreen.withValues(alpha: 0.45)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.verified_user_rounded, size: 15, color: MailMasterTheme.safeGreen),
+                      const SizedBox(width: 6),
+                      Text(
+                        usingOAuthZeroKey
+                            ? 'OAuth2 Scoped (Zero API Keys)'
+                            : 'Admin API Key Connected',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: MailMasterTheme.safeGreen,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 14),
@@ -187,9 +337,11 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
               ),
             ],
           ),
-          const SizedBox(height: 16),
 
-          if (_liveDiag != null) _buildLiveDiagCard(_liveDiag!),
+          if (_liveDiag != null) ...[
+            const SizedBox(height: 16),
+            _buildLiveDiagCard(_liveDiag!, palette),
+          ],
 
           const SizedBox(height: 16),
           Card(
@@ -198,124 +350,307 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      const Icon(Icons.admin_panel_settings_outlined, color: MailMasterTheme.accentCyan),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          'Mailcow REST API Controls (Quarantine, Rspamd & Burners)',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                      Icon(Icons.shield_outlined, color: palette.accent),
+                      Text(
+                        'Quarantine, Rspamd & Burner Spam Aliases',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15.5,
+                          color: palette.textPrimary,
                         ),
                       ),
-                      if (acc != null && acc.hasMailcowApiKey) ...[
-                        OutlinedButton.icon(
-                          onPressed: _createBurnerAlias,
-                          icon: const Icon(Icons.timer_outlined, size: 16),
-                          label: const Text('New 24h Burner Alias'),
-                        ),
+                      if (apiReady) ...[
                         const SizedBox(width: 8),
+                        DropdownButton<int>(
+                          isDense: true,
+                          value: _burnerValidityHours,
+                          items: const [
+                            DropdownMenuItem(value: 1, child: Text('1h Burner')),
+                            DropdownMenuItem(value: 24, child: Text('24h Burner')),
+                            DropdownMenuItem(value: 168, child: Text('7d Burner')),
+                            DropdownMenuItem(value: 720, child: Text('30d Burner')),
+                          ],
+                          onChanged: _busyAlias
+                              ? null
+                              : (v) {
+                                  if (v != null) setState(() => _burnerValidityHours = v);
+                                },
+                        ),
+                        FilledButton.icon(
+                          onPressed: _busyAlias ? null : _createBurnerAlias,
+                          icon: const Icon(Icons.add_circle_outline, size: 16),
+                          label: const Text('New Burner Alias'),
+                        ),
                         FilledButton.tonalIcon(
                           onPressed: _loadingApi ? null : _refreshMailcowApi,
-                          icon: const Icon(Icons.refresh, size: 16),
-                          label: const Text('Fetch Live Mailcow Data'),
+                          icon: _loadingApi
+                              ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.refresh, size: 16),
+                          label: const Text('Refresh'),
                         ),
                       ],
                     ],
                   ),
                   const SizedBox(height: 10),
-                  if (acc == null || !acc.hasMailcowApiKey)
-                    const Text(
-                      'Add an optional scoped Mailcow API key in Account Setup to inspect Rspamd Quarantine, '
-                      'view live Rspamd history logs, and mint disposable 24-hour spamalias addresses directly from MailMaster.',
-                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                  if (!apiReady)
+                    Text(
+                      'Sign in with a Mailcow OAuth2 account (like Xtremission) to automatically manage your Quarantine, '
+                      'per-mailbox Rspamd history, and disposable spamalias addresses with zero API keys — or add an optional Mailcow API key in Account Setup.',
+                      style: TextStyle(color: palette.textSecondary, fontSize: 13),
                     ),
                   if (_apiStatus != null) ...[
                     const SizedBox(height: 8),
-                    Text(_apiStatus!, style: const TextStyle(color: MailMasterTheme.warnAmber)),
+                    Text(_apiStatus!, style: const TextStyle(color: MailMasterTheme.warnAmber, fontSize: 12.5)),
                   ],
-                  if (_quarantine.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    Text('Quarantined Messages (${_quarantine.length})',
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                  if (_loadingApi && !_hasFetchedApi) ...[
+                    const SizedBox(height: 16),
+                    const LinearProgressIndicator(minHeight: 2),
+                  ],
+
+                  // 1. Disposable Burner Spam Aliases
+                  if (apiReady && _hasFetchedApi) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      'Disposable Burner Spam Aliases (${burnerAliases.length})',
+                      style: TextStyle(fontWeight: FontWeight.bold, color: palette.textPrimary),
+                    ),
                     const SizedBox(height: 6),
-                    ..._quarantine.take(15).map(
-                      (q) => ListTile(
-                        dense: true,
-                        title: Text((q['subject'] ?? '').toString()),
-                        subtitle: Text(
-                          '${q['sender']} -> ${q['recipient']} • Score: ${q['score']}',
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            TextButton(
-                              onPressed: () async {
-                                await rust_api.mailcowQuarantineAction(
-                                  accountId: acc!.id,
-                                  ids: [(q['id'] ?? '').toString()],
-                                  action: 'deliver',
-                                );
-                                await _refreshMailcowApi();
-                              },
-                              child: const Text('Release'),
+                    if (burnerAliases.isEmpty)
+                      Text(
+                        'No active burner aliases yet. Click "New Burner Alias" to mint a disposable address that forwards to ${acc?.email ?? "your mailbox"}.',
+                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                      )
+                    else
+                      ...burnerAliases.map((a) {
+                        final addr = (a['address'] ?? '').toString();
+                        final perm = a['permanent'] == true;
+                        final validityText = _formatValidity(a['validity'], perm);
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.alternate_email_rounded, size: 16, color: palette.accent),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    SelectableText(
+                                      addr,
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                    Text(
+                                      '$validityText • -> ${a['goto'] ?? acc?.email ?? ''}',
+                                      style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Copy Address',
+                                iconSize: 18,
+                                onPressed: () async {
+                                  await Clipboard.setData(ClipboardData(text: addr));
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('Copied $addr')),
+                                  );
+                                },
+                                icon: const Icon(Icons.copy_rounded),
+                              ),
+                              if (!perm)
+                                TextButton(
+                                  onPressed: _busyAlias ? null : () => _manageTempAlias(addr, 'extend', hours: 24),
+                                  child: const Text('+24h'),
+                                ),
+                              if (!perm)
+                                TextButton(
+                                  onPressed: _busyAlias ? null : () => _manageTempAlias(addr, 'permanent'),
+                                  child: const Text('Keep'),
+                                ),
+                              IconButton(
+                                tooltip: 'Delete Burner Alias',
+                                iconSize: 18,
+                                onPressed: _busyAlias ? null : () => _manageTempAlias(addr, 'delete'),
+                                icon: const Icon(Icons.delete_outline, color: MailMasterTheme.criticalRed),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+
+                    // 2. Quarantine Center
+                    const SizedBox(height: 16),
+                    Text(
+                      'Quarantined Messages (${_quarantine.length})',
+                      style: TextStyle(fontWeight: FontWeight.bold, color: palette.textPrimary),
+                    ),
+                    const SizedBox(height: 6),
+                    if (_quarantine.isEmpty)
+                      Text(
+                        'Your Mailcow quarantine is currently clear.',
+                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                      )
+                    else
+                      ..._quarantine.take(20).map(
+                        (q) => Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: MailMasterTheme.warnAmber.withValues(alpha: 0.4)),
+                          ),
+                          child: ListTile(
+                            dense: true,
+                            title: Text(
+                              (q['subject'] ?? '(No Subject)').toString(),
+                              style: TextStyle(fontWeight: FontWeight.w600, color: palette.textPrimary),
                             ),
-                            TextButton(
-                              onPressed: () async {
-                                await rust_api.mailcowQuarantineAction(
-                                  accountId: acc!.id,
-                                  ids: [(q['id'] ?? '').toString()],
-                                  action: 'delete',
-                                );
-                                await _refreshMailcowApi();
-                              },
-                              child: const Text('Delete', style: TextStyle(color: MailMasterTheme.criticalRed)),
+                            subtitle: Text(
+                              '${q['sender']} -> ${q['recipient']} • Score: ${q['score']}',
+                              style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: palette.textSecondary),
                             ),
-                          ],
+                            trailing: Wrap(
+                              spacing: 4,
+                              children: [
+                                TextButton(
+                                  onPressed: () async {
+                                    await rust_api.mailcowQuarantineAction(
+                                      accountId: acc!.id,
+                                      ids: [(q['id'] ?? '').toString()],
+                                      action: 'deliver',
+                                    );
+                                    await _refreshMailcowApi();
+                                  },
+                                  child: const Text('Release'),
+                                ),
+                                TextButton(
+                                  onPressed: () async {
+                                    await rust_api.mailcowQuarantineAction(
+                                      accountId: acc!.id,
+                                      ids: [(q['id'] ?? '').toString()],
+                                      action: 'whitelist',
+                                    );
+                                    await _refreshMailcowApi();
+                                  },
+                                  child: const Text('Whitelist'),
+                                ),
+                                TextButton(
+                                  onPressed: () async {
+                                    await rust_api.mailcowQuarantineAction(
+                                      accountId: acc!.id,
+                                      ids: [(q['id'] ?? '').toString()],
+                                      action: 'delete',
+                                    );
+                                    await _refreshMailcowApi();
+                                  },
+                                  child: const Text('Delete', style: TextStyle(color: MailMasterTheme.criticalRed)),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
+
+                    // 3. Per-Mailbox Rspamd History
+                    const SizedBox(height: 16),
+                    Text(
+                      'Recent Rspamd Evaluations (${_rspamdLogs.length})',
+                      style: TextStyle(fontWeight: FontWeight.bold, color: palette.textPrimary),
                     ),
-                  ],
-                  if (_rspamdLogs.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    Text('Recent Rspamd Evaluations (${_rspamdLogs.length})',
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
                     const SizedBox(height: 6),
-                    ..._rspamdLogs.take(10).map(
-                      (l) => ListTile(
-                        dense: true,
-                        title: Text((l['subject'] ?? '(No Subject)').toString()),
-                        subtitle: Text(
-                          '${l['sender_smtp']} • ${(l['symbols'] as List<dynamic>? ?? []).join(', ')}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
-                        ),
-                        trailing: Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('${l['score']} (${l['action']})',
-                              style: const TextStyle(fontSize: 11, fontFamily: 'monospace')),
-                        ),
+                    if (_rspamdLogs.isEmpty)
+                      Text(
+                        'No recent Rspamd evaluations recorded for this mailbox yet.',
+                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                      )
+                    else
+                      ..._rspamdLogs.take(20).map((l) {
+                        final score = (l['score'] as num?)?.toDouble() ?? 0.0;
+                        final scoreColor = score >= 6.0
+                            ? MailMasterTheme.criticalRed
+                            : (score >= 3.0 ? MailMasterTheme.warnAmber : MailMasterTheme.safeGreen);
+                        final t = (l['time'] as num?)?.toInt() ?? 0;
+                        final timeStr = t > 0
+                            ? DateFormat('MMM d, HH:mm').format(DateTime.fromMillisecondsSinceEpoch(t * 1000))
+                            : '';
+                        return ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                          title: Text(
+                            (l['subject'] ?? '').toString().isEmpty
+                                ? '(No Subject)'
+                                : l['subject'].toString(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontWeight: FontWeight.w600, color: palette.textPrimary),
+                          ),
+                          subtitle: Text(
+                            '${timeStr.isNotEmpty ? "$timeStr • " : ""}${l['sender_smtp']} • ${(l['symbols'] as List<dynamic>? ?? []).take(6).join(', ')}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: palette.textSecondary),
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: scoreColor.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: scoreColor.withValues(alpha: 0.45)),
+                            ),
+                            child: Text(
+                              '${score.toStringAsFixed(2)} (${l['action']})',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                fontWeight: FontWeight.w700,
+                                color: scoreColor,
+                              ),
+                            ),
+                          ),
+                        );
+                      }),
+
+                    // 4. Permanent Aliases (when present)
+                    if (regularAliases.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'Permanent Aliases (${regularAliases.length})',
+                        style: TextStyle(fontWeight: FontWeight.bold, color: palette.textPrimary),
                       ),
-                    ),
-                  ],
-                  if (_aliases.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    Text('Configured Aliases (${_aliases.length})',
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: _aliases
-                          .take(25)
-                          .map((a) => Chip(
-                                label: Text('${a['address']} -> ${a['goto']}',
-                                    style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5)),
-                              ))
-                          .toList(),
-                    ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: regularAliases
+                            .take(25)
+                            .map(
+                              (a) => Chip(
+                                label: Text(
+                                  '${a['address']} -> ${a['goto']}',
+                                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ],
                   ],
                 ],
               ),
@@ -326,7 +661,7 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
     );
   }
 
-  Widget _buildLiveDiagCard(Map<String, dynamic> d) {
+  Widget _buildLiveDiagCard(Map<String, dynamic> d, MailMasterPalette palette) {
     final imap = (d['imap_probe'] as Map<String, dynamic>?) ?? {};
     final smtp = (d['smtp_probe'] as Map<String, dynamic>?) ?? {};
     final sieve = (d['sieve_probe'] as Map<String, dynamic>?) ?? {};
@@ -334,14 +669,16 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
     final cert = (d['leaf_cert_sha256'] ?? '').toString();
 
     return Card(
-      color: MailMasterTheme.surfaceElevated,
+      color: palette.surfaceElevated,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Live Transport & TLS Verification',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5)),
+            Text(
+              'Live Transport & TLS Verification',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: palette.textPrimary),
+            ),
             const SizedBox(height: 10),
             Wrap(
               spacing: 10,
@@ -355,18 +692,24 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
             ),
             if (smtp['banner'] != null) ...[
               const SizedBox(height: 10),
-              Text('SMTP Banner: ${smtp['banner']}',
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: MailMasterTheme.safeGreen)),
+              Text(
+                'SMTP Banner: ${smtp['banner']}',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: MailMasterTheme.safeGreen),
+              ),
             ],
             if (cert.isNotEmpty) ...[
               const SizedBox(height: 6),
-              SelectableText('Server TLS Leaf Cert SHA-256: $cert',
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: Colors.white70)),
+              SelectableText(
+                'Server TLS Leaf Cert SHA-256: $cert',
+                style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: palette.textSecondary),
+              ),
             ],
             if (sieve['reachable'] != true && sieve['note'] != null) ...[
               const SizedBox(height: 6),
-              Text(sieve['note'].toString(),
-                  style: const TextStyle(fontSize: 12, color: MailMasterTheme.warnAmber)),
+              Text(
+                sieve['note'].toString(),
+                style: const TextStyle(fontSize: 12, color: MailMasterTheme.warnAmber),
+              ),
             ],
           ],
         ),

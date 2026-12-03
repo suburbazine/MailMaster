@@ -125,14 +125,20 @@ class _ReportSpamActionDialogState extends State<ReportSpamActionDialog> {
               _optionTile(
                 value: 'sender',
                 title: 'Report Spam & Block Sender',
-                subtitle: widget.account.hasMailcowApiKey
+                subtitle: (widget.account.hasMailcowApiKey ||
+                        (widget.account.accountKind == 'mailcow' &&
+                            widget.account.authMethod == 'oauth2' &&
+                            widget.account.hasOauthTokens))
                     ? 'Adds sender to Mailcow Rspamd blacklist + local spam rule'
                     : 'Creates an automatic spam rule for this sender address',
               ),
               _optionTile(
                 value: 'domain',
                 title: 'Report Spam & Block Entire Domain',
-                subtitle: widget.account.hasMailcowApiKey
+                subtitle: (widget.account.hasMailcowApiKey ||
+                        (widget.account.accountKind == 'mailcow' &&
+                            widget.account.authMethod == 'oauth2' &&
+                            widget.account.hasOauthTokens))
                     ? 'Adds *@domain to your Mailcow mailbox blacklist + local rule'
                     : 'Creates an automatic spam rule for the entire sender domain',
               ),

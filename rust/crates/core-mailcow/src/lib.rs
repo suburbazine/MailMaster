@@ -71,6 +71,9 @@ pub struct MailcowAlias {
     pub goto: String,
     pub active: bool,
     pub public_comment: Option<String>,
+    pub is_temp: bool,
+    pub validity: Option<i64>,
+    pub permanent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,19 +171,43 @@ pub async fn run_live_diagnostics(
     }
 }
 
-/// Authenticated Mailcow REST API v1 client (requires a Mailcow Read-Only or Read-Write API key).
+#[derive(Debug, Clone)]
+enum MailcowAuth {
+    /// Traditional Mailcow admin API key (`X-API-Key` against `/api/v1/...`).
+    ApiKey(String),
+    /// Per-mailbox OAuth2 Bearer token (`Authorization: Bearer` against `/mailmaster-user-api/v1/...`).
+    OAuthBearer(String),
+}
+
+/// Authenticated Mailcow REST API client supporting both:
+/// - Zero-key per-mailbox OAuth2 Bearer auth (`/mailmaster-user-api/v1/...`), and
+/// - Optional Mailcow admin `X-API-Key` auth (`/api/v1/...`).
 pub struct MailcowApiClient {
     base_url: String,
-    api_key: String,
+    auth: MailcowAuth,
     http: reqwest::Client,
 }
 
 impl MailcowApiClient {
     pub fn new(base_url: &str, api_key: &str) -> Result<Self, MailcowError> {
-        tls::ensure_crypto_provider();
         if api_key.trim().is_empty() {
             return Err(MailcowError::MissingApiKey);
         }
+        Self::with_auth(base_url, MailcowAuth::ApiKey(api_key.trim().to_owned()))
+    }
+
+    pub fn new_oauth(base_url: &str, access_token: &str) -> Result<Self, MailcowError> {
+        if access_token.trim().is_empty() {
+            return Err(MailcowError::MissingApiKey);
+        }
+        Self::with_auth(
+            base_url,
+            MailcowAuth::OAuthBearer(access_token.trim().to_owned()),
+        )
+    }
+
+    fn with_auth(base_url: &str, auth: MailcowAuth) -> Result<Self, MailcowError> {
+        tls::ensure_crypto_provider();
         let clean = base_url.trim().trim_end_matches('/').to_owned();
         if !clean.starts_with("https://") {
             return Err(MailcowError::InvalidUrl(
@@ -189,22 +216,38 @@ impl MailcowApiClient {
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .user_agent("MailMaster/0.1 (com.xtremission.mailmaster)")
+            .user_agent("MailMaster/0.2 (com.xtremission.mailmaster)")
             .build()?;
         Ok(Self {
             base_url: clean,
-            api_key: api_key.trim().to_owned(),
+            auth,
             http,
         })
     }
 
+    pub fn is_oauth_user_scoped(&self) -> bool {
+        matches!(self.auth, MailcowAuth::OAuthBearer(_))
+    }
+
+    fn endpoint_url(&self, path: &str) -> String {
+        let prefix = match self.auth {
+            MailcowAuth::ApiKey(_) => "api/v1",
+            MailcowAuth::OAuthBearer(_) => "mailmaster-user-api/v1",
+        };
+        format!("{}/{prefix}/{}", self.base_url, path.trim_start_matches('/'))
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.auth {
+            MailcowAuth::ApiKey(k) => req.header("X-API-Key", k),
+            MailcowAuth::OAuthBearer(tok) => req.bearer_auth(tok),
+        }
+    }
+
     async fn get_json(&self, path: &str) -> Result<serde_json::Value, MailcowError> {
-        let url = format!("{}/api/v1/{}", self.base_url, path.trim_start_matches('/'));
+        let url = self.endpoint_url(path);
         let resp = self
-            .http
-            .get(&url)
-            .header("X-API-Key", &self.api_key)
-            .header("Accept", "application/json")
+            .apply_auth(self.http.get(&url).header("Accept", "application/json"))
             .send()
             .await?;
         let status = resp.status().as_u16();
@@ -223,11 +266,9 @@ impl MailcowApiClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, MailcowError> {
-        let url = format!("{}/api/v1/{}", self.base_url, path.trim_start_matches('/'));
+        let url = self.endpoint_url(path);
         let resp = self
-            .http
-            .post(&url)
-            .header("X-API-Key", &self.api_key)
+            .apply_auth(self.http.post(&url).header("Accept", "application/json"))
             .json(body)
             .send()
             .await?;
@@ -273,19 +314,25 @@ impl MailcowApiClient {
         Ok(out)
     }
 
-    /// Release or delete quarantined messages by Mailcow quarantine ID.
+    /// Release, whitelist, or delete quarantined messages by Mailcow quarantine ID.
     pub async fn quarantine_action(&self, ids: &[String], action: &str) -> Result<String, MailcowError> {
-        let path = match action {
-            "deliver" | "release" => "edit/qitem",
-            "delete" => "delete/qitem",
-            _ => "edit/qitem",
+        let norm = action.trim().to_ascii_lowercase();
+        let path = if norm == "delete" {
+            "delete/qitem"
+        } else {
+            "edit/qitem"
+        };
+        let mailcow_action = match norm.as_str() {
+            "whitelist" => "whitelist",
+            "learnspam" => "learnspam",
+            _ => "deliver",
         };
         let payload = if path == "delete/qitem" {
             serde_json::json!(ids)
         } else {
             serde_json::json!({
                 "items": ids,
-                "attr": { "action": "deliver" }
+                "attr": { "action": mailcow_action }
             })
         };
         let res = self.post_json(path, &payload).await?;
@@ -320,7 +367,7 @@ impl MailcowApiClient {
         Ok(out)
     }
 
-    /// List aliases configured on the Mailcow server.
+    /// List aliases & disposable `spamalias` addresses configured for the account/server.
     pub async fn list_aliases(&self) -> Result<Vec<MailcowAlias>, MailcowError> {
         let val = self.get_json("get/alias/all").await?;
         let Some(arr) = val.as_array() else {
@@ -328,6 +375,14 @@ impl MailcowApiClient {
         };
         let mut out = Vec::new();
         for item in arr {
+            let is_temp = item
+                .get("is_temp")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let permanent = item
+                .get("permanent")
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                .unwrap_or(!is_temp);
             out.push(MailcowAlias {
                 id: item.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
                 address: item.get("address").and_then(|v| v.as_str()).unwrap_or("").into(),
@@ -337,6 +392,9 @@ impl MailcowApiClient {
                     .get("public_comment")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_owned()),
+                is_temp,
+                validity: item.get("validity").and_then(|v| v.as_i64()),
+                permanent,
             });
         }
         Ok(out)
@@ -372,6 +430,33 @@ impl MailcowApiClient {
             "validity": validity_hours,
         });
         let res = self.post_json("add/time_limited_alias", &payload).await?;
+        Ok(res.to_string())
+    }
+
+    /// Extend a disposable `spamalias` validity window or mark it permanent.
+    pub async fn extend_temp_alias(
+        &self,
+        address: &str,
+        validity_hours: u32,
+        permanent: bool,
+    ) -> Result<String, MailcowError> {
+        let attr = if permanent {
+            serde_json::json!({ "permanent": true })
+        } else {
+            serde_json::json!({ "validity": validity_hours.clamp(1, 87600) })
+        };
+        let payload = serde_json::json!({
+            "items": [address.trim()],
+            "attr": attr,
+        });
+        let res = self.post_json("edit/time_limited_alias", &payload).await?;
+        Ok(res.to_string())
+    }
+
+    /// Delete a disposable `spamalias` address owned by the authenticated mailbox.
+    pub async fn delete_temp_alias(&self, address: &str) -> Result<String, MailcowError> {
+        let payload = serde_json::json!([address.trim()]);
+        let res = self.post_json("delete/time_limited_alias", &payload).await?;
         Ok(res.to_string())
     }
 
@@ -447,6 +532,21 @@ mod tests {
         assert_eq!(
             cfg.caldav_url,
             "https://mail.xtremission.com/SOGo/dav/user@example.com/Calendar/"
+        );
+
+        let api_client = MailcowApiClient::new("https://mail.example.com/", "key-123").unwrap();
+        assert!(!api_client.is_oauth_user_scoped());
+        assert_eq!(
+            api_client.endpoint_url("get/quarantine/all"),
+            "https://mail.example.com/api/v1/get/quarantine/all"
+        );
+
+        let oauth_client =
+            MailcowApiClient::new_oauth("https://mail.example.com/", "tok-123").unwrap();
+        assert!(oauth_client.is_oauth_user_scoped());
+        assert_eq!(
+            oauth_client.endpoint_url("get/quarantine/all"),
+            "https://mail.example.com/mailmaster-user-api/v1/get/quarantine/all"
         );
     }
 

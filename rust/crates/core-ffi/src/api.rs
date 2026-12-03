@@ -2749,7 +2749,7 @@ pub async fn report_messages_as_spam_with_options(
             }
         }
 
-        let mailcow_client = build_mailcow_client(&account_id).ok();
+        let mailcow_client = build_mailcow_client(&account_id).await.ok();
         let own_domain = acc.email.split_once('@').map(|(_, d)| d.to_owned());
         let mut server_blocked = 0u32;
         let mut rule_blocked = 0u32;
@@ -2959,7 +2959,7 @@ pub async fn mark_messages_as_not_spam(
     )];
 
     if whitelist_sender && !senders.is_empty() {
-        let mailcow_client = build_mailcow_client(&account_id).ok();
+        let mailcow_client = build_mailcow_client(&account_id).await.ok();
         let mut wl_count = 0u32;
         for sender in &senders {
             let _ = store.add_trusted_contact(sender, None, "manual");
@@ -3484,29 +3484,30 @@ pub async fn send_email_message(
     Ok(send_res)
 }
 
-/// List Mailcow Quarantine items (JSON array) using the account's sealed Mailcow API key.
+/// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)
+/// or an optional sealed Mailcow admin API key.
 pub async fn mailcow_list_quarantine_json(account_id: String) -> Result<String, String> {
-    let client = build_mailcow_client(&account_id)?;
+    let client = build_mailcow_client(&account_id).await?;
     let items = client.list_quarantine().await.map_err(|e| e.to_string())?;
     serde_json::to_string(&items).map_err(|e| e.to_string())
 }
 
-/// Release or delete quarantined Mailcow items.
+/// Release, whitelist, or delete quarantined Mailcow items.
 pub async fn mailcow_quarantine_action(
     account_id: String,
     ids: Vec<String>,
     action: String,
 ) -> Result<String, String> {
-    let client = build_mailcow_client(&account_id)?;
+    let client = build_mailcow_client(&account_id).await?;
     client
         .quarantine_action(&ids, &action)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Fetch Mailcow Rspamd history logs (JSON array).
+/// Fetch Mailcow Rspamd history logs (JSON array) — strictly per-mailbox scoped under OAuth2 Bearer auth.
 pub async fn mailcow_rspamd_history_json(account_id: String, count: u32) -> Result<String, String> {
-    let client = build_mailcow_client(&account_id)?;
+    let client = build_mailcow_client(&account_id).await?;
     let logs = client
         .get_rspamd_history(count as usize)
         .await
@@ -3514,14 +3515,14 @@ pub async fn mailcow_rspamd_history_json(account_id: String, count: u32) -> Resu
     serde_json::to_string(&logs).map_err(|e| e.to_string())
 }
 
-/// List Mailcow aliases (JSON array).
+/// List Mailcow burner `spamalias` and permanent aliases (JSON array).
 pub async fn mailcow_list_aliases_json(account_id: String) -> Result<String, String> {
-    let client = build_mailcow_client(&account_id)?;
+    let client = build_mailcow_client(&account_id).await?;
     let aliases = client.list_aliases().await.map_err(|e| e.to_string())?;
     serde_json::to_string(&aliases).map_err(|e| e.to_string())
 }
 
-/// Create a temporary Mailcow `spamalias` address.
+/// Create a temporary Mailcow `spamalias` address for the authenticated mailbox.
 pub async fn mailcow_create_temp_alias(
     account_id: String,
     domain: String,
@@ -3534,14 +3535,42 @@ pub async fn mailcow_create_temp_alias(
         .into_iter()
         .find(|a| a.id == account_id)
         .ok_or_else(|| "Account not found".to_owned())?;
-    let client = build_mailcow_client(&account_id)?;
+    let client = build_mailcow_client(&account_id).await?;
     client
         .create_temp_alias(&acc.email, &domain, validity_hours)
         .await
         .map_err(|e| e.to_string())
 }
 
-fn build_mailcow_client(account_id: &str) -> Result<MailcowApiClient, String> {
+/// Extend, make permanent, or delete a disposable Mailcow `spamalias` address.
+pub async fn mailcow_manage_temp_alias(
+    account_id: String,
+    address: String,
+    action: String,
+    validity_hours: u32,
+) -> Result<String, String> {
+    let client = build_mailcow_client(&account_id).await?;
+    match action.trim().to_ascii_lowercase().as_str() {
+        "delete" => client
+            .delete_temp_alias(&address)
+            .await
+            .map_err(|e| e.to_string()),
+        "permanent" => client
+            .extend_temp_alias(&address, validity_hours.max(24), true)
+            .await
+            .map_err(|e| e.to_string()),
+        _ => client
+            .extend_temp_alias(&address, validity_hours.clamp(1, 87600), false)
+            .await
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Build an authenticated `MailcowApiClient`:
+/// 1. Uses an explicitly configured sealed `X-API-Key` if present (admin/domain-wide scope).
+/// 2. Otherwise automatically authenticates OAuth2 Mailcow accounts via fresh OAuth2 Bearer token
+///    against the upgrade-safe per-mailbox `/mailmaster-user-api/v1/` bridge (zero API keys!).
+async fn build_mailcow_client(account_id: &str) -> Result<MailcowApiClient, String> {
     let store = get_store()?;
     let acc = store
         .list_accounts()
@@ -3551,12 +3580,37 @@ fn build_mailcow_client(account_id: &str) -> Result<MailcowApiClient, String> {
         .ok_or_else(|| "Account not found".to_owned())?;
     let base_url = acc
         .mailcow_base_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| {
+            if acc.account_kind == "mailcow" && !acc.imap_host.trim().is_empty() {
+                Some(format!("https://{}", acc.imap_host.trim()))
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| "This account is not configured with a Mailcow Base URL".to_owned())?;
-    let api_key = store
+
+    if let Some(api_key) = store
         .get_mailcow_api_key(account_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "No Mailcow API key saved for this account (add a scoped API key in Account Settings)".to_owned())?;
-    MailcowApiClient::new(&base_url, &api_key).map_err(|e| e.to_string())
+        .filter(|k| !k.trim().is_empty())
+    {
+        return MailcowApiClient::new(&base_url, &api_key).map_err(|e| e.to_string());
+    }
+
+    if acc.auth_method == "oauth2" && acc.has_oauth_tokens {
+        let (imap_auth, _) = resolve_imap_and_smtp_auth(&store, &acc).await?;
+        if let ImapAuth::OAuth2 { access_token, .. } = imap_auth {
+            return MailcowApiClient::new_oauth(&base_url, &access_token)
+                .map_err(|e| e.to_string());
+        }
+    }
+
+    Err(
+        "Sign in via Mailcow OAuth2 (zero-key per-mailbox access) or add an optional Mailcow API key in Account Settings."
+            .to_owned(),
+    )
 }
 
 

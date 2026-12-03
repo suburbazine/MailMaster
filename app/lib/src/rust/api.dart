@@ -526,13 +526,14 @@ Future<String> sendEmailMessage({
   bodyHtml: bodyHtml,
 );
 
-/// List Mailcow Quarantine items (JSON array) using the account's sealed Mailcow API key.
+/// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)
+/// or an optional sealed Mailcow admin API key.
 Future<String> mailcowListQuarantineJson({required String accountId}) =>
     MailMasterBridge.instance.api.crateApiMailcowListQuarantineJson(
       accountId: accountId,
     );
 
-/// Release or delete quarantined Mailcow items.
+/// Release, whitelist, or delete quarantined Mailcow items.
 Future<String> mailcowQuarantineAction({
   required String accountId,
   required List<String> ids,
@@ -543,7 +544,7 @@ Future<String> mailcowQuarantineAction({
   action: action,
 );
 
-/// Fetch Mailcow Rspamd history logs (JSON array).
+/// Fetch Mailcow Rspamd history logs (JSON array) — strictly per-mailbox scoped under OAuth2 Bearer auth.
 Future<String> mailcowRspamdHistoryJson({
   required String accountId,
   required int count,
@@ -552,13 +553,13 @@ Future<String> mailcowRspamdHistoryJson({
   count: count,
 );
 
-/// List Mailcow aliases (JSON array).
+/// List Mailcow burner `spamalias` and permanent aliases (JSON array).
 Future<String> mailcowListAliasesJson({required String accountId}) =>
     MailMasterBridge.instance.api.crateApiMailcowListAliasesJson(
       accountId: accountId,
     );
 
-/// Create a temporary Mailcow `spamalias` address.
+/// Create a temporary Mailcow `spamalias` address for the authenticated mailbox.
 Future<String> mailcowCreateTempAlias({
   required String accountId,
   required String domain,
@@ -566,6 +567,19 @@ Future<String> mailcowCreateTempAlias({
 }) => MailMasterBridge.instance.api.crateApiMailcowCreateTempAlias(
   accountId: accountId,
   domain: domain,
+  validityHours: validityHours,
+);
+
+/// Extend, make permanent, or delete a disposable Mailcow `spamalias` address.
+Future<String> mailcowManageTempAlias({
+  required String accountId,
+  required String address,
+  required String action,
+  required int validityHours,
+}) => MailMasterBridge.instance.api.crateApiMailcowManageTempAlias(
+  accountId: accountId,
+  address: address,
+  action: action,
   validityHours: validityHours,
 );
 

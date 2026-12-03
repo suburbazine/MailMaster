@@ -2,6 +2,24 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.3] - 2026-12-02
+
+### Added
+- **Appearance & Layout Settings Pane (`SettingsView` + encrypted SQLCipher persistence):**
+  - Choose from 4 live themes (**Midnight Slate**, **OLED True Black**, **Nordic Dusk**, **Daylight Clean** light mode) and 6 accent colors with an interactive live preview card.
+  - Platform-calibrated typography defaults (`15.5px` list subject / `20px` reader subject on desktop, `19px` / `24px` on mobile) with live sliders for List Subject, Reader Subject, and Email Body text sizes plus 1-click presets.
+  - Controls for row density (`Compact` / `Comfortable` / `Spacious`), subject & preview snippet line counts, inline security badge visibility, desktop reading pane position (`Right Split` / `Bottom Split` / `Full-Width List`), and sidebar/list pane widths.
+- **Full-Account Live Threat Scanner (`ThreatScannerView`, replacing the static demo Threat Lab):**
+  - Audits every message across all selected IMAP folders (re-analyzing cached encrypted `.eml` blobs locally first, then streaming all remaining messages on the server over a single reused TLS 1.3 connection without bloating local storage with safe historical mail).
+  - Supports **Smart Hybrid** mode (fast header audit of every message + automatic deep body/link/attachment inspection on flagged hits) and **Deep Full-Body** mode (`<= 12 MiB` bounded), with live progress, Stop Scan, severity filters (`Critical` / `High` / `Medium`), and single or bulk **Inspect**, **Report Spam**, and **Delete** actions.
+- **Zero-Key Per-Mailbox OAuth2 Mailcow Security Center (`core-mailcow` + `MailcowToolsView`):**
+  - OAuth2-authenticated Mailcow accounts automatically authenticate via refreshable Bearer tokens against the per-mailbox `/mailmaster-user-api/v1/` bridge (never issuing or storing global admin API keys).
+  - Auto-loads each user's own **Quarantine** (Release / Whitelist / Delete), per-user filtered **Rspamd Evaluation History**, **Disposable Burner Spam Aliases** (1h / 24h / 7d / 30d create, copy, +24h extend, keep permanent, delete), and **Mailbox Blacklist/Whitelist Policies** straight from MailMaster.
+
+### Fixed
+- **Sent Mail Archiving on Mailcow & Standard IMAP Servers:** Automatically saves a `\Seen` copy of every outgoing email and calendar RSVP reply to the server's RFC 6154 `\Sent` folder via client-side IMAP `APPEND` (restoring `Bcc:` privately in the archived copy while auto-skipping Gmail and Microsoft 365 to prevent duplicates).
+- **Windows Title Bar Encoding:** Fixed UTF-16 em-dash mojibake (`â€”`) in the native Win32 window title bar (`L"MailMaster \u2014 Secure Email Client"`).
+
 ## [0.2.2] - 2026-12-02
 
 *Collated signed release incorporating all changes since `v0.1.6` (`v0.2.0` Encrypted Calendar/Contacts/Memory List, `v0.2.1` Provider Spam/Ham Feedback & Mailcow Blocklists, and the `v0.2.2` fixes below).*
