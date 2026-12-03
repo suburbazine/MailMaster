@@ -3566,6 +3566,130 @@ pub async fn mailcow_manage_temp_alias(
     }
 }
 
+/// Fetch per-account Rspamd spam score profile (thresholds, server defaults, quarantine category & digest).
+pub async fn mailcow_get_rspamd_profile_json(account_id: String) -> Result<String, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+    let client = build_mailcow_client(&account_id).await?;
+    let profile = client
+        .get_rspamd_profile(&acc.email)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string(&profile).map_err(|e| e.to_string())
+}
+
+/// Save per-account Rspamd spam thresholds (`low_score` = Mark Spam/Junk, `high_score` = Reject/Quarantine)
+/// or reset back to server defaults (`use_default = true`).
+pub async fn mailcow_set_rspamd_score(
+    account_id: String,
+    use_default: bool,
+    low_score: f64,
+    high_score: f64,
+) -> Result<String, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+    let client = build_mailcow_client(&account_id).await?;
+    client
+        .set_rspamd_score(&acc.email, use_default, low_score, high_score)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Update per-account Quarantine capture category (`reject` / `add_header` / `all`)
+/// and/or Quarantine digest notification frequency (`never` / `hourly` / `daily` / `weekly`).
+pub async fn mailcow_set_quarantine_settings(
+    account_id: String,
+    category: Option<String>,
+    notification: Option<String>,
+) -> Result<String, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+    let client = build_mailcow_client(&account_id).await?;
+    let mut results = Vec::new();
+    if let Some(cat) = category.filter(|s| !s.trim().is_empty()) {
+        results.push(
+            client
+                .set_quarantine_category(&acc.email, &cat)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(notif) = notification.filter(|s| !s.trim().is_empty()) {
+        results.push(
+            client
+                .set_quarantine_notification(&acc.email, &notif)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(results.join("\n"))
+}
+
+/// List per-account (and inherited domain) Mailcow Rspamd whitelist and blacklist rules (JSON array).
+pub async fn mailcow_list_mailbox_policies_json(account_id: String) -> Result<String, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+    let client = build_mailcow_client(&account_id).await?;
+    let entries = client
+        .list_mailbox_policies(&acc.email)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string(&entries).map_err(|e| e.to_string())
+}
+
+/// Add a sender (`user@example.com`) or domain wildcard (`*@example.com`) to this account's
+/// Mailcow Rspamd whitelist (`is_blacklist = false`) or blacklist (`is_blacklist = true`).
+pub async fn mailcow_add_mailbox_policy(
+    account_id: String,
+    is_blacklist: bool,
+    pattern: String,
+) -> Result<String, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+    let client = build_mailcow_client(&account_id).await?;
+    client
+        .add_mailbox_policy(&acc.email, is_blacklist, &pattern)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a user-owned Mailcow Rspamd whitelist/blacklist rule by its `prefid`.
+pub async fn mailcow_delete_mailbox_policy(
+    account_id: String,
+    prefid: i64,
+) -> Result<String, String> {
+    let client = build_mailcow_client(&account_id).await?;
+    client
+        .delete_mailbox_policy(prefid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Build an authenticated `MailcowApiClient`:
 /// 1. Uses an explicitly configured sealed `X-API-Key` if present (admin/domain-wide scope).
 /// 2. Otherwise automatically authenticates OAuth2 Mailcow accounts via fresh OAuth2 Bearer token

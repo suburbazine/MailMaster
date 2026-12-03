@@ -36,7 +36,8 @@ class _HomeShellState extends State<HomeShell> {
   List<rust_api.MessageSummaryDto> _messages = [];
   String? _selectedMessageId;
 
-  int _navIndex = 0; // 0 = Mail, 1 = Calendar, 2 = Contacts, 3 = Rules & Organize, 4 = Mailcow Security Center
+  int _navIndex = 0; // 0 = Mail, 1 = Calendar, 2 = Contacts, 3 = Rules & Organize, 4 = Mailcow Security Center, 5 = Threat Scanner, 6 = Settings
+  bool _navMenuExpanded = false; // Collapsed by default into hamburger menu so Accounts & Folders stay visible
   int _syncWindowDays = 90; // Default 3 months (0 = Entire Mailbox)
   _InboxFilter _activeFilter = _InboxFilter.all;
   bool _selectionMode = false;
@@ -193,7 +194,12 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  Future<void> _selectAccount(rust_api.AccountDto acc, {String folder = 'INBOX', bool autoSync = true}) async {
+  Future<void> _selectAccount(
+    rust_api.AccountDto acc, {
+    String folder = 'INBOX',
+    bool autoSync = true,
+    bool switchToMail = true,
+  }) async {
     await _syncSub?.cancel();
     await _searchSub?.cancel();
     _searchCtrl.clear();
@@ -214,7 +220,9 @@ class _HomeShellState extends State<HomeShell> {
       _activeSearchQuery = '';
       _syncStatusText = null;
       _searchStatusText = null;
-      _navIndex = 0;
+      if (switchToMail) {
+        _navIndex = 0;
+      }
     });
     if (autoSync && (acc.hasOauthTokens || acc.imapHost != 'mail.example.com')) {
       _streamSyncActiveFolder();
@@ -903,6 +911,17 @@ class _HomeShellState extends State<HomeShell> {
         elevation: 0,
         scrolledUnderElevation: 0,
         backgroundColor: palette.surface,
+        leading: isWide
+            ? IconButton(
+                key: const Key('desktop_burger_menu_button'),
+                tooltip: _navMenuExpanded ? 'Collapse Navigation Menu' : 'Navigation Menu',
+                onPressed: () => setState(() => _navMenuExpanded = !_navMenuExpanded),
+                icon: Icon(
+                  _navMenuExpanded ? Icons.menu_open_rounded : Icons.menu_rounded,
+                  color: _navMenuExpanded ? palette.accent : null,
+                ),
+              )
+            : null,
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
           child: Divider(height: 1, color: palette.border),
@@ -1053,155 +1072,232 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  static const List<(int, IconData, String)> _navDestinations = [
+    (0, Icons.inbox_rounded, 'Protected Mail'),
+    (1, Icons.calendar_month_rounded, 'Calendar (CalDAV)'),
+    (2, Icons.contacts_rounded, 'Contacts & Memory List'),
+    (3, Icons.rule_folder_outlined, 'Filter Rules & Organize'),
+    (4, Icons.dns_rounded, 'Mailcow Security'),
+    (5, Icons.radar_rounded, 'Threat Scanner'),
+    (6, Icons.tune_rounded, 'Settings'),
+  ];
+
+  (int, IconData, String) get _activeNavDestination {
+    for (final dest in _navDestinations) {
+      if (dest.$1 == _navIndex) return dest;
+    }
+    return _navDestinations.first;
+  }
+
   Widget _buildSidebarContents({required bool closeDrawer, required MailMasterPalette palette}) {
+    final activeDest = _activeNavDestination;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ListTile(
-          selected: _navIndex == 0,
-          leading: const Icon(Icons.inbox_rounded),
-          title: const Text('Protected Mail'),
-          onTap: () {
-            setState(() => _navIndex = 0);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 1,
-          leading: const Icon(Icons.calendar_month_rounded),
-          title: const Text('Calendar (CalDAV)'),
-          onTap: () {
-            setState(() => _navIndex = 1);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 2,
-          leading: const Icon(Icons.contacts_rounded),
-          title: const Text('Contacts & Memory List'),
-          onTap: () {
-            setState(() => _navIndex = 2);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 3,
-          leading: const Icon(Icons.rule_folder_outlined),
-          title: const Text('Filter Rules & Organize'),
-          onTap: () {
-            setState(() => _navIndex = 3);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 4,
-          leading: const Icon(Icons.dns_rounded),
-          title: const Text('Mailcow Security'),
-          onTap: () {
-            setState(() => _navIndex = 4);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 5,
-          leading: const Icon(Icons.radar_rounded),
-          title: const Text('Threat Scanner'),
-          onTap: () {
-            setState(() => _navIndex = 5);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        ListTile(
-          selected: _navIndex == 6,
-          leading: const Icon(Icons.tune_rounded),
-          title: const Text('Settings'),
-          onTap: () {
-            setState(() => _navIndex = 6);
-            if (closeDrawer) Navigator.of(context).pop();
-          },
-        ),
-        const Divider(),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-          child: Text('ACCOUNTS', style: TextStyle(fontSize: 11, color: palette.textMuted)),
-        ),
-        ..._accounts.map(
-          (a) => ListTile(
-            dense: true,
-            selected: _activeAccount?.id == a.id,
-            leading: Icon(
-              a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
-              size: 18,
-              color: palette.accent,
-            ),
-            title: Text(a.email, overflow: TextOverflow.ellipsis),
-            subtitle: Text(
-              '${a.imapHost} • ${a.authMethod == 'oauth2' ? 'OAuth2' : 'IMAP'}',
-              style: const TextStyle(fontSize: 11),
-            ),
-            onTap: () async {
-              if (closeDrawer) Navigator.of(context).pop();
-              await _selectAccount(a, folder: 'INBOX', autoSync: true);
-            },
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: OutlinedButton.icon(
-            onPressed: () {
-              if (closeDrawer) Navigator.of(context).pop();
-              _openAddAccount();
-            },
-            icon: const Icon(Icons.add, size: 17),
-            label: const Text('Add Account'),
-          ),
-        ),
-        if (_folders.isNotEmpty) ...[
-          const Divider(),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-            child: Row(
-              children: [
-                Text('FOLDERS', style: TextStyle(fontSize: 11, color: palette.textMuted)),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Create New IMAP Folder',
-                  iconSize: 17,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () {
-                    if (closeDrawer) Navigator.of(context).pop();
-                    _promptCreateFolder();
-                  },
-                  icon: Icon(Icons.create_new_folder_outlined, color: palette.accent),
-                ),
-              ],
+        // Compact collapsible burger navigation header so Accounts & Folders stay immediately visible.
+        Material(
+          color: _navMenuExpanded
+              ? palette.accent.withValues(alpha: 0.12)
+              : palette.surfaceElevated.withValues(alpha: 0.55),
+          child: InkWell(
+            key: const Key('sidebar_nav_toggle'),
+            onTap: () => setState(() => _navMenuExpanded = !_navMenuExpanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: [
+                  Icon(
+                    _navMenuExpanded ? Icons.menu_open_rounded : Icons.menu_rounded,
+                    size: 19,
+                    color: palette.accent,
+                  ),
+                  const SizedBox(width: 10),
+                  Icon(activeDest.$2, size: 17, color: palette.textSecondary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      activeDest.$3,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    _navMenuExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 18,
+                    color: palette.textMuted,
+                  ),
+                ],
+              ),
             ),
           ),
-          Expanded(
-            child: ListView(
-              children: _folders.map((f) {
-                final selected = f.imapName == _activeFolderImapName && _navIndex == 0;
+        ),
+        AnimatedCrossFade(
+          duration: const Duration(milliseconds: 160),
+          crossFadeState: _navMenuExpanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+          firstChild: const SizedBox.shrink(),
+          secondChild: Container(
+            decoration: BoxDecoration(
+              color: palette.surfaceElevated.withValues(alpha: 0.4),
+              border: Border(bottom: BorderSide(color: palette.border)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: _navDestinations.map((dest) {
+                final (idx, icon, label) = dest;
                 return ListTile(
                   dense: true,
-                  selected: selected,
-                  leading: Icon(_folderIcon(f.role), size: 18),
-                  title: Text(f.displayName, overflow: TextOverflow.ellipsis),
-                  onTap: () async {
+                  visualDensity: VisualDensity.compact,
+                  selected: _navIndex == idx,
+                  leading: Icon(icon, size: 18),
+                  title: Text(label, style: const TextStyle(fontSize: 13)),
+                  onTap: () {
+                    setState(() {
+                      _navIndex = idx;
+                      _navMenuExpanded = false;
+                    });
                     if (closeDrawer) Navigator.of(context).pop();
-                    if (_activeAccount != null) {
-                      await _selectAccount(_activeAccount!, folder: f.imapName, autoSync: true);
-                    }
                   },
                 );
               }).toList(),
             ),
           ),
-        ] else
-          const Spacer(),
+        ),
+        const Divider(height: 1),
+        // Unified scrollable Accounts + Folders section so neither ever gets clipped or squeezed off-screen.
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.only(top: 4, bottom: 12),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 8, 2),
+                child: Row(
+                  children: [
+                    Text(
+                      'ACCOUNTS',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.4,
+                        color: palette.textMuted,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: 'Add Account',
+                      iconSize: 17,
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        if (closeDrawer) Navigator.of(context).pop();
+                        _openAddAccount();
+                      },
+                      icon: Icon(Icons.add_circle_outline_rounded, color: palette.accent),
+                    ),
+                  ],
+                ),
+              ),
+              if (_accounts.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      if (closeDrawer) Navigator.of(context).pop();
+                      _openAddAccount();
+                    },
+                    icon: const Icon(Icons.add, size: 17),
+                    label: const Text('Add Account'),
+                  ),
+                )
+              else
+                ..._accounts.map(
+                  (a) => ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    selected: _activeAccount?.id == a.id,
+                    leading: Icon(
+                      a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
+                      size: 18,
+                      color: palette.accent,
+                    ),
+                    title: Text(a.email, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                    subtitle: Text(
+                      '${a.imapHost} • ${a.authMethod == 'oauth2' ? 'OAuth2' : 'IMAP'}',
+                      style: const TextStyle(fontSize: 11),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () async {
+                      if (closeDrawer) Navigator.of(context).pop();
+                      await _selectAccount(
+                        a,
+                        folder: 'INBOX',
+                        autoSync: true,
+                        switchToMail: _navIndex == 0 || _navIndex == 6,
+                      );
+                    },
+                  ),
+                ),
+              if (_folders.isNotEmpty) ...[
+                const Divider(height: 12),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 8, 2),
+                  child: Row(
+                    children: [
+                      Text(
+                        'FOLDERS',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: 'Create New IMAP Folder',
+                        iconSize: 17,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          if (closeDrawer) Navigator.of(context).pop();
+                          _promptCreateFolder();
+                        },
+                        icon: Icon(Icons.create_new_folder_outlined, color: palette.accent),
+                      ),
+                    ],
+                  ),
+                ),
+                ..._folders.map((f) {
+                  final selected = f.imapName == _activeFolderImapName && _navIndex == 0;
+                  return ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    selected: selected,
+                    leading: Icon(_folderIcon(f.role), size: 18),
+                    title: Text(f.displayName, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                    onTap: () async {
+                      if (closeDrawer) Navigator.of(context).pop();
+                      if (_activeAccount != null) {
+                        await _selectAccount(
+                          _activeAccount!,
+                          folder: f.imapName,
+                          autoSync: true,
+                          switchToMail: true,
+                        );
+                      }
+                    },
+                  );
+                }),
+              ],
+            ],
+          ),
+        ),
         if (_health != null) ...[
           const Divider(height: 1),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Text(
               'MailMaster v${_health!.engineVersion} • SQLCipher 4',
               style: TextStyle(

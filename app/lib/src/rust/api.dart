@@ -583,6 +583,65 @@ Future<String> mailcowManageTempAlias({
   validityHours: validityHours,
 );
 
+/// Fetch per-account Rspamd spam score profile (thresholds, server defaults, quarantine category & digest).
+Future<String> mailcowGetRspamdProfileJson({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiMailcowGetRspamdProfileJson(
+      accountId: accountId,
+    );
+
+/// Save per-account Rspamd spam thresholds (`low_score` = Mark Spam/Junk, `high_score` = Reject/Quarantine)
+/// or reset back to server defaults (`use_default = true`).
+Future<String> mailcowSetRspamdScore({
+  required String accountId,
+  required bool useDefault,
+  required double lowScore,
+  required double highScore,
+}) => MailMasterBridge.instance.api.crateApiMailcowSetRspamdScore(
+  accountId: accountId,
+  useDefault: useDefault,
+  lowScore: lowScore,
+  highScore: highScore,
+);
+
+/// Update per-account Quarantine capture category (`reject` / `add_header` / `all`)
+/// and/or Quarantine digest notification frequency (`never` / `hourly` / `daily` / `weekly`).
+Future<String> mailcowSetQuarantineSettings({
+  required String accountId,
+  String? category,
+  String? notification,
+}) => MailMasterBridge.instance.api.crateApiMailcowSetQuarantineSettings(
+  accountId: accountId,
+  category: category,
+  notification: notification,
+);
+
+/// List per-account (and inherited domain) Mailcow Rspamd whitelist and blacklist rules (JSON array).
+Future<String> mailcowListMailboxPoliciesJson({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiMailcowListMailboxPoliciesJson(
+      accountId: accountId,
+    );
+
+/// Add a sender (`user@example.com`) or domain wildcard (`*@example.com`) to this account's
+/// Mailcow Rspamd whitelist (`is_blacklist = false`) or blacklist (`is_blacklist = true`).
+Future<String> mailcowAddMailboxPolicy({
+  required String accountId,
+  required bool isBlacklist,
+  required String pattern,
+}) => MailMasterBridge.instance.api.crateApiMailcowAddMailboxPolicy(
+  accountId: accountId,
+  isBlacklist: isBlacklist,
+  pattern: pattern,
+);
+
+/// Delete a user-owned Mailcow Rspamd whitelist/blacklist rule by its `prefid`.
+Future<String> mailcowDeleteMailboxPolicy({
+  required String accountId,
+  required PlatformInt64 prefid,
+}) => MailMasterBridge.instance.api.crateApiMailcowDeleteMailboxPolicy(
+  accountId: accountId,
+  prefid: prefid,
+);
+
 /// Two-way CardDAV sync for Saved Contacts, Domain Directory, AND Outlook-style Remembered Contacts
 /// (`mailmaster-collected/`), using OAuth2 Bearer auth (zero App Passwords on OAuth-enabled SOGo)
 /// or Basic Auth fallback.

@@ -7,10 +7,12 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/theme.dart';
 import '../../src/rust/api.dart' as rust_api;
 import '../mail/spam_reporting_dialogs.dart';
+import 'rspamd_profile_card.dart';
 
 /// Dedicated Mailcow Operations & Security Dashboard:
 /// - Live Server Diagnostics (TLS 1.3 / IMAPS / SMTPS / ManageSieve) — zero pre-populated hostnames
 /// - Automatic per-mailbox OAuth2 Bearer access (zero API keys) OR optional admin API key fallback
+/// - Per-Account Rspamd Spam Profile (strictness presets, thresholds, quarantine capture/digest, allowlist/blocklist)
 /// - Quarantine Center (list, release, whitelist, delete)
 /// - Per-user Rspamd History (scores & symbols)
 /// - Disposable Burner (`spamalias`) Creator & Manager (copy, extend, make permanent, delete)
@@ -26,6 +28,8 @@ class MailcowToolsView extends StatefulWidget {
 class _MailcowToolsViewState extends State<MailcowToolsView> {
   final _probeHostCtrl = TextEditingController();
   Map<String, dynamic>? _liveDiag;
+  Map<String, dynamic>? _rspamdProfile;
+  List<Map<String, dynamic>> _policies = [];
   List<Map<String, dynamic>> _quarantine = [];
   List<Map<String, dynamic>> _rspamdLogs = [];
   List<Map<String, dynamic>> _aliases = [];
@@ -33,6 +37,7 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
   bool _loadingApi = false;
   bool _hasFetchedApi = false;
   bool _busyAlias = false;
+  bool _savingProfile = false;
   int _burnerValidityHours = 24;
   String? _apiStatus;
 
@@ -56,6 +61,8 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.account?.id != widget.account?.id) {
       setState(() {
+        _rspamdProfile = null;
+        _policies = [];
         _quarantine = [];
         _rspamdLogs = [];
         _aliases = [];
@@ -114,9 +121,25 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
       _apiStatus = null;
     });
     final errs = <String>[];
+    Map<String, dynamic>? nextProfile = _rspamdProfile;
+    List<Map<String, dynamic>> nextPol = _policies;
     List<Map<String, dynamic>> nextQ = _quarantine;
     List<Map<String, dynamic>> nextR = _rspamdLogs;
     List<Map<String, dynamic>> nextA = _aliases;
+
+    try {
+      final pRaw = await rust_api.mailcowGetRspamdProfileJson(accountId: acc.id);
+      nextProfile = jsonDecode(pRaw) as Map<String, dynamic>;
+    } catch (e) {
+      errs.add('Rspamd Profile: $e');
+    }
+
+    try {
+      final polRaw = await rust_api.mailcowListMailboxPoliciesJson(accountId: acc.id);
+      nextPol = (jsonDecode(polRaw) as List<dynamic>).cast<Map<String, dynamic>>();
+    } catch (e) {
+      errs.add('Policies: $e');
+    }
 
     try {
       final qRaw = await rust_api.mailcowListQuarantineJson(accountId: acc.id);
@@ -141,6 +164,8 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
 
     if (!mounted) return;
     setState(() {
+      _rspamdProfile = nextProfile;
+      _policies = nextPol;
       _quarantine = nextQ;
       _rspamdLogs = nextR;
       _aliases = nextA;
@@ -148,6 +173,137 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
       _loadingApi = false;
       _apiStatus = errs.isEmpty ? null : errs.join('\n');
     });
+  }
+
+  Future<void> _saveRspamdScore({
+    required bool useDefault,
+    required double lowScore,
+    required double highScore,
+  }) async {
+    final acc = widget.account;
+    if (acc == null || _savingProfile) return;
+    setState(() => _savingProfile = true);
+    try {
+      await rust_api.mailcowSetRspamdScore(
+        accountId: acc.id,
+        useDefault: useDefault,
+        lowScore: lowScore,
+        highScore: highScore,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            useDefault
+                ? 'Reset ${acc.email} to server default Rspamd thresholds'
+                : 'Saved Rspamd thresholds for ${acc.email} (Junk >= ${lowScore.toStringAsFixed(1)}, Reject >= ${highScore.toStringAsFixed(1)})',
+          ),
+        ),
+      );
+      await _refreshMailcowApi();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Failed updating Rspamd profile: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingProfile = false);
+    }
+  }
+
+  Future<void> _saveQuarantineSettings({String? category, String? notification}) async {
+    final acc = widget.account;
+    if (acc == null || _savingProfile) return;
+    setState(() => _savingProfile = true);
+    try {
+      await rust_api.mailcowSetQuarantineSettings(
+        accountId: acc.id,
+        category: category,
+        notification: notification,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            category != null
+                ? 'Updated Quarantine capture mode for ${acc.email}'
+                : 'Updated Quarantine digest frequency for ${acc.email}',
+          ),
+        ),
+      );
+      await _refreshMailcowApi();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Failed updating Quarantine setting: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingProfile = false);
+    }
+  }
+
+  Future<void> _addMailboxPolicy({required bool isBlacklist, required String pattern}) async {
+    final acc = widget.account;
+    if (acc == null || _savingProfile) return;
+    setState(() => _savingProfile = true);
+    try {
+      await rust_api.mailcowAddMailboxPolicy(
+        accountId: acc.id,
+        isBlacklist: isBlacklist,
+        pattern: pattern,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isBlacklist
+                ? 'Blocked $pattern for ${acc.email}'
+                : 'Allowed $pattern for ${acc.email}',
+          ),
+        ),
+      );
+      await _refreshMailcowApi();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Failed saving sender rule: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingProfile = false);
+    }
+  }
+
+  Future<void> _deleteMailboxPolicy(int prefid) async {
+    final acc = widget.account;
+    if (acc == null || _savingProfile) return;
+    setState(() => _savingProfile = true);
+    try {
+      await rust_api.mailcowDeleteMailboxPolicy(accountId: acc.id, prefid: prefid);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Removed sender policy rule')),
+      );
+      await _refreshMailcowApi();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Failed removing sender rule: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingProfile = false);
+    }
   }
 
   Future<void> _createBurnerAlias() async {
@@ -341,6 +497,20 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
           if (_liveDiag != null) ...[
             const SizedBox(height: 16),
             _buildLiveDiagCard(_liveDiag!, palette),
+          ],
+
+          if (apiReady && acc != null && _rspamdProfile != null) ...[
+            const SizedBox(height: 16),
+            RspamdProfileCard(
+              accountEmail: acc.email,
+              profile: _rspamdProfile!,
+              policies: _policies,
+              saving: _savingProfile || _loadingApi,
+              onSaveScore: _saveRspamdScore,
+              onSaveQuarantine: _saveQuarantineSettings,
+              onAddPolicy: _addMailboxPolicy,
+              onDeletePolicy: _deleteMailboxPolicy,
+            ),
           ],
 
           const SizedBox(height: 16),

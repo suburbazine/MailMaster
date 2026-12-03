@@ -87,6 +87,34 @@ pub struct RspamdLogEntry {
     pub symbols: Vec<String>,
 }
 
+/// Per-mailbox Rspamd spam strictness profile and quarantine preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RspamdUserProfile {
+    pub low_score: f64,
+    pub high_score: f64,
+    pub greylist_score: f64,
+    pub default_low_score: f64,
+    pub default_high_score: f64,
+    pub default_greylist_score: f64,
+    pub is_custom: bool,
+    pub quarantine_category: String,
+    pub quarantine_notification: String,
+    pub can_edit_spam_score: bool,
+    pub can_edit_policy: bool,
+    pub can_edit_quarantine_category: bool,
+    pub can_edit_quarantine_notification: bool,
+}
+
+/// Single mailbox (or domain-inherited) Rspamd whitelist/blacklist policy entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailboxPolicyEntry {
+    pub prefid: i64,
+    pub object: String,
+    pub value: String,
+    pub is_blacklist: bool,
+    pub is_domain_inherited: bool,
+}
+
 /// Derive all standard Mailcow endpoints from a single server hostname and user email.
 pub fn discover_mailcow_endpoints(hostname: &str, email: &str) -> MailcowDiscoveredConfig {
     let clean_host = hostname
@@ -495,6 +523,304 @@ impl MailcowApiClient {
         let res = self.post_json("add/domain-policy", &payload).await?;
         Ok(res.to_string())
     }
+
+    /// Fetch per-mailbox Rspamd spam thresholds (low / high / greylist), server defaults,
+    /// quarantine capture category, and quarantine digest frequency.
+    pub async fn get_rspamd_profile(
+        &self,
+        mailbox: &str,
+    ) -> Result<RspamdUserProfile, MailcowError> {
+        let mbox = mailbox.trim();
+        let val = self.get_json(&format!("get/spam-score/{mbox}")).await?;
+        let mut profile = parse_rspamd_profile_json(&val)?;
+
+        // When using a stock Mailcow Admin API key (/api/v1/), enrich quarantine_category &
+        // quarantine_notification from `get/mailbox/<mailbox>` if not already present.
+        if !self.is_oauth_user_scoped() && val.get("quarantine_category").is_none() {
+            if let Ok(mb) = self.get_json(&format!("get/mailbox/{mbox}")).await {
+                if let Some(attrs) = mb.get("attributes") {
+                    if let Some(cat) = attrs.get("quarantine_category").and_then(|v| v.as_str()) {
+                        if let Ok(valid) = validate_quarantine_category(cat) {
+                            profile.quarantine_category = valid.to_owned();
+                        }
+                    }
+                    if let Some(notif) = attrs
+                        .get("quarantine_notification")
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(valid) = validate_quarantine_notification(notif) {
+                            profile.quarantine_notification = valid.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(profile)
+    }
+
+    /// Update per-mailbox Rspamd spam score thresholds (`low` = Mark Spam / Junk,
+    /// `high` = Hard Reject / Quarantine) or reset to server defaults (`use_default = true`).
+    pub async fn set_rspamd_score(
+        &self,
+        mailbox: &str,
+        use_default: bool,
+        low_score: f64,
+        high_score: f64,
+    ) -> Result<String, MailcowError> {
+        let formatted = validate_and_format_spam_score(use_default, low_score, high_score)?;
+        let payload = serde_json::json!({
+            "items": [mailbox.trim()],
+            "attr": { "spam_score": formatted },
+        });
+        let res = self.post_json("edit/spam-score", &payload).await?;
+        Ok(res.to_string())
+    }
+
+    /// Update which spam actions get held in per-mailbox Quarantine (`reject`, `add_header`, or `all`).
+    pub async fn set_quarantine_category(
+        &self,
+        mailbox: &str,
+        category: &str,
+    ) -> Result<String, MailcowError> {
+        let valid = validate_quarantine_category(category)?;
+        let payload = serde_json::json!({
+            "items": [mailbox.trim()],
+            "attr": { "quarantine_category": valid },
+        });
+        let res = self.post_json("edit/quarantine_category", &payload).await?;
+        Ok(res.to_string())
+    }
+
+    /// Update per-mailbox Quarantine digest email cadence (`never`, `hourly`, `daily`, or `weekly`).
+    pub async fn set_quarantine_notification(
+        &self,
+        mailbox: &str,
+        frequency: &str,
+    ) -> Result<String, MailcowError> {
+        let valid = validate_quarantine_notification(frequency)?;
+        let payload = serde_json::json!({
+            "items": [mailbox.trim()],
+            "attr": { "quarantine_notification": valid },
+        });
+        let res = self
+            .post_json("edit/quarantine_notification", &payload)
+            .await?;
+        Ok(res.to_string())
+    }
+
+    /// List per-mailbox (and inherited domain) Rspamd whitelist and blacklist rules.
+    pub async fn list_mailbox_policies(
+        &self,
+        mailbox: &str,
+    ) -> Result<Vec<MailboxPolicyEntry>, MailcowError> {
+        let mbox = mailbox.trim();
+        let wl_path = format!("get/policy_wl_mailbox/{mbox}");
+        let bl_path = format!("get/policy_bl_mailbox/{mbox}");
+        let (wl_res, bl_res) = tokio::join!(
+            self.get_json(&wl_path),
+            self.get_json(&bl_path),
+        );
+        let wl = wl_res?;
+        let bl = bl_res?;
+        let mut out = Vec::new();
+        for (val, is_blacklist) in [(wl, false), (bl, true)] {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    let prefid = item
+                        .get("prefid")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0);
+                    let object = item
+                        .get("object")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let value = item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if prefid <= 0 || value.is_empty() {
+                        continue;
+                    }
+                    let is_domain_inherited = !object.eq_ignore_ascii_case(mbox);
+                    out.push(MailboxPolicyEntry {
+                        prefid,
+                        object,
+                        value,
+                        is_blacklist,
+                        is_domain_inherited,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.is_domain_inherited
+                .cmp(&b.is_domain_inherited)
+                .then_with(|| a.value.cmp(&b.value))
+        });
+        Ok(out)
+    }
+
+    /// Delete a user-owned mailbox whitelist/blacklist policy entry by its Mailcow `prefid`.
+    pub async fn delete_mailbox_policy(&self, prefid: i64) -> Result<String, MailcowError> {
+        if prefid <= 0 {
+            return Err(MailcowError::InvalidUrl(
+                "Invalid Mailcow policy prefid".into(),
+            ));
+        }
+        let payload = serde_json::json!([prefid]);
+        let res = self.post_json("delete/mailbox-policy", &payload).await?;
+        Ok(res.to_string())
+    }
+}
+
+/// Validate and format Mailcow Rspamd `spam_score` value (`"default"` or `"low,high"`).
+/// Keeps `low >= 1.0` so Rspamd's derived `greylist = low - 1` never becomes negative.
+pub fn validate_and_format_spam_score(
+    use_default: bool,
+    low: f64,
+    high: f64,
+) -> Result<String, MailcowError> {
+    if use_default {
+        return Ok("default".to_owned());
+    }
+    if !low.is_finite() || !high.is_finite() {
+        return Err(MailcowError::InvalidUrl(
+            "Spam scores must be finite numbers".into(),
+        ));
+    }
+    let low_r = (low * 10.0).round() / 10.0;
+    let high_r = (high * 10.0).round() / 10.0;
+    if !(1.0..=100.0).contains(&low_r) {
+        return Err(MailcowError::InvalidUrl(
+            "Spam / Junk threshold must be between 1.0 and 100.0".into(),
+        ));
+    }
+    if high_r < low_r + 0.5 || high_r > 5000.0 {
+        return Err(MailcowError::InvalidUrl(
+            "Reject / Quarantine threshold must be at least 0.5 above the Spam threshold (max 5000.0)".into(),
+        ));
+    }
+    Ok(format!("{},{}", format_score_num(low_r), format_score_num(high_r)))
+}
+
+fn format_score_num(v: f64) -> String {
+    let s = format!("{v:.1}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+pub fn validate_quarantine_category(raw: &str) -> Result<&'static str, MailcowError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reject" => Ok("reject"),
+        "add_header" => Ok("add_header"),
+        "all" => Ok("all"),
+        other => Err(MailcowError::InvalidUrl(format!(
+            "Invalid quarantine_category '{other}'; expected reject, add_header, or all"
+        ))),
+    }
+}
+
+pub fn validate_quarantine_notification(raw: &str) -> Result<&'static str, MailcowError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "never" => Ok("never"),
+        "hourly" => Ok("hourly"),
+        "daily" => Ok("daily"),
+        "weekly" => Ok("weekly"),
+        other => Err(MailcowError::InvalidUrl(format!(
+            "Invalid quarantine_notification '{other}'; expected never, hourly, daily, or weekly"
+        ))),
+    }
+}
+
+/// Parse either our rich `/mailmaster-user-api/v1/get/spam-score/<mailbox>` JSON
+/// or stock Mailcow `/api/v1/get/spam-score/<mailbox>` (`{"score": "8,15"}`).
+pub fn parse_rspamd_profile_json(val: &serde_json::Value) -> Result<RspamdUserProfile, MailcowError> {
+    let mut low = val.get("low_score").and_then(|v| v.as_f64());
+    let mut high = val.get("high_score").and_then(|v| v.as_f64());
+    if (low.is_none() || high.is_none()) && val.get("score").and_then(|v| v.as_str()).is_some() {
+        let score_str = val.get("score").and_then(|v| v.as_str()).unwrap_or("");
+        let mut parts = score_str.split(',').map(|s| s.trim().parse::<f64>().ok());
+        if let (Some(Some(l)), Some(Some(h))) = (parts.next(), parts.next()) {
+            low = Some(l);
+            high = Some(h);
+        }
+    }
+    let low_score = low.unwrap_or(8.0);
+    let high_score = high.unwrap_or(15.0);
+    let default_low_score = val
+        .get("default_low_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(8.0);
+    let default_high_score = val
+        .get("default_high_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(15.0);
+    let default_greylist_score = val
+        .get("default_greylist_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or((default_low_score - 1.0).max(0.0));
+    let is_custom = val
+        .get("is_custom")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            (low_score - default_low_score).abs() > 0.01
+                || (high_score - default_high_score).abs() > 0.01
+        });
+    let greylist_score = val
+        .get("greylist_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or_else(|| {
+            if is_custom {
+                (low_score - 1.0).max(0.0)
+            } else {
+                default_greylist_score
+            }
+        });
+    let quarantine_category = val
+        .get("quarantine_category")
+        .and_then(|v| v.as_str())
+        .and_then(|s| validate_quarantine_category(s).ok())
+        .unwrap_or("reject")
+        .to_owned();
+    let quarantine_notification = val
+        .get("quarantine_notification")
+        .and_then(|v| v.as_str())
+        .and_then(|s| validate_quarantine_notification(s).ok())
+        .unwrap_or("never")
+        .to_owned();
+
+    let acl = val.get("acl");
+    Ok(RspamdUserProfile {
+        low_score,
+        high_score,
+        greylist_score,
+        default_low_score,
+        default_high_score,
+        default_greylist_score,
+        is_custom,
+        quarantine_category,
+        quarantine_notification,
+        can_edit_spam_score: acl
+            .and_then(|a| a.get("spam_score"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        can_edit_policy: acl
+            .and_then(|a| a.get("spam_policy"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        can_edit_quarantine_category: acl
+            .and_then(|a| a.get("quarantine_category"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        can_edit_quarantine_notification: acl
+            .and_then(|a| a.get("quarantine_notification"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    })
 }
 
 /// Enforce Mailcow's `functions.policy.inc.php` allowed pattern characters (`a-z0-9@_.-*`).
@@ -548,6 +874,79 @@ mod tests {
             oauth_client.endpoint_url("get/quarantine/all"),
             "https://mail.example.com/mailmaster-user-api/v1/get/quarantine/all"
         );
+    }
+
+    #[test]
+    fn validates_and_formats_rspamd_scores() {
+        assert_eq!(
+            validate_and_format_spam_score(true, 0.0, 0.0).unwrap(),
+            "default"
+        );
+        assert_eq!(
+            validate_and_format_spam_score(false, 5.0, 11.0).unwrap(),
+            "5,11"
+        );
+        assert_eq!(
+            validate_and_format_spam_score(false, 3.5, 8.2).unwrap(),
+            "3.5,8.2"
+        );
+        // Reject negative / sub-1.0 low scores (would create negative greylist threshold)
+        assert!(validate_and_format_spam_score(false, 0.5, 10.0).is_err());
+        // Reject inverted or too-close thresholds
+        assert!(validate_and_format_spam_score(false, 10.0, 10.2).is_err());
+        assert!(validate_and_format_spam_score(false, 12.0, 5.0).is_err());
+        assert!(validate_and_format_spam_score(false, f64::NAN, 15.0).is_err());
+    }
+
+    #[test]
+    fn parses_both_rich_and_stock_rspamd_profile_json() {
+        let rich = serde_json::json!({
+            "score": "5,11",
+            "low_score": 5.0,
+            "high_score": 11.0,
+            "greylist_score": 4.0,
+            "default_low_score": 8.0,
+            "default_high_score": 15.0,
+            "default_greylist_score": 7.0,
+            "is_custom": true,
+            "quarantine_category": "all",
+            "quarantine_notification": "daily",
+            "acl": {
+                "spam_score": true,
+                "spam_policy": true,
+                "quarantine_category": false,
+                "quarantine_notification": true
+            }
+        });
+        let p = parse_rspamd_profile_json(&rich).unwrap();
+        assert_eq!(p.low_score, 5.0);
+        assert_eq!(p.high_score, 11.0);
+        assert_eq!(p.greylist_score, 4.0);
+        assert!(p.is_custom);
+        assert_eq!(p.quarantine_category, "all");
+        assert_eq!(p.quarantine_notification, "daily");
+        assert!(!p.can_edit_quarantine_category);
+        assert!(p.can_edit_spam_score);
+
+        // Stock Mailcow /api/v1/get/spam-score/<user> response
+        let stock = serde_json::json!({ "score": "4.5,12" });
+        let p2 = parse_rspamd_profile_json(&stock).unwrap();
+        assert_eq!(p2.low_score, 4.5);
+        assert_eq!(p2.high_score, 12.0);
+        assert_eq!(p2.greylist_score, 3.5);
+        assert!(p2.is_custom);
+        assert_eq!(p2.quarantine_category, "reject");
+    }
+
+    #[test]
+    fn validates_quarantine_settings() {
+        assert_eq!(validate_quarantine_category("ALL").unwrap(), "all");
+        assert_eq!(validate_quarantine_category("add_header").unwrap(), "add_header");
+        assert!(validate_quarantine_category("invalid").is_err());
+
+        assert_eq!(validate_quarantine_notification("Daily").unwrap(), "daily");
+        assert_eq!(validate_quarantine_notification("never").unwrap(), "never");
+        assert!(validate_quarantine_notification("every_minute").is_err());
     }
 
     #[tokio::test]
