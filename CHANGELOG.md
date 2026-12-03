@@ -2,6 +2,15 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.2] - 2026-12-02
+
+*Collated signed release incorporating all changes since `v0.1.6` (`v0.2.0` Encrypted Calendar/Contacts/Memory List, `v0.2.1` Provider Spam/Ham Feedback & Mailcow Blocklists, and the `v0.2.2` fixes below).*
+
+### Fixed
+- **Windows Desktop OAuth2 Port Conflict (`WSAEACCES` / `os error 10013`):** Moved the default desktop OAuth2 loopback listener out of Windows's Hyper-V/WSL2/WinNAT dynamic excluded port range (`49152–65535`) to a resilient multi-port fallback pool (`38210–38214`, with automatic fallback if a port is occupied or excluded).
+- **Desktop OAuth2 Callback Resilience:** Release abandoned loopback listeners before restarting sign-in and ignore browser `/favicon.ico` and speculative preconnect probes on the local callback listener instead of aborting sign-in.
+- **Automatic Server-Deleted IMAP Folder Pruning:** Folder sync now atomically prunes folders deleted on the IMAP server from local SQLCipher storage (cascading messages/attachments, cleaning FTS5 index rows, shredding orphaned encrypted blobs, and automatically returning to `INBOX` if the active folder was removed).
+
 ## [0.2.1] - 2026-12-02
 
 ### Added
