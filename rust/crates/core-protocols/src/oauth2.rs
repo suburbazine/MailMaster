@@ -22,7 +22,11 @@ use url::Url;
 
 pub const ANDROID_OAUTH_REDIRECT_URI: &str = "com.xtremission.mailmaster:/oauth2redirect";
 pub const XTREMISSION_OAUTH_CLIENT_ID: &str = "mailmaster-xtremission";
-pub const XTREMISSION_DESKTOP_LOOPBACK_PORT: u16 = 49210;
+/// Primary desktop OAuth2 loopback port — intentionally outside IANA/Windows Hyper-V/WSL2
+/// dynamic excluded port ranges (`49152–65535`) to avoid Windows `WSAEACCES (10013)` errors.
+pub const XTREMISSION_DESKTOP_LOOPBACK_PORT: u16 = 38210;
+/// Ordered desktop loopback fallback pool registered on `mail.xtremission.com` (`oauth_clients`).
+pub const XTREMISSION_DESKTOP_LOOPBACK_PORTS: &[u16] = &[38210, 38211, 38212, 38213, 38214, 49210];
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
@@ -278,67 +282,130 @@ pub fn build_authorize_session(
     })
 }
 
-/// Bind an ephemeral localhost loopback TCP listener (RFC 8252) on `127.0.0.1:0` (or requested port)
-/// and wait up to `timeout_secs` for the browser OAuth2 redirect callback containing `code` & `state`.
+/// Bind a localhost loopback TCP listener (RFC 8252) on `127.0.0.1` using either an ephemeral
+/// port (`preferred_port == None`) or a resilient candidate list when the portal enforces exact
+/// registered loopback ports (preventing Windows Hyper-V/WSL2 `WSAEACCES 10013` exclusions).
 pub async fn bind_loopback_listener(preferred_port: Option<u16>) -> Result<(TcpListener, String), String> {
-    let port = preferred_port.unwrap_or(0);
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("Failed binding localhost OAuth callback listener: {e}"))?;
-    let actual_port = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{actual_port}/oauth/callback");
-    Ok((listener, redirect_uri))
+    match preferred_port {
+        None => bind_loopback_listener_with_fallbacks(&[0]).await,
+        Some(port) if XTREMISSION_DESKTOP_LOOPBACK_PORTS.contains(&port) => {
+            bind_loopback_listener_with_fallbacks(XTREMISSION_DESKTOP_LOOPBACK_PORTS).await
+        }
+        Some(port) => bind_loopback_listener_with_fallbacks(&[port]).await,
+    }
 }
 
-/// Wait on an already-bound loopback listener for the OAuth2 redirect, verify `state`, and extract `code`.
+/// Try binding `127.0.0.1` across each candidate port in order, returning the first listener that
+/// succeeds (port `0` lets the OS pick any unexcluded ephemeral port).
+pub async fn bind_loopback_listener_with_fallbacks(
+    candidate_ports: &[u16],
+) -> Result<(TcpListener, String), String> {
+    let ports = if candidate_ports.is_empty() {
+        &[0u16][..]
+    } else {
+        candidate_ports
+    };
+    let mut last_err: Option<std::io::Error> = None;
+    for &port in ports {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => {
+                let actual_port = listener
+                    .local_addr()
+                    .map_err(|e| e.to_string())?
+                    .port();
+                let redirect_uri = format!("http://127.0.0.1:{actual_port}/oauth/callback");
+                return Ok((listener, redirect_uri));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let tried = ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err_msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown bind error".to_owned());
+    Err(format!(
+        "Failed binding localhost OAuth callback listener (tried ports {tried}): {err_msg}"
+    ))
+}
+
+/// Wait on an already-bound loopback listener for the `/oauth/callback` redirect, ignoring stray
+/// browser requests like `/favicon.ico` or speculative preconnects, verify `state`, and extract `code`.
 pub async fn await_loopback_code(
     listener: TcpListener,
     expected_state: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    let accept_res = timeout(Duration::from_secs(timeout_secs), listener.accept())
-        .await
-        .map_err(|_| format!("Timed out waiting {timeout_secs}s for browser OAuth sign-in"))?
-        .map_err(|e| format!("Loopback accept failed: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-    let (mut socket, _) = accept_res;
-    let mut buf = vec![0u8; 8192];
-    let n = socket
-        .read(&mut buf)
-        .await
-        .map_err(|e| format!("Failed reading OAuth callback HTTP request: {e}"))?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let req_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Timed out waiting {timeout_secs}s for browser OAuth sign-in"
+            ));
+        }
 
-    let parsed = extract_code_from_callback(&format!("http://127.0.0.1{req_path}"), expected_state);
+        let accept_res = timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| format!("Timed out waiting {timeout_secs}s for browser OAuth sign-in"))?
+            .map_err(|e| format!("Loopback accept failed: {e}"))?;
 
-    let (status_line, body_html) = match &parsed {
-        Ok(_) => (
-            "HTTP/1.1 200 OK",
-            "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:40px;text-align:center\"><h2>MailMaster Sign-In Complete</h2><p>Authentication verified. You may close this browser tab and return to MailMaster.</p></body></html>",
-        ),
-        Err(msg) => (
-            "HTTP/1.1 400 Bad Request",
-            if msg.contains("state") {
-                "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#ef4444;padding:40px;text-align:center\"><h2>OAuth State Mismatch</h2><p>CSRF protection rejected this callback. Please retry from MailMaster.</p></body></html>"
-            } else {
-                "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#ef4444;padding:40px;text-align:center\"><h2>OAuth Sign-In Failed</h2><p>No authorization code was returned. Please return to MailMaster.</p></body></html>"
-            },
-        ),
-    };
+        let (mut socket, _) = accept_res;
+        let mut buf = vec![0u8; 8192];
+        let read_limit = remaining.min(Duration::from_secs(5));
+        let n = match timeout(read_limit, socket.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => {
+                // Speculative browser preconnect closed without sending a request; keep waiting.
+                continue;
+            }
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => continue,
+        };
 
-    let http_resp = format!(
-        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_html}",
-        body_html.len()
-    );
-    let _ = socket.write_all(http_resp.as_bytes()).await;
-    let _ = socket.shutdown().await;
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_str.lines().next().unwrap_or("");
+        let req_path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
-    parsed
+        // Ignore non-callback probes (e.g., `/favicon.ico`) so they don't abort sign-in.
+        if !req_path.starts_with("/oauth/callback") {
+            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(not_found.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            continue;
+        }
+
+        let parsed = extract_code_from_callback(&format!("http://127.0.0.1{req_path}"), expected_state);
+
+        let (status_line, body_html) = match &parsed {
+            Ok(_) => (
+                "HTTP/1.1 200 OK",
+                "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:40px;text-align:center\"><h2>MailMaster Sign-In Complete</h2><p>Authentication verified. You may close this browser tab and return to MailMaster.</p></body></html>",
+            ),
+            Err(msg) => (
+                "HTTP/1.1 400 Bad Request",
+                if msg.contains("state") {
+                    "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#ef4444;padding:40px;text-align:center\"><h2>OAuth State Mismatch</h2><p>CSRF protection rejected this callback. Please retry from MailMaster.</p></body></html>"
+                } else {
+                    "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#ef4444;padding:40px;text-align:center\"><h2>OAuth Sign-In Failed</h2><p>No authorization code was returned. Please return to MailMaster.</p></body></html>"
+                },
+            ),
+        };
+
+        let http_resp = format!(
+            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_html}",
+            body_html.len()
+        );
+        let _ = socket.write_all(http_resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+
+        return parsed;
+    }
 }
 
 /// Extract and validate `code` & CSRF `state` from either a loopback callback URL or Android deep-link URI.
@@ -645,7 +712,12 @@ mod tests {
     fn bookmarks_contain_google_and_xtremission_without_personal_pii() {
         let bms = service_bookmarks();
         assert!(bms.iter().any(|b| b.id == "google"));
-        assert!(bms.iter().any(|b| b.id == "xtremission"));
+        let xtr = bms.iter().find(|b| b.id == "xtremission").expect("xtremission bookmark");
+        let port = xtr.desktop_loopback_port.expect("desktop loopback port");
+        assert!(
+            port < 49152,
+            "primary desktop loopback port {port} must stay outside Windows Hyper-V dynamic range (49152..65535)"
+        );
         let json = serde_json::to_string(&bms).unwrap();
         assert!(!json.contains('@'), "bookmarks must never pre-populate email addresses");
         for generic_id in ["mailcow_generic", "standard_imap"] {
@@ -653,5 +725,50 @@ mod tests {
             assert!(bm.imap_host.is_empty(), "{generic_id} imap_host must start blank");
             assert!(bm.smtp_host.is_empty(), "{generic_id} smtp_host must start blank");
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_falls_back_on_busy_port_and_ignores_favicon() {
+        // Occupy a local port so the first candidate fails to bind, verifying fallback succeeds.
+        let blocker = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind blocker");
+        let busy_port = blocker.local_addr().unwrap().port();
+        let (listener, redirect_uri) = bind_loopback_listener_with_fallbacks(&[busy_port, 0])
+            .await
+            .expect("fallback bind must succeed");
+        let bound_port = listener.local_addr().unwrap().port();
+        assert_ne!(bound_port, busy_port);
+        assert_eq!(redirect_uri, format!("http://127.0.0.1:{bound_port}/oauth/callback"));
+
+        let waiter = tokio::spawn(async move {
+            await_loopback_code(listener, "EXPECTED_STATE_77", 5).await
+        });
+
+        // Probe `/favicon.ico` first — must return 404 and NOT abort the OAuth wait loop.
+        let mut fav_sock = tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .expect("connect favicon");
+        fav_sock
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write favicon");
+        let mut fav_resp = Vec::new();
+        fav_sock.read_to_end(&mut fav_resp).await.expect("read favicon resp");
+        assert!(String::from_utf8_lossy(&fav_resp).starts_with("HTTP/1.1 404"));
+
+        // Now send the actual OAuth callback.
+        let mut cb_sock = tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .expect("connect callback");
+        cb_sock
+            .write_all(b"GET /oauth/callback?code=AUTH_OK_42&state=EXPECTED_STATE_77 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write callback");
+        let mut cb_resp = Vec::new();
+        cb_sock.read_to_end(&mut cb_resp).await.expect("read callback resp");
+        assert!(String::from_utf8_lossy(&cb_resp).starts_with("HTTP/1.1 200"));
+
+        let code = waiter.await.expect("join").expect("oauth code");
+        assert_eq!(code, "AUTH_OK_42");
+        drop(blocker);
     }
 }

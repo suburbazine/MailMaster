@@ -452,6 +452,11 @@ pub async fn oauth_start_desktop_flow(
     login_hint: Option<String>,
     preferred_port: Option<u16>,
 ) -> Result<OAuthStartResultDto, String> {
+    // Release any abandoned desktop loopback listeners from earlier unfinished attempts
+    // so retrying Sign In immediately never self-collides on the callback port.
+    if let Ok(mut map) = sessions_map().lock() {
+        map.retain(|_, s| s.listener.is_none());
+    }
     let (listener, redirect_uri) = oauth2::bind_loopback_listener(preferred_port).await?;
     let cfg = OAuthProviderConfig {
         provider_id,
