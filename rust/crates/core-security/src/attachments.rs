@@ -660,9 +660,25 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Content Disarm & Reconstruction (CDR) for untrusted images:
-/// Decodes pixels in memory-safe Rust with strict dimension caps and re-encodes as a fresh PNG,
-/// completely stripping EXIF GPS/camera metadata, ICC exploit payloads, and polyglot trailers.
+/// Decodes pixels in memory-safe Rust with strict dimension caps, normalizes to 8-bit RGBA
+/// (handling CMYK JPEGs, indexed GIFs, WebP, BMP, ICO, and 16-bit PNGs cleanly), and re-encodes
+/// as a fresh PNG—completely stripping EXIF GPS/camera metadata, ICC exploit payloads, and polyglot trailers.
 pub fn cdr_transcode_image(raw_bytes: &[u8]) -> Result<Vec<u8>, AttachmentError> {
+    // Reject obvious HTML/SVG responses clearly before invoking raster decoders
+    let head = String::from_utf8_lossy(&raw_bytes[..raw_bytes.len().min(256)])
+        .trim_start()
+        .to_ascii_lowercase();
+    if head.starts_with("<svg") || head.contains("<svg ") {
+        return Err(AttachmentError::ImageCdr(
+            "SVG vector image blocked for safety (active script container)".into(),
+        ));
+    }
+    if head.starts_with("<!doctype html") || head.starts_with("<html") {
+        return Err(AttachmentError::ImageCdr(
+            "Server returned HTML instead of an image".into(),
+        ));
+    }
+
     let reader = image::ImageReader::new(Cursor::new(raw_bytes))
         .with_guessed_format()
         .map_err(|e| AttachmentError::ImageCdr(e.to_string()))?;
@@ -676,11 +692,16 @@ pub fn cdr_transcode_image(raw_bytes: &[u8]) -> Result<Vec<u8>, AttachmentError>
         )));
     }
 
-    let img = image::load_from_memory(raw_bytes)
+    let img = image::ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| AttachmentError::ImageCdr(e.to_string()))?
+        .decode()
         .map_err(|e| AttachmentError::ImageCdr(e.to_string()))?;
 
+    // Always normalize to 8-bit RGBA before encoding PNG so CMYK JPEGs and unusual color spaces succeed!
+    let rgba = image::DynamicImage::ImageRgba8(img.to_rgba8());
     let mut clean_png = Vec::new();
-    img.write_to(&mut Cursor::new(&mut clean_png), ImageFormat::Png)
+    rgba.write_to(&mut Cursor::new(&mut clean_png), ImageFormat::Png)
         .map_err(|e| AttachmentError::ImageCdr(e.to_string()))?;
     Ok(clean_png)
 }
@@ -733,6 +754,19 @@ mod tests {
 
         let clean = cdr_transcode_image(&raw).expect("cdr");
         assert!(!contains_subslice(&clean, b"HIDDEN_POLYGLOT_SCRIPT_PAYLOAD"));
+
+        // BMP image should transcode cleanly to RGBA PNG
+        let bmp_img = image::RgbImage::from_pixel(4, 4, image::Rgb([30, 140, 200]));
+        let mut raw_bmp = Vec::new();
+        bmp_img.write_to(&mut Cursor::new(&mut raw_bmp), ImageFormat::Bmp).unwrap();
+        let clean_bmp = cdr_transcode_image(&raw_bmp).expect("cdr bmp");
+        assert!(clean_bmp.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // SVG & HTML responses must fail cleanly with descriptive errors
+        let svg_err = cdr_transcode_image(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").unwrap_err();
+        assert!(svg_err.to_string().contains("SVG"));
+        let html_err = cdr_transcode_image(b"<!DOCTYPE html><html><body>403</body></html>").unwrap_err();
+        assert!(html_err.to_string().contains("HTML"));
     }
 
     fn build_tnef_attr(level: u8, attr_id: u32, data: &[u8]) -> Vec<u8> {

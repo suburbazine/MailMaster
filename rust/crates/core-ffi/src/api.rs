@@ -2243,9 +2243,11 @@ pub fn get_message_detail(message_id: String) -> Result<MessageDetailDto, String
         .ok_or_else(|| format!("Message not found: {message_id}"))?;
 
     // Self-heal legacy cached messages whose encrypted full `.eml` blob is already on disk
-    // but whose security report stayed stuck on a Pass-1 header-only `0 B` / unparsed TNEF stub.
+    // but whose security report stayed stuck on a Pass-1 header-only `0 B` / unparsed TNEF stub
+    // or whose SafeDocument AST predates v2 (which preserves exact inline image placement & linked images).
     let needs_local_reanalysis = row.raw_eml_blob_id.is_some()
-        && (row.security_report_json.contains("\"size_bytes\":0")
+        && (!row.safe_ast_json.contains("\"ast_version\":2")
+            || row.security_report_json.contains("\"size_bytes\":0")
             || (row.security_report_json.contains("application/ms-tnef")
                 && row.security_report_json.contains("\"detected_mime\":null")));
     if needs_local_reanalysis {
@@ -2414,7 +2416,10 @@ pub async fn get_inline_cid_image_png(
     let target_cid = content_id
         .trim()
         .trim_start_matches("cid:")
+        .trim_start_matches("CID:")
         .trim_matches(['<', '>'])
+        .replace("%40", "@")
+        .replace("%20", " ")
         .to_ascii_lowercase();
 
     let att = parsed
@@ -2423,8 +2428,17 @@ pub async fn get_inline_cid_image_png(
         .find(|a| {
             a.content_id
                 .as_deref()
-                .map(|c| c.trim().trim_matches(['<', '>']).eq_ignore_ascii_case(&target_cid))
+                .map(|c| {
+                    let norm = c.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+                    norm == target_cid || norm.starts_with(&format!("{target_cid}@"))
+                })
                 .unwrap_or(false)
+        })
+        .or_else(|| {
+            parsed
+                .attachments
+                .iter()
+                .find(|a| a.filename.trim().eq_ignore_ascii_case(&target_cid))
         })
         .ok_or_else(|| format!("Inline image cid:{target_cid} not found in message"))?;
 

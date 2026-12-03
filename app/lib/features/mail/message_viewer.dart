@@ -1521,33 +1521,32 @@ class _MessageViewerState extends State<MessageViewer> {
       case 'inline_image':
         final cid = (block['content_id'] ?? '').toString();
         final alt = (block['alt'] ?? 'Inline Image').toString();
+        final declW = (block['width'] as num?)?.toDouble();
+        final declH = (block['height'] as num?)?.toDouble();
+        final linkHref = (block['link_href'] as String?)?.trim();
         final cached = _cidImageCache[cid];
         final err = _cidImageErrors[cid];
         if (cached == null && err == null && !_loadingCidIds.contains(cid)) {
           WidgetsBinding.instance.addPostFrameCallback((_) => _loadCidImage(cid));
         }
         if (cached != null) {
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: InkWell(
-              onTap: () => _showZoomableImage(cached, alt.isEmpty ? 'Inline Image' : alt),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 420),
-                  child: Image.memory(cached, fit: BoxFit.contain),
-                ),
-              ),
-            ),
+          return _buildRenderedImageWidget(
+            context,
+            bytes: cached,
+            label: alt.isEmpty ? 'Inline Image' : alt,
+            declaredWidth: declW,
+            declaredHeight: declH,
+            linkHref: linkHref,
+            palette: palette,
           );
         }
         return Container(
           margin: const EdgeInsets.only(bottom: 8),
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
-            color: MailMasterTheme.surfaceElevated,
+            color: palette.surfaceElevated,
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: MailMasterTheme.borderDark),
+            border: Border.all(color: palette.border),
           ),
           child: Row(
             children: [
@@ -1559,7 +1558,7 @@ class _MessageViewerState extends State<MessageViewer> {
               Expanded(
                 child: Text(
                   err == null ? 'Loading inline image ($alt)…' : 'Inline image unavailable: $err',
-                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                  style: TextStyle(fontSize: 12, color: palette.textSecondary),
                 ),
               ),
             ],
@@ -1569,6 +1568,9 @@ class _MessageViewerState extends State<MessageViewer> {
         final isTracker = block['is_tracker'] == true;
         final url = (block['remote_url'] ?? '').toString();
         final alt = (block['alt'] ?? '').toString();
+        final declW = (block['width'] as num?)?.toDouble();
+        final declH = (block['height'] as num?)?.toDouble();
+        final linkHref = (block['link_href'] as String?)?.trim();
         final allowed = (_allowRemoteImages && !isTracker) || _individuallyAllowedUrls.contains(url);
 
         if (allowed) {
@@ -1578,27 +1580,23 @@ class _MessageViewerState extends State<MessageViewer> {
             WidgetsBinding.instance.addPostFrameCallback((_) => _loadRemoteImage(url));
           }
           if (cached != null) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: InkWell(
-                onTap: () => _showZoomableImage(cached, alt.isNotEmpty ? alt : url),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 480),
-                    child: Image.memory(cached, fit: BoxFit.contain),
-                  ),
-                ),
-              ),
+            return _buildRenderedImageWidget(
+              context,
+              bytes: cached,
+              label: alt.isNotEmpty ? alt : url,
+              declaredWidth: declW,
+              declaredHeight: declH,
+              linkHref: linkHref,
+              palette: palette,
             );
           }
           return Container(
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
-              color: MailMasterTheme.surfaceElevated,
+              color: palette.surfaceElevated,
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: MailMasterTheme.borderDark),
+              border: Border.all(color: palette.border),
             ),
             child: Row(
               children: [
@@ -1611,8 +1609,8 @@ class _MessageViewerState extends State<MessageViewer> {
                   child: Text(
                     err == null
                         ? 'Loading via Rust Safe Image CDR…'
-                        : 'Could not render image: $err',
-                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                        : '${alt.isNotEmpty ? "[$alt] " : ""}Could not render image: $err',
+                    style: TextStyle(fontSize: 12, color: palette.textSecondary),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -1655,7 +1653,7 @@ class _MessageViewerState extends State<MessageViewer> {
                   isTracker
                       ? 'Blocked Tracking Pixel: $url'
                       : 'Blocked Remote Image${alt.isNotEmpty ? " ($alt)" : ""}: $url',
-                  style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace'),
+                  style: TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: palette.textPrimary),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1679,5 +1677,92 @@ class _MessageViewerState extends State<MessageViewer> {
       default:
         return const SizedBox.shrink();
     }
+  }
+
+  Widget _buildRenderedImageWidget(
+    BuildContext context, {
+    required Uint8List bytes,
+    required String label,
+    required double? declaredWidth,
+    required double? declaredHeight,
+    required String? linkHref,
+    required MailMasterPalette palette,
+  }) {
+    final maxW = (declaredWidth != null && declaredWidth >= 16 && declaredWidth <= 1200)
+        ? declaredWidth
+        : double.infinity;
+    final maxH = (declaredHeight != null && declaredHeight >= 16 && declaredHeight <= 800)
+        ? declaredHeight
+        : 520.0;
+    final hasLink = linkHref != null && linkHref.isNotEmpty;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => _showZoomableImage(bytes, label),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+                child: Image.memory(
+                  bytes,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: palette.border),
+                    ),
+                    child: Text(
+                      'Image decoded empty ($label)',
+                      style: TextStyle(fontSize: 12, color: palette.textSecondary),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (hasLink) ...[
+            const SizedBox(height: 4),
+            InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => LinkInterstitialDialog.inspectAndShow(
+                context,
+                visibleText: label,
+                rawHref: linkHref,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.link_rounded, size: 13, color: palette.accent),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        label.isNotEmpty && !label.startsWith('http') ? 'Open link: $label' : linkHref,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: palette.accent,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }

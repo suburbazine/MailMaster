@@ -48,7 +48,7 @@ webpki-roots = "1.0"
 rustls-pki-types = "1.11"
 
 # HTTP (rustls only, zero OpenSSL)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "deflate"] }
 
 # Email & Security Parsing
 mail-parser = "1.0"
@@ -57,7 +57,7 @@ scraper = "0.25"
 idna = "1.0"
 infer = "0.16"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "ring", "builder", "smtp-transport", "hostname"] }
 

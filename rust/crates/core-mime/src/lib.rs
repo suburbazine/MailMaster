@@ -16,7 +16,8 @@ use url::Url;
 pub const MAX_RAW_EMAIL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 pub const MAX_MIME_PARTS: usize = 128;
 pub const MAX_BODY_CHARS: usize = 512_000;
-pub const MAX_AST_DEPTH: usize = 24;
+pub const MAX_AST_DEPTH: usize = 64;
+pub const SAFE_AST_VERSION: u8 = 2;
 
 #[derive(Debug, Error)]
 pub enum MimeError {
@@ -61,8 +62,27 @@ pub enum SafeBlock {
     Quote { blocks: Vec<SafeBlock> },
     List { ordered: bool, items: Vec<String> },
     CodeBlock { text: String },
-    ImageBlocked { alt: String, remote_url: String, is_tracker: bool },
-    InlineImage { content_id: String, alt: String },
+    ImageBlocked {
+        alt: String,
+        remote_url: String,
+        is_tracker: bool,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        link_href: Option<String>,
+    },
+    InlineImage {
+        content_id: String,
+        alt: String,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        link_href: Option<String>,
+    },
     Divider,
 }
 
@@ -77,6 +97,8 @@ pub struct SafeTextRun {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeDocument {
+    #[serde(default)]
+    pub ast_version: u8,
     pub blocks: Vec<SafeBlock>,
     pub links: Vec<ExtractedLink>,
     pub blocked_remote_urls: Vec<String>,
@@ -310,7 +332,10 @@ pub fn html_to_safe_document(raw_html: &str) -> SafeDocument {
     let allowed_tags: HashSet<&str> = [
         "p", "br", "div", "span", "h1", "h2", "h3", "h4", "h5", "h6",
         "strong", "b", "em", "i", "u", "code", "pre", "blockquote",
-        "ul", "ol", "li", "a", "img", "hr", "table", "thead", "tbody", "tr", "th", "td",
+        "ul", "ol", "li", "a", "img", "hr",
+        "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+        "section", "article", "header", "footer", "main", "center",
+        "figure", "figcaption", "small", "sub", "sup", "font",
     ]
     .into_iter()
     .collect();
@@ -333,27 +358,125 @@ pub fn html_to_safe_document(raw_html: &str) -> SafeDocument {
     let mut blocked_remote_urls = Vec::new();
     let mut trackers = Vec::new();
 
-    for child in dom.root_element().children() {
-        walk_node(
-            child,
-            0,
-            &mut blocks,
-            &mut links,
-            &mut blocked_remote_urls,
-            &mut trackers,
-        );
-    }
+    walk_children_preserving_order(
+        dom.root_element(),
+        0,
+        &mut blocks,
+        &mut links,
+        &mut blocked_remote_urls,
+        &mut trackers,
+    );
 
     // 3. Build ultra-locked HTML fallback with ALL remote image `src` replaced by safe empty placeholder
     let fallback_html = strip_remote_img_src(&cleaned_html);
 
     SafeDocument {
+        ast_version: SAFE_AST_VERSION,
         blocks,
         links,
         blocked_remote_urls,
         trackers,
         sanitized_html_fallback: Some(fallback_html),
     }
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "center"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn flush_runs(runs: &mut Vec<SafeTextRun>, blocks: &mut Vec<SafeBlock>) {
+    if !runs.is_empty() {
+        let taken = std::mem::take(runs);
+        let has_visible = taken.iter().any(|r| !r.text.trim().is_empty());
+        if has_visible {
+            blocks.push(SafeBlock::Paragraph { runs: taken });
+        }
+    }
+}
+
+/// Walk children of a container while coalescing adjacent inline runs (`text`, `b`, `span`, `a`, `br`)
+/// and ALWAYS flushing text BEFORE emitting any `<img>` or block child so document order is preserved 100%.
+fn walk_children_preserving_order(
+    parent: ElementRef<'_>,
+    depth: usize,
+    blocks: &mut Vec<SafeBlock>,
+    links: &mut Vec<ExtractedLink>,
+    blocked_remote: &mut Vec<String>,
+    trackers: &mut Vec<TrackerHit>,
+) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
+    let mut pending_runs: Vec<SafeTextRun> = Vec::new();
+    for child in parent.children() {
+        match child.value() {
+            Node::Text(t) => {
+                let s = normalize_ws(&t.text);
+                if !s.is_empty() {
+                    pending_runs.push(SafeTextRun {
+                        text: s,
+                        bold: false,
+                        italic: false,
+                        code: false,
+                        link_href: None,
+                    });
+                }
+            }
+            Node::Element(el) => {
+                let name = el.name();
+                if is_block_tag(name) || name == "img" {
+                    flush_runs(&mut pending_runs, blocks);
+                    walk_node(child, depth + 1, blocks, links, blocked_remote, trackers);
+                } else {
+                    collect_inline_node(
+                        child,
+                        depth + 1,
+                        false,
+                        false,
+                        false,
+                        None,
+                        &mut pending_runs,
+                        links,
+                        blocks,
+                        blocked_remote,
+                        trackers,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_runs(&mut pending_runs, blocks);
 }
 
 fn walk_node(
@@ -369,11 +492,11 @@ fn walk_node(
     }
     match node.value() {
         Node::Text(t) => {
-            let trimmed = t.text.trim();
+            let trimmed = normalize_ws(&t.text);
             if !trimmed.is_empty() {
                 blocks.push(SafeBlock::Paragraph {
                     runs: vec![SafeTextRun {
-                        text: trimmed.to_owned(),
+                        text: trimmed,
                         bold: false,
                         italic: false,
                         code: false,
@@ -393,6 +516,15 @@ fn walk_node(
                     if !text.is_empty() {
                         blocks.push(SafeBlock::Heading { level, text });
                     }
+                    // Also preserve any images or links nested inside a heading
+                    for c in node.children() {
+                        if let Some(child_el) = ElementRef::wrap(c) {
+                            if child_el.value().name() == "img" {
+                                handle_image_element(child_el, None, blocks, blocked_remote, trackers);
+                            }
+                        }
+                    }
+                    collect_links_from_el(el_ref, links);
                 }
                 "hr" => blocks.push(SafeBlock::Divider),
                 "pre" => {
@@ -403,9 +535,14 @@ fn walk_node(
                 }
                 "blockquote" => {
                     let mut inner = Vec::new();
-                    for c in node.children() {
-                        walk_node(c, depth + 1, &mut inner, links, blocked_remote, trackers);
-                    }
+                    walk_children_preserving_order(
+                        el_ref,
+                        depth + 1,
+                        &mut inner,
+                        links,
+                        blocked_remote,
+                        trackers,
+                    );
                     if !inner.is_empty() {
                         blocks.push(SafeBlock::Quote { blocks: inner });
                     }
@@ -413,6 +550,7 @@ fn walk_node(
                 "ul" | "ol" => {
                     let ordered = el.name() == "ol";
                     let mut items = Vec::new();
+                    let mut list_images = Vec::new();
                     for c in node.children() {
                         if let Some(li) = ElementRef::wrap(c) {
                             if li.value().name() == "li" {
@@ -421,20 +559,36 @@ fn walk_node(
                                     items.push(t);
                                 }
                                 collect_links_from_el(li, links);
+                                // Preserve any images inside <li>
+                                for desc in li.descendants() {
+                                    if let Some(d_el) = ElementRef::wrap(desc) {
+                                        if d_el.value().name() == "img" {
+                                            handle_image_element(
+                                                d_el,
+                                                None,
+                                                &mut list_images,
+                                                blocked_remote,
+                                                trackers,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     if !items.is_empty() {
                         blocks.push(SafeBlock::List { ordered, items });
                     }
+                    blocks.extend(list_images);
                 }
                 "img" => {
-                    handle_image_element(el_ref, blocks, blocked_remote, trackers);
+                    handle_image_element(el_ref, None, blocks, blocked_remote, trackers);
                 }
-                "p" | "tr" => {
+                "p" => {
                     let mut runs = Vec::new();
                     collect_inline_runs(
                         node,
+                        depth + 1,
                         false,
                         false,
                         false,
@@ -445,34 +599,35 @@ fn walk_node(
                         blocked_remote,
                         trackers,
                     );
-                    if !runs.is_empty() {
-                        blocks.push(SafeBlock::Paragraph { runs });
-                    }
+                    flush_runs(&mut runs, blocks);
                 }
                 "a" => {
-                    let href = el.attr("href").unwrap_or("").to_owned();
-                    let text = collect_text(el_ref);
-                    if !href.is_empty() {
-                        links.push(ExtractedLink {
-                            visible_text: text.clone(),
-                            href: href.clone(),
-                        });
-                        blocks.push(SafeBlock::Paragraph {
-                            runs: vec![SafeTextRun {
-                                text: if text.is_empty() { href.clone() } else { text },
-                                bold: false,
-                                italic: false,
-                                code: false,
-                                link_href: Some(href),
-                            }],
-                        });
-                    }
+                    let mut runs = Vec::new();
+                    collect_inline_node(
+                        node,
+                        depth + 1,
+                        false,
+                        false,
+                        false,
+                        None,
+                        &mut runs,
+                        links,
+                        blocks,
+                        blocked_remote,
+                        trackers,
+                    );
+                    flush_runs(&mut runs, blocks);
                 }
                 _ => {
-                    // Container (`div`, `table`, `tbody`, `td`, `span`, etc.): recurse children
-                    for c in node.children() {
-                        walk_node(c, depth + 1, blocks, links, blocked_remote, trackers);
-                    }
+                    // Containers (`table`, `tbody`, `tr`, `td`, `th`, `div`, `section`, `center`, etc.)
+                    walk_children_preserving_order(
+                        el_ref,
+                        depth + 1,
+                        blocks,
+                        links,
+                        blocked_remote,
+                        trackers,
+                    );
                 }
             }
         }
@@ -481,8 +636,9 @@ fn walk_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_inline_runs(
-    node: ego_tree::NodeRef<'_, Node>,
+fn collect_inline_node(
+    child: ego_tree::NodeRef<'_, Node>,
+    depth: usize,
     bold: bool,
     italic: bool,
     code: bool,
@@ -493,107 +649,196 @@ fn collect_inline_runs(
     blocked_remote: &mut Vec<String>,
     trackers: &mut Vec<TrackerHit>,
 ) {
-    for child in node.children() {
-        match child.value() {
-            Node::Text(t) => {
-                let s = normalize_ws(&t.text);
-                if !s.is_empty() {
-                    runs.push(SafeTextRun {
-                        text: s,
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
+    match child.value() {
+        Node::Text(t) => {
+            let s = normalize_ws(&t.text);
+            if !s.is_empty() {
+                runs.push(SafeTextRun {
+                    text: s,
+                    bold,
+                    italic,
+                    code,
+                    link_href: link_href.map(|h| h.to_owned()),
+                });
+            }
+        }
+        Node::Element(el) => {
+            let Some(el_ref) = ElementRef::wrap(child) else {
+                return;
+            };
+            match el.name() {
+                "strong" | "b" => collect_inline_runs(
+                    child, depth + 1, true, italic, code, link_href, runs, links, blocks, blocked_remote, trackers,
+                ),
+                "em" | "i" => collect_inline_runs(
+                    child, depth + 1, bold, true, code, link_href, runs, links, blocks, blocked_remote, trackers,
+                ),
+                "code" => collect_inline_runs(
+                    child, depth + 1, bold, italic, true, link_href, runs, links, blocks, blocked_remote, trackers,
+                ),
+                "br" => runs.push(SafeTextRun {
+                    text: "\n".into(),
+                    bold: false,
+                    italic: false,
+                    code: false,
+                    link_href: None,
+                }),
+                "a" => {
+                    let href = el.attr("href").unwrap_or("").trim();
+                    let vis = collect_text(el_ref);
+                    if !href.is_empty() {
+                        links.push(ExtractedLink {
+                            visible_text: vis,
+                            href: href.to_owned(),
+                        });
+                    }
+                    collect_inline_runs(
+                        child,
+                        depth + 1,
                         bold,
                         italic,
                         code,
-                        link_href: link_href.map(|h| h.to_owned()),
-                    });
+                        if href.is_empty() { link_href } else { Some(href) },
+                        runs,
+                        links,
+                        blocks,
+                        blocked_remote,
+                        trackers,
+                    );
                 }
-            }
-            Node::Element(el) => {
-                let Some(el_ref) = ElementRef::wrap(child) else {
-                    continue;
-                };
-                match el.name() {
-                    "strong" | "b" => collect_inline_runs(
-                        child, true, italic, code, link_href, runs, links, blocks, blocked_remote, trackers,
-                    ),
-                    "em" | "i" => collect_inline_runs(
-                        child, bold, true, code, link_href, runs, links, blocks, blocked_remote, trackers,
-                    ),
-                    "code" => collect_inline_runs(
-                        child, bold, italic, true, link_href, runs, links, blocks, blocked_remote, trackers,
-                    ),
-                    "br" => runs.push(SafeTextRun {
-                        text: "\n".into(),
-                        bold: false,
-                        italic: false,
-                        code: false,
-                        link_href: None,
-                    }),
-                    "a" => {
-                        let href = el.attr("href").unwrap_or("");
-                        let vis = collect_text(el_ref);
-                        if !href.is_empty() {
-                            links.push(ExtractedLink {
-                                visible_text: vis,
-                                href: href.to_owned(),
-                            });
-                        }
+                "img" => {
+                    // CRITICAL: Flush any text runs BEFORE this image so images stay in exact document order!
+                    flush_runs(runs, blocks);
+                    handle_image_element(el_ref, link_href, blocks, blocked_remote, trackers);
+                }
+                name if is_block_tag(name) => {
+                    // Nested block inside an inline wrapper (e.g. <a><div><img></div></a>): flush and recurse cleanly!
+                    flush_runs(runs, blocks);
+                    if link_href.is_some() {
                         collect_inline_runs(
-                            child,
-                            bold,
-                            italic,
-                            code,
-                            if href.is_empty() { link_href } else { Some(href) },
-                            runs,
-                            links,
-                            blocks,
-                            blocked_remote,
-                            trackers,
+                            child, depth + 1, bold, italic, code, link_href, runs, links, blocks, blocked_remote, trackers,
                         );
+                        flush_runs(runs, blocks);
+                    } else {
+                        walk_node(child, depth + 1, blocks, links, blocked_remote, trackers);
                     }
-                    "img" => handle_image_element(el_ref, blocks, blocked_remote, trackers),
-                    _ => collect_inline_runs(
-                        child, bold, italic, code, link_href, runs, links, blocks, blocked_remote, trackers,
-                    ),
                 }
+                _ => collect_inline_runs(
+                    child, depth + 1, bold, italic, code, link_href, runs, links, blocks, blocked_remote, trackers,
+                ),
             }
-            _ => {}
         }
+        _ => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inline_runs(
+    node: ego_tree::NodeRef<'_, Node>,
+    depth: usize,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    link_href: Option<&str>,
+    runs: &mut Vec<SafeTextRun>,
+    links: &mut Vec<ExtractedLink>,
+    blocks: &mut Vec<SafeBlock>,
+    blocked_remote: &mut Vec<String>,
+    trackers: &mut Vec<TrackerHit>,
+) {
+    if depth > MAX_AST_DEPTH {
+        return;
+    }
+    for child in node.children() {
+        collect_inline_node(
+            child,
+            depth,
+            bold,
+            italic,
+            code,
+            link_href,
+            runs,
+            links,
+            blocks,
+            blocked_remote,
+            trackers,
+        );
+    }
+}
+
+fn parse_html_dimension(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim().to_ascii_lowercase();
+    let num_str = s.trim_end_matches("px").trim();
+    if num_str.ends_with('%') || num_str.is_empty() {
+        return None;
+    }
+    let val = num_str.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 1.0 || val > 4096.0 {
+        return None;
+    }
+    Some(val.round() as u32)
+}
+
+fn clean_image_url(raw: &str) -> String {
+    // Strip embedded control chars (e.g. quoted-printable soft line wraps) and decode accidental double `&amp;`
+    let no_ctrl: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    no_ctrl.replace("&amp;", "&")
 }
 
 fn handle_image_element(
     el_ref: ElementRef<'_>,
+    link_href: Option<&str>,
     blocks: &mut Vec<SafeBlock>,
     blocked_remote: &mut Vec<String>,
     trackers: &mut Vec<TrackerHit>,
 ) {
     let el = el_ref.value();
-    let src = el.attr("src").unwrap_or("").trim();
+    let src = clean_image_url(el.attr("src").unwrap_or(""));
     let alt = el.attr("alt").unwrap_or("").trim().to_owned();
+    let width = parse_html_dimension(el.attr("width"));
+    let height = parse_html_dimension(el.attr("height"));
+    let link = link_href
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned());
+
     if src.is_empty() {
         return;
     }
-    if let Some(cid) = src.strip_prefix("cid:") {
+    if let Some(cid) = src.strip_prefix("cid:").or_else(|| src.strip_prefix("CID:")) {
         blocks.push(SafeBlock::InlineImage {
-            content_id: cid.to_owned(),
+            content_id: cid.trim().to_owned(),
             alt,
+            width,
+            height,
+            link_href: link,
         });
         return;
     }
     if src.starts_with("http://") || src.starts_with("https://") {
-        let tracker_reason = detect_tracking_pixel(src, el.attr("width"), el.attr("height"));
+        let tracker_reason = detect_tracking_pixel(&src, el.attr("width"), el.attr("height"));
         let is_tracker = tracker_reason.is_some();
         if let Some(reason) = tracker_reason {
             trackers.push(TrackerHit {
-                url: src.to_owned(),
+                url: src.clone(),
                 reason,
             });
         }
-        blocked_remote.push(src.to_owned());
+        blocked_remote.push(src.clone());
         blocks.push(SafeBlock::ImageBlocked {
             alt,
-            remote_url: src.to_owned(),
+            remote_url: src,
             is_tracker,
+            width,
+            height,
+            link_href: link,
         });
     }
 }
@@ -685,6 +930,7 @@ fn plain_text_to_safe_document(plain: &str) -> SafeDocument {
     }
 
     SafeDocument {
+        ast_version: SAFE_AST_VERSION,
         blocks,
         links,
         blocked_remote_urls: Vec::new(),
@@ -954,5 +1200,62 @@ mod tests {
         assert_eq!(parsed.attachments[0].filename, "winmail.dat");
         assert_eq!(parsed.attachments[0].declared_mime, "application/ms-tnef");
         assert_eq!(parsed.attachments[0].bytes, vec![0x78, 0x9F, 0x3E, 0x22, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn preserves_exact_image_order_and_linked_images_inside_tables() {
+        let html = r#"
+            <table><tbody><tr><td>
+                <p>Intro paragraph before first image.</p>
+                <a href="https://shop.example.com/deal">
+                    <img src="https://cdn.example.com/hero.jpg?a=1&amp;b=2" alt="Hero Banner" width="600" height="300">
+                </a>
+                <p>Middle text between <img src="https://cdn.example.com/inline.png" alt="Mid"> two images.</p>
+                <div><a href="https://shop.example.com/footer"><img src="cid:logo1@example.com" alt="Logo" width="120"></a></div>
+                <p>Closing paragraph after all images.</p>
+            </td></tr></tbody></table>
+        "#;
+        let doc = html_to_safe_document(html);
+        assert_eq!(doc.ast_version, SAFE_AST_VERSION);
+
+        let kinds: Vec<String> = doc
+            .blocks
+            .iter()
+            .map(|b| match b {
+                SafeBlock::Paragraph { runs } => format!(
+                    "P:{}",
+                    runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ")
+                ),
+                SafeBlock::ImageBlocked {
+                    remote_url,
+                    width,
+                    height,
+                    link_href,
+                    ..
+                } => format!("IMG:{remote_url}|{width:?}x{height:?}|{link_href:?}"),
+                SafeBlock::InlineImage {
+                    content_id,
+                    width,
+                    link_href,
+                    ..
+                } => format!("CID:{content_id}|{width:?}|{link_href:?}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+
+        assert_eq!(kinds.len(), 7, "Unexpected block sequence: {kinds:?}");
+        assert!(kinds[0].starts_with("P:Intro paragraph before first image."));
+        assert_eq!(
+            kinds[1],
+            "IMG:https://cdn.example.com/hero.jpg?a=1&b=2|Some(600)xSome(300)|Some(\"https://shop.example.com/deal\")"
+        );
+        assert!(kinds[2].starts_with("P:Middle text between"));
+        assert_eq!(kinds[3], "IMG:https://cdn.example.com/inline.png|None×None|None".replace('×', "x"));
+        assert!(kinds[4].starts_with("P:two images."));
+        assert_eq!(
+            kinds[5],
+            "CID:logo1@example.com|Some(120)|Some(\"https://shop.example.com/footer\")"
+        );
+        assert!(kinds[6].starts_with("P:Closing paragraph after all images."));
     }
 }
