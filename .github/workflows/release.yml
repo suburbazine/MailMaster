@@ -21,7 +21,6 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      section: ${{ steps.extract.outputs.section }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -52,19 +51,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$REF" >> "$GITHUB_OUTPUT"
 
-      - name: Extract changelog section
+      - name: Validate changelog section exists
         id: extract
         env:
           REF: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          section=$(bash scripts/changelog-section.sh "$REF")
-          echo "$section"
-          {
-            echo "section<<CHANGELOG_EOF"
-            echo "$section"
-            echo "CHANGELOG_EOF"
-          } >> "$GITHUB_OUTPUT"
+          bash scripts/changelog-section.sh "$REF" >/dev/null
+          echo "Changelog section for $REF verified."
 
   # Gate the release on full Rust + Flutter tests before signing anything.
   verify:
@@ -480,12 +474,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.changelog.outputs.tag }}
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
           path: staging
 
-      - name: Assemble release files & SHA256SUMS.txt
+      - name: Assemble release files, SHA256SUMS.txt & release notes
+        env:
+          TAG: ${{ needs.changelog.outputs.tag }}
+          VER: ${{ needs.changelog.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -495,33 +496,27 @@ jobs:
           cp staging/macos-arm64/* dist/
           (cd dist && sha256sum MailMaster-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
+          {
+            printf '## What'\''s Changed\n\n'
+            bash scripts/changelog-section.sh "$TAG"
+            printf '\n\n## Verifying Signatures & Checksums\n\n'
+            printf -- '- **Windows (Authenticode, Xtremission LLC):** Both `MailMaster-v%s-windows-x64-Setup.exe` and `mailmaster.exe` / `mailmaster_core.dll` inside `MailMaster-v%s-windows-x64.zip` are Authenticode-signed and RFC 3161 timestamped via Azure Artifact Signing:\n' "$VER" "$VER"
+            printf '  ```powershell\n  Get-AuthenticodeSignature .\\MailMaster-v%s-windows-x64-Setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate\n  ```\n' "$VER"
+            printf -- '- **Android (V1/V2/V3 APK Signature):** Verify `MailMaster-v%s-android-release.apk`:\n' "$VER"
+            printf '  ```bash\n  apksigner verify --print-certs MailMaster-v%s-android-release.apk\n  ```\n' "$VER"
+            printf -- '- **SHA-256 Checksums:**\n'
+            printf '  ```bash\n  sha256sum -c SHA256SUMS.txt --ignore-missing\n  ```\n\n'
+            printf 'See [docs/RELEASING.md](docs/RELEASING.md) for full build and signing details. Licensed under **GNU GPLv3**.\n'
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.changelog.outputs.tag }}
           name: MailMaster ${{ needs.changelog.outputs.tag }}
           draft: false
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/MailMaster-*
             dist/SHA256SUMS.txt
-          body: |
-            ## What's Changed
-
-            ${{ needs.changelog.outputs.section }}
-
-            ## Verifying Signatures & Checksums
-
-            - **Windows (Authenticode, Xtremission LLC):** Both `MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64-Setup.exe` and `mailmaster.exe` / `mailmaster_core.dll` inside `MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64.zip` are Authenticode-signed and RFC 3161 timestamped via Azure Artifact Signing:
-              ```powershell
-              Get-AuthenticodeSignature .\MailMaster-v${{ needs.changelog.outputs.version }}-windows-x64-Setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
-              ```
-            - **Android (V1/V2/V3 APK Signature):** Verify `MailMaster-v${{ needs.changelog.outputs.version }}-android-release.apk`:
-              ```bash
-              apksigner verify --print-certs MailMaster-v${{ needs.changelog.outputs.version }}-android-release.apk
-              ```
-            - **SHA-256 Checksums:**
-              ```bash
-              sha256sum -c SHA256SUMS.txt --ignore-missing
-              ```
-
-            See [docs/RELEASING.md](docs/RELEASING.md) for full build and signing details. Licensed under **GNU GPLv3**.

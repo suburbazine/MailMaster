@@ -2,6 +2,20 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.4] - 2026-12-02
+
+### Added
+- **Per-Account Rspamd Spam Profile Controls (`RspamdProfileCard` + `core-mailcow` + `core-ffi`):**
+  - Each authenticated Mailcow user can tune their own spam restrictiveness inside **Mailcow Security** without affecting any other mailbox on the server (working seamlessly over zero-key OAuth2 Bearer tokens or an optional Admin API key).
+  - Includes 4 one-click strictness presets (**Permissive `10/20`**, **Server Default `8/15`**, **Strict `5/11`**, **Maximum `3.5/8`**), a 3-zone visual score spectrum bar, fine-tune Spam/Junk and Reject/Quarantine sliders (showing derived Greylist score), and one-click reset to server defaults.
+  - Exposes per-mailbox **Quarantine Capture Mode** (`Rejected Only` / `Flagged Spam` / `All Spam + Rejected`) and **Quarantine Digest Email** cadence (`Never` / `Hourly` / `Daily` / `Weekly`).
+  - Adds a full **Per-Account Allowlist (`-999`) & Blocklist (`+999`)** manager for exact senders or domain wildcards (`*@domain.tld`), clearly labeling read-only domain-inherited rules while allowing instant removal of user-owned rules.
+
+### Changed
+- **Collapsible Hamburger Sidebar Menu (`HomeShell`):** Collapsed the 7-item left navigation menu behind a compact burger (`☰`) header bar and desktop AppBar toggle (auto-collapsing after selecting a view) and unified **Accounts** and **Folders** into a single scrollable list right below it so accounts and folders stay immediately visible.
+- **Account-Scoped View Preservation:** Switching accounts in the left sidebar while viewing **Mailcow Security**, **Calendar**, **Contacts**, **Rules**, or **Threat Scanner** now keeps you on that view and reloads it for the selected account.
+- **Release Pipeline Notes Reliability:** Updated `.github/workflows/release.yml` to build `dist/RELEASE_NOTES.md` directly in the `publish` job (`body_path`) so GitHub Actions never strips changelog sections via job-output masking.
+
 ## [0.2.3] - 2026-12-02
 
 ### Added
