@@ -117,6 +117,41 @@ pub struct MessageSummaryRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountThreatRow {
+    pub message_id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub folder_imap_name: String,
+    pub folder_display_name: String,
+    pub folder_role: String,
+    pub imap_uid: u32,
+    pub subject: String,
+    pub from_display: String,
+    pub from_address: String,
+    pub date_unix: i64,
+    pub snippet: String,
+    pub threat_level: String,
+    pub rspamd_score: Option<f64>,
+    pub has_attachments: bool,
+    pub has_raw_blob: bool,
+    pub security_report_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedRawBlobRow {
+    pub message_id: String,
+    pub folder_id: String,
+    pub folder_imap_name: String,
+    pub folder_display_name: String,
+    pub folder_role: String,
+    pub imap_uid: u32,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub date_unix: i64,
+    pub raw_eml_blob_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageFullDetailRow {
     pub id: String,
     pub account_id: String,
@@ -991,6 +1026,139 @@ impl EncryptedStore {
         Self::rows_to_summaries(rows)
     }
 
+    /// List all cached messages across `account_id` flagged `critical`, `high`, or `medium`,
+    /// ordered highest severity first then newest first.
+    pub fn list_account_flagged_threats(
+        &self,
+        account_id: &str,
+        include_junk_and_trash: bool,
+        limit: usize,
+    ) -> Result<Vec<AccountThreatRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let sql = if include_junk_and_trash {
+            r#"SELECT m.id, m.account_id, m.folder_id, f.imap_name, f.display_name, f.role,
+                      m.imap_uid, m.subject, m.from_display, m.from_address, m.date_unix,
+                      m.snippet, m.threat_level, m.rspamd_score, m.has_attachments,
+                      CASE WHEN m.raw_eml_blob_id IS NOT NULL AND length(m.raw_eml_blob_id) > 0 THEN 1 ELSE 0 END,
+                      m.security_report_json
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               WHERE m.account_id = ?1
+                 AND m.threat_level IN ('critical', 'high', 'medium')
+               ORDER BY CASE m.threat_level
+                   WHEN 'critical' THEN 0
+                   WHEN 'high' THEN 1
+                   WHEN 'medium' THEN 2
+                   ELSE 3
+               END, m.date_unix DESC
+               LIMIT ?2"#
+        } else {
+            r#"SELECT m.id, m.account_id, m.folder_id, f.imap_name, f.display_name, f.role,
+                      m.imap_uid, m.subject, m.from_display, m.from_address, m.date_unix,
+                      m.snippet, m.threat_level, m.rspamd_score, m.has_attachments,
+                      CASE WHEN m.raw_eml_blob_id IS NOT NULL AND length(m.raw_eml_blob_id) > 0 THEN 1 ELSE 0 END,
+                      m.security_report_json
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               WHERE m.account_id = ?1
+                 AND m.threat_level IN ('critical', 'high', 'medium')
+                 AND f.role NOT IN ('junk', 'trash')
+               ORDER BY CASE m.threat_level
+                   WHEN 'critical' THEN 0
+                   WHEN 'high' THEN 1
+                   WHEN 'medium' THEN 2
+                   ELSE 3
+               END, m.date_unix DESC
+               LIMIT ?2"#
+        };
+        let rows = db.query(sql, &[account_id.into(), (limit as i64).into()])?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(AccountThreatRow {
+                message_id: r.get_text(0)?,
+                account_id: r.get_text(1)?,
+                folder_id: r.get_text(2)?,
+                folder_imap_name: r.get_text(3)?,
+                folder_display_name: r.get_text(4)?,
+                folder_role: r.get_text(5)?,
+                imap_uid: r.get_i64(6)? as u32,
+                subject: r.get_text(7)?,
+                from_display: r.get_text(8)?,
+                from_address: r.get_text(9)?,
+                date_unix: r.get_i64(10)?,
+                snippet: r.get_text(11)?,
+                threat_level: r.get_text(12)?,
+                rspamd_score: r.get_f64(13).ok(),
+                has_attachments: r.get_bool(14)?,
+                has_raw_blob: r.get_bool(15)?,
+                security_report_json: r.get_text(16)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return all locally cached messages for `account_id` that already have an encrypted raw
+    /// `.eml` blob in `EncryptedBlobVault`, so full-account threat scans can re-evaluate them
+    /// locally with zero IMAP network overhead.
+    pub fn list_account_cached_raw_blobs(
+        &self,
+        account_id: &str,
+        single_folder: Option<&str>,
+        include_junk_and_trash: bool,
+        since_unix: Option<i64>,
+    ) -> Result<Vec<CachedRawBlobRow>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT m.id, m.folder_id, f.imap_name, f.display_name, f.role,
+                      m.imap_uid, m.is_read, m.is_starred, m.date_unix, m.raw_eml_blob_id
+               FROM messages m
+               JOIN folders f ON f.id = m.folder_id
+               WHERE m.account_id = ?1
+                 AND m.raw_eml_blob_id IS NOT NULL
+                 AND length(m.raw_eml_blob_id) > 0
+               ORDER BY m.date_unix DESC"#,
+            &[account_id.into()],
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            let imap_name = r.get_text(2)?;
+            let role = r.get_text(4)?;
+            let date_unix = r.get_i64(8)?;
+            if let Some(target) = single_folder {
+                let matches_folder = imap_name == target
+                    || (target.eq_ignore_ascii_case("INBOX") && imap_name.eq_ignore_ascii_case("INBOX"));
+                if !matches_folder {
+                    continue;
+                }
+            } else {
+                if role == "drafts" {
+                    continue;
+                }
+                if !include_junk_and_trash && (role == "junk" || role == "trash") {
+                    continue;
+                }
+            }
+            if let Some(cutoff) = since_unix {
+                if date_unix > 0 && date_unix < cutoff {
+                    continue;
+                }
+            }
+            out.push(CachedRawBlobRow {
+                message_id: r.get_text(0)?,
+                folder_id: r.get_text(1)?,
+                folder_imap_name: imap_name,
+                folder_display_name: r.get_text(3)?,
+                folder_role: role,
+                imap_uid: r.get_i64(5)? as u32,
+                is_read: r.get_bool(6)?,
+                is_starred: r.get_bool(7)?,
+                date_unix,
+                raw_eml_blob_id: r.get_text(9)?,
+            });
+        }
+        Ok(out)
+    }
+
     fn rows_to_summaries(rows: Vec<sqlcipher::SqlRow>) -> Result<Vec<MessageSummaryRow>, StorageError> {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
@@ -1702,6 +1870,104 @@ mod tests {
         // Live INBOX message & FTS5 entry + acc-2's folder remain intact
         assert_eq!(reopened.search_messages("CANARY", 10).expect("live fts").len(), 1);
         assert_eq!(reopened.list_folders("acc-2").expect("acc2 folders").len(), 1);
+
+        // Verify list_account_flagged_threats sorts critical > high > medium and respects Junk toggle
+        reopened
+            .upsert_folder("acc-1:Junk", "acc-1", "Junk", "Junk", "junk", 1, 1)
+            .expect("junk folder");
+        reopened
+            .upsert_message(
+                "m-threat-med",
+                "acc-1",
+                "f-inbox",
+                401,
+                "Suspicious Link",
+                "Alert",
+                "alert@example.invalid",
+                None,
+                "[]",
+                "[]",
+                1_796_260_000,
+                "med",
+                "med",
+                "[]",
+                None,
+                false,
+                false,
+                false,
+                0,
+                "medium",
+                r#"{"findings":[{"title":"Deceptive link"}]}"#,
+                Some(4.0),
+            )
+            .expect("med threat");
+        reopened
+            .upsert_message(
+                "m-threat-crit",
+                "acc-1",
+                "f-inbox",
+                402,
+                "Wire Fraud Attempt",
+                "CEO",
+                "ceo@spoof.invalid",
+                None,
+                "[]",
+                "[]",
+                1_796_255_000,
+                "crit",
+                "crit",
+                "[]",
+                None,
+                false,
+                true,
+                false,
+                0,
+                "critical",
+                r#"{"findings":[{"title":"Homograph domain"}]}"#,
+                Some(12.0),
+            )
+            .expect("crit threat");
+        reopened
+            .upsert_message(
+                "m-threat-junk",
+                "acc-1",
+                "acc-1:Junk",
+                403,
+                "Already In Junk",
+                "Spam",
+                "spam@junk.invalid",
+                None,
+                "[]",
+                "[]",
+                1_796_265_000,
+                "junk",
+                "junk",
+                "[]",
+                None,
+                false,
+                false,
+                false,
+                0,
+                "high",
+                "{}",
+                Some(9.0),
+            )
+            .expect("junk threat");
+
+        let no_junk = reopened
+            .list_account_flagged_threats("acc-1", false, 50)
+            .expect("threats no junk");
+        assert_eq!(no_junk.len(), 2);
+        assert_eq!(no_junk[0].message_id, "m-threat-crit");
+        assert_eq!(no_junk[1].message_id, "m-threat-med");
+
+        let with_junk = reopened
+            .list_account_flagged_threats("acc-1", true, 50)
+            .expect("threats with junk");
+        assert_eq!(with_junk.len(), 3);
+        assert_eq!(with_junk[0].message_id, "m-threat-crit");
+        assert_eq!(with_junk[1].message_id, "m-threat-junk");
+        assert_eq!(with_junk[2].message_id, "m-threat-med");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

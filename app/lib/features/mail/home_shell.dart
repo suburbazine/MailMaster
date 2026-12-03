@@ -12,6 +12,7 @@ import '../calendar/calendar_view.dart';
 import '../contacts/contacts_view.dart';
 import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
+import '../security/threat_scanner_view.dart';
 import '../settings/settings_view.dart';
 import 'compose_dialog.dart';
 import 'message_viewer.dart';
@@ -345,47 +346,53 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  Future<void> _seedThreatLab() async {
-    rust_api.AccountDto? acc = _activeAccount;
-    if (acc == null) {
-      acc = await rust_api.saveAccount(
-        displayName: 'Security Threat Lab',
-        email: 'lab@example.com',
-        accountKind: 'standard_imap',
-        authMethod: 'password',
-        imapHost: 'mail.example.com',
-        imapPort: 993,
-        imapTlsMode: 'implicit_tls',
-        smtpHost: 'mail.example.com',
-        smtpPort: 465,
-        smtpTlsMode: 'implicit_tls',
-        username: 'lab@example.com',
-        password: '',
-        mailcowBaseUrl: null,
-        mailcowApiKey: null,
-        pinnedSpkiSha256: null,
-        pendingOauthId: null,
-      );
-      _accounts = await rust_api.listAccounts();
-      _activeAccount = acc;
-    }
-
-    final outcome = await rust_api.seedSecurityThreatLab(accountId: acc.id);
-    final msgs = await rust_api.listFolderMessages(
-      folderId: outcome.inboxFolderId,
-      limit: 50,
-    );
-    if (!mounted) return;
-    setState(() {
-      _activeFolderImapName = 'INBOX';
-      _resetMessageBuffer(msgs);
-      _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
-      _navIndex = 0;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Loaded ${outcome.messagesSynced} threat-lab emails (${outcome.highRiskFlagged} high/critical caught by Rust engine)',
+  Future<void> _inspectThreatHit(rust_api.AccountThreatHitDto hit) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (detailCtx) => Scaffold(
+          body: SafeArea(
+            child: MessageViewer(
+              messageId: hit.messageId,
+              showBackButton: true,
+              isInSpamFolder: hit.folderRole == 'junk',
+              activeAccountEmail: _activeAccount?.email,
+              folders: _folders,
+              onReply: (detail) {
+                Navigator.of(detailCtx).pop();
+                _replyToDetail(detail);
+              },
+              onReplyAll: (detail) {
+                Navigator.of(detailCtx).pop();
+                _replyAllToDetail(detail);
+              },
+              onForward: (detail) {
+                Navigator.of(detailCtx).pop();
+                _forwardDetail(detail);
+              },
+              onReportSpam: (detail) async {
+                await _reportSpamIds([detail.id]);
+                if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+              },
+              onNotSpam: (detail, wl) async {
+                await _markNotSpamIds([detail.id], whitelistSender: wl);
+                if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+              },
+              onMoveToFolder: (detail, target) async {
+                await _moveIdsToFolder([detail.id], target);
+                if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+              },
+              onDelete: (detail) async {
+                await _deleteIds([detail.id]);
+                if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+              },
+              onToggleStar: (detail, star) => _setFlagsOnIds([detail.id], isStarred: star),
+              onMarkUnread: (detail) async {
+                await _setFlagsOnIds([detail.id], isRead: false);
+                if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+              },
+              onCreateRuleFromMessage: _openCreateRuleFromMessage,
+            ),
+          ),
         ),
       ),
     );
@@ -916,6 +923,7 @@ class _HomeShellState extends State<HomeShell> {
                         2 => 'Contacts',
                         3 => 'Rules',
                         4 => 'Mailcow',
+                        5 => 'Threat Scanner',
                         _ => 'Settings',
                       },
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
@@ -982,12 +990,21 @@ class _HomeShellState extends State<HomeShell> {
                 : const Icon(Icons.sync_rounded, size: 21),
           ),
           IconButton(
-            tooltip: 'Appearance & Layout Settings',
+            tooltip: 'Account Threat Scanner',
             onPressed: () => setState(() => _navIndex = _navIndex == 5 ? 0 : 5),
+            icon: Icon(
+              Icons.radar_rounded,
+              size: 21,
+              color: _navIndex == 5 ? palette.accent : null,
+            ),
+          ),
+          IconButton(
+            tooltip: 'Appearance & Layout Settings',
+            onPressed: () => setState(() => _navIndex = _navIndex == 6 ? 0 : 6),
             icon: Icon(
               Icons.tune_rounded,
               size: 21,
-              color: _navIndex == 5 ? palette.accent : null,
+              color: _navIndex == 6 ? palette.accent : null,
             ),
           ),
           if (_navIndex == 0)
@@ -1002,7 +1019,7 @@ class _HomeShellState extends State<HomeShell> {
             ),
         ],
       ),
-      floatingActionButton: (_navIndex == 1 || _navIndex == 2 || _navIndex == 5)
+      floatingActionButton: (_navIndex == 1 || _navIndex == 2 || _navIndex == 5 || _navIndex == 6)
           ? null
           : (isWide
               ? FloatingActionButton.extended(
@@ -1087,10 +1104,19 @@ class _HomeShellState extends State<HomeShell> {
         ),
         ListTile(
           selected: _navIndex == 5,
+          leading: const Icon(Icons.radar_rounded),
+          title: const Text('Threat Scanner'),
+          onTap: () {
+            setState(() => _navIndex = 5);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
+        ListTile(
+          selected: _navIndex == 6,
           leading: const Icon(Icons.tune_rounded),
           title: const Text('Settings'),
           onTap: () {
-            setState(() => _navIndex = 5);
+            setState(() => _navIndex = 6);
             if (closeDrawer) Navigator.of(context).pop();
           },
         ),
@@ -1230,6 +1256,17 @@ class _HomeShellState extends State<HomeShell> {
         : _buildEmptyViewer(palette);
   }
 
+  Widget _buildThreatScannerPane() {
+    return ThreatScannerView(
+      account: _activeAccount,
+      folders: _folders,
+      activeFolderImapName: _activeFolderImapName,
+      onInspectMessage: _inspectThreatHit,
+      onReportSpamIds: _reportSpamIds,
+      onDeleteIds: _deleteIds,
+    );
+  }
+
   Widget _buildSettingsPane() {
     return SettingsView(
       syncWindowDays: _syncWindowDays,
@@ -1271,6 +1308,8 @@ class _HomeShellState extends State<HomeShell> {
         else if (_navIndex == 4)
           Expanded(child: MailcowToolsView(account: _activeAccount))
         else if (_navIndex == 5)
+          Expanded(child: _buildThreatScannerPane())
+        else if (_navIndex == 6)
           Expanded(child: _buildSettingsPane())
         else if (prefs.readingPanePosition == ReadingPanePosition.hidden)
           Expanded(child: _buildMessageList(openDetailPage: true, prefs: prefs, palette: palette))
@@ -1330,6 +1369,9 @@ class _HomeShellState extends State<HomeShell> {
       return MailcowToolsView(account: _activeAccount);
     }
     if (_navIndex == 5) {
+      return _buildThreatScannerPane();
+    }
+    if (_navIndex == 6) {
       return _buildSettingsPane();
     }
     return _buildMessageList(openDetailPage: true, prefs: prefs, palette: palette);
@@ -1552,11 +1594,13 @@ class _HomeShellState extends State<HomeShell> {
                           ),
                           ActionChip(
                             visualDensity: VisualDensity.compact,
-                            avatar: const Icon(Icons.science_outlined, size: 15),
-                            label: const Text('Threat Lab', style: TextStyle(fontSize: 11.5)),
+                            avatar: const Icon(Icons.radar_rounded, size: 15, color: MailMasterTheme.accentCyan),
+                            label: const Text('Threat Scan', style: TextStyle(fontSize: 11.5)),
                             onPressed: () {
-                              setState(() => _optionsTrayExpanded = false);
-                              _seedThreatLab();
+                              setState(() {
+                                _optionsTrayExpanded = false;
+                                _navIndex = 5;
+                              });
                             },
                           ),
                         ],
@@ -1748,9 +1792,9 @@ class _HomeShellState extends State<HomeShell> {
                                       ? 'Switch back to All to view every message in $_activeFolderImapName.'
                                       : _activeSearchQuery.isNotEmpty
                                           ? 'Try another search term or enable Server Search to query older mail.'
-                                          : 'Connect an email account via OAuth2 (Google / Xtremission / custom portal) or IMAP/SMTP, or load the Security Threat Lab to test XSS, phishing, homograph & attachment defenses.',
+                                          : 'Connect an email account via OAuth2 (Google / Xtremission / custom portal) or IMAP/SMTP to sync your encrypted mailbox.',
                           textAlign: TextAlign.center,
-                          style: const TextStyle(color: Colors.white60, fontSize: 13),
+                          style: TextStyle(color: palette.textSecondary, fontSize: 13),
                         ),
                         if (_activeFilter != _InboxFilter.all) ...[
                           const SizedBox(height: 12),
@@ -1770,11 +1814,12 @@ class _HomeShellState extends State<HomeShell> {
                                 icon: const Icon(Icons.dns_rounded, size: 17),
                                 label: const Text('Add Account'),
                               ),
-                              OutlinedButton.icon(
-                                onPressed: _seedThreatLab,
-                                icon: const Icon(Icons.science_outlined, size: 17),
-                                label: const Text('Load Threat Lab'),
-                              ),
+                              if (_activeAccount != null)
+                                OutlinedButton.icon(
+                                  onPressed: () => setState(() => _navIndex = 5),
+                                  icon: const Icon(Icons.radar_rounded, size: 17),
+                                  label: const Text('Run Threat Scan'),
+                                ),
                             ],
                           ),
                         ],

@@ -32,10 +32,17 @@ abstract class MailMasterBridgeApiImplPlatform
   dco_decode_StreamSink_sync_stream_event_dto_Sse(dynamic raw);
 
   @protected
+  RustStreamSink<ThreatScanEventDto>
+  dco_decode_StreamSink_threat_scan_event_dto_Sse(dynamic raw);
+
+  @protected
   String dco_decode_String(dynamic raw);
 
   @protected
   AccountDto dco_decode_account_dto(dynamic raw);
+
+  @protected
+  AccountThreatHitDto dco_decode_account_threat_hit_dto(dynamic raw);
 
   @protected
   AddressBookDto dco_decode_address_book_dto(dynamic raw);
@@ -45,6 +52,11 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  AccountThreatHitDto dco_decode_box_autoadd_account_threat_hit_dto(
+    dynamic raw,
+  );
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
@@ -117,6 +129,9 @@ abstract class MailMasterBridgeApiImplPlatform
   List<AccountDto> dco_decode_list_account_dto(dynamic raw);
 
   @protected
+  List<AccountThreatHitDto> dco_decode_list_account_threat_hit_dto(dynamic raw);
+
+  @protected
   List<AddressBookDto> dco_decode_list_address_book_dto(dynamic raw);
 
   @protected
@@ -167,6 +182,11 @@ abstract class MailMasterBridgeApiImplPlatform
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  AccountThreatHitDto? dco_decode_opt_box_autoadd_account_threat_hit_dto(
+    dynamic raw,
+  );
+
+  @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
@@ -200,6 +220,9 @@ abstract class MailMasterBridgeApiImplPlatform
   SyncStreamEventDto dco_decode_sync_stream_event_dto(dynamic raw);
 
   @protected
+  ThreatScanEventDto dco_decode_threat_scan_event_dto(dynamic raw);
+
+  @protected
   int dco_decode_u_16(dynamic raw);
 
   @protected
@@ -222,10 +245,19 @@ abstract class MailMasterBridgeApiImplPlatform
   sse_decode_StreamSink_sync_stream_event_dto_Sse(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<ThreatScanEventDto>
+  sse_decode_StreamSink_threat_scan_event_dto_Sse(SseDeserializer deserializer);
+
+  @protected
   String sse_decode_String(SseDeserializer deserializer);
 
   @protected
   AccountDto sse_decode_account_dto(SseDeserializer deserializer);
+
+  @protected
+  AccountThreatHitDto sse_decode_account_threat_hit_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   AddressBookDto sse_decode_address_book_dto(SseDeserializer deserializer);
@@ -237,6 +269,11 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   bool sse_decode_bool(SseDeserializer deserializer);
+
+  @protected
+  AccountThreatHitDto sse_decode_box_autoadd_account_threat_hit_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
@@ -323,6 +360,11 @@ abstract class MailMasterBridgeApiImplPlatform
   List<AccountDto> sse_decode_list_account_dto(SseDeserializer deserializer);
 
   @protected
+  List<AccountThreatHitDto> sse_decode_list_account_threat_hit_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<AddressBookDto> sse_decode_list_address_book_dto(
     SseDeserializer deserializer,
   );
@@ -387,6 +429,11 @@ abstract class MailMasterBridgeApiImplPlatform
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  AccountThreatHitDto? sse_decode_opt_box_autoadd_account_threat_hit_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
@@ -426,6 +473,11 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  ThreatScanEventDto sse_decode_threat_scan_event_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
@@ -456,10 +508,22 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_StreamSink_threat_scan_event_dto_Sse(
+    RustStreamSink<ThreatScanEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
   void sse_encode_account_dto(AccountDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_account_threat_hit_dto(
+    AccountThreatHitDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_address_book_dto(
@@ -475,6 +539,12 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_account_threat_hit_dto(
+    AccountThreatHitDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
@@ -582,6 +652,12 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_account_threat_hit_dto(
+    List<AccountThreatHitDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_address_book_dto(
     List<AddressBookDto> self,
     SseSerializer serializer,
@@ -672,6 +748,12 @@ abstract class MailMasterBridgeApiImplPlatform
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_account_threat_hit_dto(
+    AccountThreatHitDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
@@ -719,6 +801,12 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_sync_stream_event_dto(
     SyncStreamEventDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_threat_scan_event_dto(
+    ThreatScanEventDto self,
     SseSerializer serializer,
   );
 

@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -242,12 +242,40 @@ Future<SyncOutcomeDto> syncAccountFolder({
   limit: limit,
 );
 
-/// Seed neutral security-validation test emails through the real MIME/threat/SQLCipher pipeline
-/// (using neutral `example.com` sandbox addresses — never personal user emails).
-Future<SyncOutcomeDto> seedSecurityThreatLab({required String accountId}) =>
-    MailMasterBridge.instance.api.crateApiSeedSecurityThreatLab(
-      accountId: accountId,
-    );
+/// List already-detected threats (`critical`, `high`, `medium`) across all folders on `account_id`
+/// from encrypted SQLCipher storage (highest severity first, then newest first).
+Future<List<AccountThreatHitDto>> listAccountThreats({
+  required String accountId,
+  required bool includeJunkAndTrash,
+  required int limit,
+}) => MailMasterBridge.instance.api.crateApiListAccountThreats(
+  accountId: accountId,
+  includeJunkAndTrash: includeJunkAndTrash,
+  limit: limit,
+);
+
+/// Stream a real full-account security threat scan across every selected IMAP folder on `account_id`.
+///
+/// - Phase 1: Re-analyzes already-cached encrypted `.eml` blobs locally (zero network cost).
+/// - Phase 2: Streams every remaining message on the IMAP server (`window_days == 0` = all time)
+///   through MailMaster's Rust MIME + security threat engine, persisting flagged threats into
+///   SQLCipher so they can be inspected, reported as spam, or deleted in 1 click without bloating
+///   local storage with safe historical mail.
+/// - Phase 3 (Smart Hybrid mode): Automatically deep-fetches full bodies + attachments for
+///   header-flagged hits to inspect deceptive links, HTML XSS/forms, and risky attachments.
+Stream<ThreatScanEventDto> streamScanAccountThreats({
+  required String accountId,
+  String? singleFolder,
+  required bool includeJunkAndTrash,
+  required int windowDays,
+  required bool deepBodyScan,
+}) => MailMasterBridge.instance.api.crateApiStreamScanAccountThreats(
+  accountId: accountId,
+  singleFolder: singleFolder,
+  includeJunkAndTrash: includeJunkAndTrash,
+  windowDays: windowDays,
+  deepBodyScan: deepBodyScan,
+);
 
 Future<List<MessageSummaryDto>> listFolderMessages({
   required String folderId,
@@ -782,6 +810,89 @@ class AccountDto {
           trustedAuthservId == other.trustedAuthservId &&
           hasMailcowApiKey == other.hasMailcowApiKey &&
           hasOauthTokens == other.hasOauthTokens;
+}
+
+class AccountThreatHitDto {
+  final String messageId;
+  final String accountId;
+  final String folderId;
+  final String folderImapName;
+  final String folderDisplayName;
+  final String folderRole;
+  final int imapUid;
+  final String subject;
+  final String fromDisplay;
+  final String fromAddress;
+  final PlatformInt64 dateUnix;
+  final String snippet;
+  final String threatLevel;
+  final double? rspamdScore;
+  final bool hasAttachments;
+  final List<String> findingTitles;
+  final bool isDeepScanned;
+
+  const AccountThreatHitDto({
+    required this.messageId,
+    required this.accountId,
+    required this.folderId,
+    required this.folderImapName,
+    required this.folderDisplayName,
+    required this.folderRole,
+    required this.imapUid,
+    required this.subject,
+    required this.fromDisplay,
+    required this.fromAddress,
+    required this.dateUnix,
+    required this.snippet,
+    required this.threatLevel,
+    this.rspamdScore,
+    required this.hasAttachments,
+    required this.findingTitles,
+    required this.isDeepScanned,
+  });
+
+  @override
+  int get hashCode =>
+      messageId.hashCode ^
+      accountId.hashCode ^
+      folderId.hashCode ^
+      folderImapName.hashCode ^
+      folderDisplayName.hashCode ^
+      folderRole.hashCode ^
+      imapUid.hashCode ^
+      subject.hashCode ^
+      fromDisplay.hashCode ^
+      fromAddress.hashCode ^
+      dateUnix.hashCode ^
+      snippet.hashCode ^
+      threatLevel.hashCode ^
+      rspamdScore.hashCode ^
+      hasAttachments.hashCode ^
+      findingTitles.hashCode ^
+      isDeepScanned.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountThreatHitDto &&
+          runtimeType == other.runtimeType &&
+          messageId == other.messageId &&
+          accountId == other.accountId &&
+          folderId == other.folderId &&
+          folderImapName == other.folderImapName &&
+          folderDisplayName == other.folderDisplayName &&
+          folderRole == other.folderRole &&
+          imapUid == other.imapUid &&
+          subject == other.subject &&
+          fromDisplay == other.fromDisplay &&
+          fromAddress == other.fromAddress &&
+          dateUnix == other.dateUnix &&
+          snippet == other.snippet &&
+          threatLevel == other.threatLevel &&
+          rspamdScore == other.rspamdScore &&
+          hasAttachments == other.hasAttachments &&
+          findingTitles == other.findingTitles &&
+          isDeepScanned == other.isDeepScanned;
 }
 
 class AddressBookDto {
@@ -1811,4 +1922,67 @@ class SyncStreamEventDto {
           headersSynced == other.headersSynced &&
           bodiesSynced == other.bodiesSynced &&
           highRiskFlagged == other.highRiskFlagged;
+}
+
+class ThreatScanEventDto {
+  final String eventKind;
+  final String? statusText;
+  final String? currentFolder;
+  final int foldersDone;
+  final int foldersTotal;
+  final int scannedCount;
+  final int totalDiscovered;
+  final int criticalCount;
+  final int highCount;
+  final int mediumCount;
+  final int safeLowCount;
+  final AccountThreatHitDto? hit;
+
+  const ThreatScanEventDto({
+    required this.eventKind,
+    this.statusText,
+    this.currentFolder,
+    required this.foldersDone,
+    required this.foldersTotal,
+    required this.scannedCount,
+    required this.totalDiscovered,
+    required this.criticalCount,
+    required this.highCount,
+    required this.mediumCount,
+    required this.safeLowCount,
+    this.hit,
+  });
+
+  @override
+  int get hashCode =>
+      eventKind.hashCode ^
+      statusText.hashCode ^
+      currentFolder.hashCode ^
+      foldersDone.hashCode ^
+      foldersTotal.hashCode ^
+      scannedCount.hashCode ^
+      totalDiscovered.hashCode ^
+      criticalCount.hashCode ^
+      highCount.hashCode ^
+      mediumCount.hashCode ^
+      safeLowCount.hashCode ^
+      hit.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ThreatScanEventDto &&
+          runtimeType == other.runtimeType &&
+          eventKind == other.eventKind &&
+          statusText == other.statusText &&
+          currentFolder == other.currentFolder &&
+          foldersDone == other.foldersDone &&
+          foldersTotal == other.foldersTotal &&
+          scannedCount == other.scannedCount &&
+          totalDiscovered == other.totalDiscovered &&
+          criticalCount == other.criticalCount &&
+          highCount == other.highCount &&
+          mediumCount == other.mediumCount &&
+          safeLowCount == other.safeLowCount &&
+          hit == other.hit;
 }

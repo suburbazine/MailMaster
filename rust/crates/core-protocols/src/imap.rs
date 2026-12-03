@@ -67,6 +67,27 @@ pub enum ImapStreamChunk {
     Status(String),
 }
 
+#[derive(Debug, Clone)]
+pub enum ThreatScanChunk {
+    Folders(Vec<ImapFolderInfo>),
+    FolderStarted {
+        folder_name: String,
+        folder_display_name: String,
+        folder_role: String,
+        folder_index: u32,
+        total_folders: u32,
+        total_messages: u32,
+    },
+    Message {
+        folder_name: String,
+        folder_display_name: String,
+        folder_role: String,
+        raw: FetchedRawMessage,
+        is_full_body: bool,
+    },
+    Status(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImapProbeResult {
     pub ok: bool,
@@ -1073,6 +1094,367 @@ pub async fn append_sent_message(
 
     let _ = session.logout().await;
     Ok(resolved)
+}
+
+/// Stream every message across all selected IMAP folders on an account over a single reused TLS
+/// session so the caller's threat engine can audit the entire mailbox cleanly.
+///
+/// - When `deep_body_scan == false` (Smart Hybrid), fetches `BODY.PEEK[HEADER]` in high-speed
+///   150-message chunks across every message in scope (caller then deep-fetches flagged hits).
+/// - When `deep_body_scan == true`, fetches `BODY.PEEK[]` in 15-message chunks (safely falling
+///   back to `BODY.PEEK[HEADER]` for messages larger than 12 MiB).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_account_threat_scan(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    single_folder: Option<&str>,
+    include_junk_and_trash: bool,
+    window_days: u32,
+    deep_body_scan: bool,
+    skip_uids_by_folder: std::collections::HashMap<String, HashSet<u32>>,
+    pinned_cert_sha256: Option<String>,
+    tx: mpsc::Sender<ThreatScanChunk>,
+) -> Result<(), String> {
+    let _ = tx
+        .send(ThreatScanChunk::Status(format!(
+            "Connecting over TLS to {host}:{port}…"
+        )))
+        .await;
+    let (mut session, tls_info) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    let _ = tx
+        .send(ThreatScanChunk::Status(format!(
+            "Authenticated ({}) — discovering folders to scan…",
+            tls_info.protocol_version
+        )))
+        .await;
+
+    let all_folders = list_folders_on_session(&mut session).await?;
+    let _ = tx
+        .send(ThreatScanChunk::Folders(all_folders.clone()))
+        .await;
+
+    let mut targets: Vec<ImapFolderInfo> = all_folders
+        .into_iter()
+        .filter(|f| {
+            if let Some(only) = single_folder {
+                f.imap_name == only
+                    || (only.eq_ignore_ascii_case("INBOX") && f.imap_name.eq_ignore_ascii_case("INBOX"))
+            } else {
+                if f.role == "drafts" {
+                    return false;
+                }
+                if !include_junk_and_trash && (f.role == "junk" || f.role == "trash") {
+                    return false;
+                }
+                true
+            }
+        })
+        .collect();
+
+    // Scan INBOX first, then custom folders, then Archive / Sent / Junk / Trash.
+    targets.sort_by_key(|f| match f.role.as_str() {
+        "inbox" => 0,
+        "custom" => 1,
+        "archive" => 2,
+        "sent" => 3,
+        "junk" => 4,
+        "trash" => 5,
+        _ => 6,
+    });
+
+    let total_folders = targets.len() as u32;
+    let search_query = if window_days > 0 {
+        format!("SINCE {}", format_imap_since_date(window_days))
+    } else {
+        "ALL".to_owned()
+    };
+
+    const HEADER_CHUNK_SIZE: usize = 150;
+    const BODY_CHUNK_SIZE: usize = 15;
+    const SIZE_CHUNK_SIZE: usize = 500;
+    const MAX_DEEP_BODY_BYTES: u32 = 12 * 1024 * 1024;
+
+    for (f_idx, folder) in targets.into_iter().enumerate() {
+        if tx.is_closed() {
+            break;
+        }
+        let mailbox = match session.select(&folder.imap_name).await {
+            Ok(mb) => mb,
+            Err(_) => continue,
+        };
+        if mailbox.exists == 0 {
+            let _ = tx
+                .send(ThreatScanChunk::FolderStarted {
+                    folder_name: folder.imap_name.clone(),
+                    folder_display_name: folder.display_name.clone(),
+                    folder_role: folder.role.clone(),
+                    folder_index: (f_idx + 1) as u32,
+                    total_folders,
+                    total_messages: 0,
+                })
+                .await;
+            continue;
+        }
+
+        let matched = match session.uid_search(&search_query).await {
+            Ok(uids) => uids,
+            Err(_) => continue,
+        };
+        let skip_set = skip_uids_by_folder.get(&folder.imap_name);
+        let mut uids: Vec<u32> = matched
+            .into_iter()
+            .filter(|uid| skip_set.map(|s| !s.contains(uid)).unwrap_or(true))
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a)); // newest first
+
+        let _ = tx
+            .send(ThreatScanChunk::FolderStarted {
+                folder_name: folder.imap_name.clone(),
+                folder_display_name: folder.display_name.clone(),
+                folder_role: folder.role.clone(),
+                folder_index: (f_idx + 1) as u32,
+                total_folders,
+                total_messages: uids.len() as u32,
+            })
+            .await;
+
+        if uids.is_empty() {
+            continue;
+        }
+
+        if !deep_body_scan {
+            for chunk in uids.chunks(HEADER_CHUNK_SIZE) {
+                if tx.is_closed() {
+                    break;
+                }
+                let uid_set = compress_uid_ranges(chunk);
+                let mut stream = session
+                    .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
+                    .await
+                    .map_err(|e| format!("IMAP threat scan fetch failed in {}: {e}", folder.imap_name))?;
+
+                while let Some(item) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("IMAP threat scan stream error: {e}"))?
+                {
+                    let uid = item.uid.unwrap_or(item.message);
+                    let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+                    let (is_read, is_flagged) = extract_flags(&item);
+                    if let Some(hdr_bytes) = item.header() {
+                        let mut raw = hdr_bytes.to_vec();
+                        if !raw.ends_with(b"\r\n\r\n") {
+                            raw.extend_from_slice(b"\r\n\r\n");
+                        }
+                        let msg = ThreatScanChunk::Message {
+                            folder_name: folder.imap_name.clone(),
+                            folder_display_name: folder.display_name.clone(),
+                            folder_role: folder.role.clone(),
+                            raw: FetchedRawMessage {
+                                uid,
+                                is_read,
+                                is_flagged,
+                                internal_date_unix,
+                                raw_rfc822: raw,
+                            },
+                            is_full_body: false,
+                        };
+                        if tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Deep scan: probe sizes first so >12 MiB messages safely fall back to headers.
+            let mut body_uids = Vec::new();
+            let mut header_only_uids = Vec::new();
+            for chunk in uids.chunks(SIZE_CHUNK_SIZE) {
+                if tx.is_closed() {
+                    break;
+                }
+                let uid_set = compress_uid_ranges(chunk);
+                let mut stream = session
+                    .uid_fetch(&uid_set, "(UID RFC822.SIZE)")
+                    .await
+                    .map_err(|e| format!("IMAP size probe failed in {}: {e}", folder.imap_name))?;
+                while let Some(item) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("IMAP size stream error: {e}"))?
+                {
+                    let uid = item.uid.unwrap_or(item.message);
+                    let sz = item.size.unwrap_or(0);
+                    if sz == 0 || sz <= MAX_DEEP_BODY_BYTES {
+                        body_uids.push(uid);
+                    } else {
+                        header_only_uids.push(uid);
+                    }
+                }
+            }
+            body_uids.sort_unstable_by(|a, b| b.cmp(a));
+            header_only_uids.sort_unstable_by(|a, b| b.cmp(a));
+
+            for chunk in body_uids.chunks(BODY_CHUNK_SIZE) {
+                if tx.is_closed() {
+                    break;
+                }
+                let uid_set = compress_uid_ranges(chunk);
+                let mut stream = session
+                    .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                    .await
+                    .map_err(|e| format!("IMAP deep scan fetch failed in {}: {e}", folder.imap_name))?;
+                while let Some(item) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("IMAP deep scan stream error: {e}"))?
+                {
+                    let uid = item.uid.unwrap_or(item.message);
+                    let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+                    let (is_read, is_flagged) = extract_flags(&item);
+                    if let Some(body) = item.body() {
+                        let msg = ThreatScanChunk::Message {
+                            folder_name: folder.imap_name.clone(),
+                            folder_display_name: folder.display_name.clone(),
+                            folder_role: folder.role.clone(),
+                            raw: FetchedRawMessage {
+                                uid,
+                                is_read,
+                                is_flagged,
+                                internal_date_unix,
+                                raw_rfc822: body.to_vec(),
+                            },
+                            is_full_body: true,
+                        };
+                        if tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for chunk in header_only_uids.chunks(HEADER_CHUNK_SIZE) {
+                if tx.is_closed() {
+                    break;
+                }
+                let uid_set = compress_uid_ranges(chunk);
+                let mut stream = session
+                    .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])")
+                    .await
+                    .map_err(|e| format!("IMAP fallback header fetch failed in {}: {e}", folder.imap_name))?;
+                while let Some(item) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("IMAP fallback stream error: {e}"))?
+                {
+                    let uid = item.uid.unwrap_or(item.message);
+                    let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+                    let (is_read, is_flagged) = extract_flags(&item);
+                    if let Some(hdr_bytes) = item.header() {
+                        let mut raw = hdr_bytes.to_vec();
+                        if !raw.ends_with(b"\r\n\r\n") {
+                            raw.extend_from_slice(b"\r\n\r\n");
+                        }
+                        let msg = ThreatScanChunk::Message {
+                            folder_name: folder.imap_name.clone(),
+                            folder_display_name: folder.display_name.clone(),
+                            folder_role: folder.role.clone(),
+                            raw: FetchedRawMessage {
+                                uid,
+                                is_read,
+                                is_flagged,
+                                internal_date_unix,
+                                raw_rfc822: raw,
+                            },
+                            is_full_body: false,
+                        };
+                        if tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// Fetch full RFC 5322 bodies (`<= 12 MiB`) for a targeted list of flagged UIDs in `folder_name`
+/// (Stage 2 deep inspection during Smart Hybrid account threat scans).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_full_messages_by_uids(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    uids: &[u32],
+    pinned_cert_sha256: Option<String>,
+) -> Result<Vec<FetchedRawMessage>, String> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    session
+        .select(folder_name)
+        .await
+        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    const MAX_BODY_BYTES: u32 = 12 * 1024 * 1024;
+    let uid_set = compress_uid_ranges(uids);
+    let mut allowed_uids = Vec::new();
+    {
+        let mut sz_stream = session
+            .uid_fetch(&uid_set, "(UID RFC822.SIZE)")
+            .await
+            .map_err(|e| format!("IMAP size check failed: {e}"))?;
+        while let Some(item) = sz_stream
+            .try_next()
+            .await
+            .map_err(|e| format!("IMAP size stream error: {e}"))?
+        {
+            let uid = item.uid.unwrap_or(item.message);
+            if item.size.unwrap_or(0) <= MAX_BODY_BYTES {
+                allowed_uids.push(uid);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for chunk in allowed_uids.chunks(10) {
+        let cs = compress_uid_ranges(chunk);
+        let mut stream = session
+            .uid_fetch(&cs, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .map_err(|e| format!("IMAP targeted body fetch failed: {e}"))?;
+        while let Some(item) = stream
+            .try_next()
+            .await
+            .map_err(|e| format!("IMAP targeted body stream error: {e}"))?
+        {
+            let uid = item.uid.unwrap_or(item.message);
+            let internal_date_unix = item.internal_date().map(|dt| dt.timestamp());
+            let (is_read, is_flagged) = extract_flags(&item);
+            if let Some(body) = item.body() {
+                out.push(FetchedRawMessage {
+                    uid,
+                    is_read,
+                    is_flagged,
+                    internal_date_unix,
+                    raw_rfc822: body.to_vec(),
+                });
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(out)
 }
 
 #[cfg(test)]
