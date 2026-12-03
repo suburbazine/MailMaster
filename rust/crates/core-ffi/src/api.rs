@@ -882,6 +882,33 @@ pub fn set_sync_window_days(days: u32) -> Result<u32, String> {
     Ok(days)
 }
 
+/// Read the user's persisted theme, typography, and layout preferences JSON from encrypted `app_settings`.
+pub fn get_ui_preferences_json() -> Result<String, String> {
+    let store = get_store()?;
+    let val = store
+        .get_setting("ui_preferences_v1")
+        .map_err(|e| e.to_string())?;
+    Ok(val.unwrap_or_else(|| "{}".to_owned()))
+}
+
+/// Validate and persist the user's theme, typography, and layout preferences JSON in encrypted `app_settings`.
+pub fn set_ui_preferences_json(json: String) -> Result<String, String> {
+    if json.len() > 16_384 {
+        return Err("UI preferences payload exceeds 16 KiB limit".into());
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| format!("Invalid UI preferences JSON: {e}"))?;
+    if !parsed.is_object() {
+        return Err("UI preferences JSON must be an object".into());
+    }
+    let canonical = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+    let store = get_store()?;
+    store
+        .set_setting("ui_preferences_v1", &canonical)
+        .map_err(|e| e.to_string())?;
+    Ok(canonical)
+}
+
 /// Real-time 2-pass streaming IMAP sync pushing folders, sub-second headers (for either a time window
 /// like 90 days or `0` = Entire Mailbox), and newest-first threat-scanned bodies via `StreamSink`.
 pub async fn stream_sync_account_folder(

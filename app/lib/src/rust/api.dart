@@ -186,6 +186,14 @@ Future<int> getSyncWindowDays() =>
 Future<int> setSyncWindowDays({required int days}) =>
     MailMasterBridge.instance.api.crateApiSetSyncWindowDays(days: days);
 
+/// Read the user's persisted theme, typography, and layout preferences JSON from encrypted `app_settings`.
+Future<String> getUiPreferencesJson() =>
+    MailMasterBridge.instance.api.crateApiGetUiPreferencesJson();
+
+/// Validate and persist the user's theme, typography, and layout preferences JSON in encrypted `app_settings`.
+Future<String> setUiPreferencesJson({required String json}) =>
+    MailMasterBridge.instance.api.crateApiSetUiPreferencesJson(json: json);
+
 /// Real-time 2-pass streaming IMAP sync pushing folders, sub-second headers (for either a time window
 /// like 90 days or `0` = Entire Mailbox), and newest-first threat-scanned bodies via `StreamSink`.
 Stream<SyncStreamEventDto> streamSyncAccountFolder({

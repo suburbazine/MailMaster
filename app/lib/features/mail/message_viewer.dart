@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/file_opener_service.dart';
 import '../../core/theme.dart';
+import '../../core/ui_preferences.dart';
 import '../../src/rust/api.dart' as rust_api;
 import 'link_interstitial_dialog.dart';
 
@@ -671,16 +672,22 @@ class _MessageViewerState extends State<MessageViewer> {
     final trackers = (_safeAst?['trackers'] as List<dynamic>? ?? []);
     final isGroup = _isGroupConversation(detail);
 
-    return Column(
+    return ListenableBuilder(
+      listenable: UiPreferencesController.instance,
+      builder: (context, _) {
+        final prefs = UiPreferencesController.instance.value;
+        final palette = MailMasterTheme.paletteOf(context);
+
+        return Column(
       children: [
         // Single Flat 48dp Top Bar (Zero stacked bars on mobile!)
         Container(
           height: 48,
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 6),
-          decoration: const BoxDecoration(
-            color: MailMasterTheme.surfaceDark,
-            border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            border: Border(bottom: BorderSide(color: palette.border)),
           ),
           child: Row(
             children: [
@@ -794,9 +801,9 @@ class _MessageViewerState extends State<MessageViewer> {
               ? Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(10),
-                  decoration: const BoxDecoration(
-                    color: MailMasterTheme.surfaceElevated,
-                    border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceElevated,
+                    border: Border(bottom: BorderSide(color: palette.border)),
                   ),
                   child: Wrap(
                     spacing: 8,
@@ -949,27 +956,27 @@ class _MessageViewerState extends State<MessageViewer> {
                 SelectableText(
                   detail.subject.isEmpty ? '(No Subject)' : detail.subject,
                   style: TextStyle(
-                    fontSize: MediaQuery.of(context).size.width >= 720 ? 36 : 30,
+                    fontSize: prefs.readerSubjectSize,
                     fontWeight: FontWeight.w800,
-                    height: 1.16,
-                    letterSpacing: -0.3,
-                    color: Colors.white,
+                    height: 1.2,
+                    letterSpacing: -0.2,
+                    color: palette.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    const Text('From: ', style: TextStyle(color: Colors.white60, fontSize: 12.5)),
+                    Text('From: ', style: TextStyle(color: palette.textSecondary, fontSize: 12.5)),
                     Expanded(
                       child: SelectableText(
                         detail.fromDisplay.trim().isNotEmpty &&
                                 detail.fromDisplay.toLowerCase() != detail.fromAddress.toLowerCase()
                             ? '${detail.fromDisplay} <${detail.fromAddress}>'
                             : detail.fromAddress,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 12.5,
-                          color: MailMasterTheme.accentCyan,
+                          color: palette.accent,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -981,11 +988,11 @@ class _MessageViewerState extends State<MessageViewer> {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('To: ', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                      Text('To: ', style: TextStyle(color: palette.textSecondary, fontSize: 12)),
                       Expanded(
                         child: SelectableText(
                           detail.toAddresses.join(', '),
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: Colors.white70),
+                          style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: palette.textSecondary),
                         ),
                       ),
                     ],
@@ -996,17 +1003,17 @@ class _MessageViewerState extends State<MessageViewer> {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Cc: ', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                      Text('Cc: ', style: TextStyle(color: palette.textSecondary, fontSize: 12)),
                       Expanded(
                         child: SelectableText(
                           detail.ccAddresses.join(', '),
-                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: Colors.white60),
+                          style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: palette.textSecondary),
                         ),
                       ),
                     ],
                   ),
                 ],
-                const Divider(height: 20, color: MailMasterTheme.borderDark),
+                Divider(height: 20, color: palette.border),
 
                 if (_showSecurityPanel) ...[
                   _buildSecurityPanel(context, auth, rspamd, findings, blockedRemotes.length),
@@ -1034,10 +1041,14 @@ class _MessageViewerState extends State<MessageViewer> {
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: _renderMode == 'safe_ast'
-                        ? _buildSafeAstBody(context, _safeAst ?? {})
+                        ? _buildSafeAstBody(context, _safeAst ?? {}, prefs, palette)
                         : SelectableText(
                             detail.bodyText.isEmpty ? '(Empty body)' : detail.bodyText,
-                            style: const TextStyle(height: 1.55, fontSize: 14.5),
+                            style: TextStyle(
+                              height: 1.55,
+                              fontSize: prefs.bodyFontSize,
+                              color: palette.textPrimary,
+                            ),
                           ),
                   ),
                 ),
@@ -1046,6 +1057,8 @@ class _MessageViewerState extends State<MessageViewer> {
           ),
         ),
       ],
+        );
+      },
     );
   }
 
@@ -1378,29 +1391,46 @@ class _MessageViewerState extends State<MessageViewer> {
     );
   }
 
-  Widget _buildSafeAstBody(BuildContext context, Map<String, dynamic> ast) {
+  Widget _buildSafeAstBody(
+    BuildContext context,
+    Map<String, dynamic> ast,
+    UiPreferences prefs,
+    MailMasterPalette palette,
+  ) {
     final blocks = (ast['blocks'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
     if (blocks.isEmpty) {
-      return SelectableText(_detail?.bodyText ?? '');
+      return SelectableText(
+        _detail?.bodyText ?? '',
+        style: TextStyle(fontSize: prefs.bodyFontSize, height: 1.55, color: palette.textPrimary),
+      );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: blocks.map((b) => _renderBlock(context, b)).toList(),
+      children: blocks.map((b) => _renderBlock(context, b, prefs, palette)).toList(),
     );
   }
 
-  Widget _renderBlock(BuildContext context, Map<String, dynamic> block) {
+  Widget _renderBlock(
+    BuildContext context,
+    Map<String, dynamic> block,
+    UiPreferences prefs,
+    MailMasterPalette palette,
+  ) {
     final kind = (block['kind'] ?? '').toString();
     switch (kind) {
       case 'heading':
         final level = (block['level'] as num?)?.toInt() ?? 2;
+        final headingSize = level == 1
+            ? prefs.bodyFontSize * 1.45
+            : (level == 2 ? prefs.bodyFontSize * 1.25 : prefs.bodyFontSize * 1.1);
         return Padding(
           padding: const EdgeInsets.only(bottom: 10),
           child: SelectableText(
             (block['text'] ?? '').toString(),
             style: TextStyle(
-              fontSize: level == 1 ? 22 : (level == 2 ? 18 : 16),
+              fontSize: headingSize,
               fontWeight: FontWeight.bold,
+              color: palette.textPrimary,
             ),
           ),
         );
@@ -1410,7 +1440,7 @@ class _MessageViewerState extends State<MessageViewer> {
           padding: const EdgeInsets.only(bottom: 10),
           child: SelectableText.rich(
             TextSpan(
-              style: const TextStyle(fontSize: 14.5, height: 1.55, color: Color(0xFFE6EDF3)),
+              style: TextStyle(fontSize: prefs.bodyFontSize, height: 1.55, color: palette.textPrimary),
               children: runs.map((r) {
                 final text = (r['text'] ?? '').toString();
                 final href = r['link_href'] as String?;
@@ -1421,7 +1451,7 @@ class _MessageViewerState extends State<MessageViewer> {
                     fontWeight: r['bold'] == true ? FontWeight.bold : FontWeight.normal,
                     fontStyle: r['italic'] == true ? FontStyle.italic : FontStyle.normal,
                     fontFamily: r['code'] == true ? 'monospace' : null,
-                    color: isLink ? MailMasterTheme.accentCyan : null,
+                    color: isLink ? palette.accent : null,
                     decoration: isLink ? TextDecoration.underline : null,
                   ),
                   recognizer: isLink
@@ -1442,12 +1472,12 @@ class _MessageViewerState extends State<MessageViewer> {
         return Container(
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.only(left: 12, top: 4, bottom: 4),
-          decoration: const BoxDecoration(
-            border: Border(left: BorderSide(color: MailMasterTheme.accentCyan, width: 3)),
+          decoration: BoxDecoration(
+            border: Border(left: BorderSide(color: palette.accent, width: 3)),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: inner.map((child) => _renderBlock(context, child)).toList(),
+            children: inner.map((child) => _renderBlock(context, child, prefs, palette)).toList(),
           ),
         );
       case 'list':
@@ -1463,7 +1493,7 @@ class _MessageViewerState extends State<MessageViewer> {
                 padding: const EdgeInsets.only(bottom: 4),
                 child: SelectableText(
                   '${ordered ? "${i + 1}." : "•"}  ${items[i]}',
-                  style: const TextStyle(fontSize: 14.5, height: 1.45),
+                  style: TextStyle(fontSize: prefs.bodyFontSize, height: 1.45, color: palette.textPrimary),
                 ),
               ),
             ),
@@ -1475,13 +1505,17 @@ class _MessageViewerState extends State<MessageViewer> {
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: MailMasterTheme.bgDark,
+            color: palette.bg,
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: MailMasterTheme.borderDark),
+            border: Border.all(color: palette.border),
           ),
           child: SelectableText(
             (block['text'] ?? '').toString(),
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: (prefs.bodyFontSize - 1.5).clamp(11.0, 20.0),
+              color: palette.textPrimary,
+            ),
           ),
         );
       case 'inline_image':

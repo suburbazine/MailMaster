@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'core/theme.dart';
+import 'core/ui_preferences.dart';
 import 'features/mail/home_shell.dart';
 
 void main() {
@@ -13,11 +14,17 @@ class MailMasterApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'MailMaster',
-      debugShowCheckedModeBanner: false,
-      theme: MailMasterTheme.darkTheme(),
-      home: const HomeShell(),
+    return ListenableBuilder(
+      listenable: UiPreferencesController.instance,
+      builder: (context, _) {
+        final prefs = UiPreferencesController.instance.value;
+        return MaterialApp(
+          title: 'MailMaster',
+          debugShowCheckedModeBanner: false,
+          theme: MailMasterTheme.buildTheme(prefs),
+          home: const HomeShell(),
+        );
+      },
     );
   }
 }

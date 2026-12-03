@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme.dart';
+import '../../core/ui_preferences.dart';
 import '../../core/vault_service.dart';
 import '../../src/rust/api.dart' as rust_api;
 import '../accounts/account_setup_dialog.dart';
@@ -11,6 +12,7 @@ import '../calendar/calendar_view.dart';
 import '../contacts/contacts_view.dart';
 import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
+import '../settings/settings_view.dart';
 import 'compose_dialog.dart';
 import 'message_viewer.dart';
 import 'spam_reporting_dialogs.dart';
@@ -141,6 +143,7 @@ class _HomeShellState extends State<HomeShell> {
     });
     try {
       final health = await VaultService.initializeAndUnlock();
+      await UiPreferencesController.instance.loadFromVault();
       final savedWindow = await rust_api.getSyncWindowDays();
       final accounts = await rust_api.listAccounts();
       rust_api.AccountDto? active = accounts.isNotEmpty ? accounts.first : null;
@@ -875,21 +878,32 @@ class _HomeShellState extends State<HomeShell> {
     final isWide = MediaQuery.of(context).size.width >= 960;
     final hasActiveFilter = _activeFilter != _InboxFilter.all || _activeSearchQuery.isNotEmpty;
 
-    return Scaffold(
-      drawer: isWide ? null : Drawer(child: SafeArea(child: _buildSidebarContents(closeDrawer: true))),
+    return ListenableBuilder(
+      listenable: UiPreferencesController.instance,
+      builder: (context, _) {
+        final prefs = UiPreferencesController.instance.value;
+        final palette = MailMasterTheme.paletteOf(context);
+
+        return Scaffold(
+      drawer: isWide
+          ? null
+          : Drawer(
+              backgroundColor: palette.surface,
+              child: SafeArea(child: _buildSidebarContents(closeDrawer: true, palette: palette)),
+            ),
       appBar: AppBar(
         toolbarHeight: 50,
         elevation: 0,
         scrolledUnderElevation: 0,
-        backgroundColor: MailMasterTheme.surfaceDark,
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(height: 1, color: MailMasterTheme.borderDark),
+        backgroundColor: palette.surface,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(height: 1, color: palette.border),
         ),
         title: Row(
           children: [
             if (isWide) ...[
-              const Icon(Icons.security_rounded, color: MailMasterTheme.accentCyan, size: 20),
+              Icon(Icons.security_rounded, color: palette.accent, size: 20),
               const SizedBox(width: 8),
             ],
             Flexible(
@@ -901,7 +915,8 @@ class _HomeShellState extends State<HomeShell> {
                         1 => 'Calendar',
                         2 => 'Contacts',
                         3 => 'Rules',
-                        _ => 'Mailcow',
+                        4 => 'Mailcow',
+                        _ => 'Settings',
                       },
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
                 overflow: TextOverflow.ellipsis,
@@ -912,16 +927,16 @@ class _HomeShellState extends State<HomeShell> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
-                  color: MailMasterTheme.surfaceElevated,
+                  color: palette.surfaceElevated,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
                   '${_visibleMessages.length}',
-                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.white60),
+                  style: TextStyle(fontSize: 11, fontFamily: 'monospace', color: palette.textSecondary),
                 ),
               ),
             ],
-            if (isWide && _health != null) ...[
+            if (isWide && _health != null && prefs.showHeaderSecurityBadge) ...[
               const SizedBox(width: 12),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
@@ -956,9 +971,7 @@ class _HomeShellState extends State<HomeShell> {
               icon: Icon(
                 _searchExpanded ? Icons.search_off_rounded : Icons.search_rounded,
                 size: 21,
-                color: (_searchExpanded || _activeSearchQuery.isNotEmpty)
-                    ? MailMasterTheme.accentCyan
-                    : null,
+                color: (_searchExpanded || _activeSearchQuery.isNotEmpty) ? palette.accent : null,
               ),
             ),
           IconButton(
@@ -968,6 +981,15 @@ class _HomeShellState extends State<HomeShell> {
                 ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.sync_rounded, size: 21),
           ),
+          IconButton(
+            tooltip: 'Appearance & Layout Settings',
+            onPressed: () => setState(() => _navIndex = _navIndex == 5 ? 0 : 5),
+            icon: Icon(
+              Icons.tune_rounded,
+              size: 21,
+              color: _navIndex == 5 ? palette.accent : null,
+            ),
+          ),
           if (_navIndex == 0)
             IconButton(
               tooltip: _optionsTrayExpanded ? 'Hide Options & Filters' : 'Filters & Options',
@@ -975,14 +997,12 @@ class _HomeShellState extends State<HomeShell> {
               icon: Icon(
                 _optionsTrayExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
                 size: 24,
-                color: (_optionsTrayExpanded || hasActiveFilter || _selectionMode)
-                    ? MailMasterTheme.accentCyan
-                    : null,
+                color: (_optionsTrayExpanded || hasActiveFilter || _selectionMode) ? palette.accent : null,
               ),
             ),
         ],
       ),
-      floatingActionButton: (_navIndex == 1 || _navIndex == 2)
+      floatingActionButton: (_navIndex == 1 || _navIndex == 2 || _navIndex == 5)
           ? null
           : (isWide
               ? FloatingActionButton.extended(
@@ -1000,7 +1020,7 @@ class _HomeShellState extends State<HomeShell> {
           ? null
           : NavigationBar(
               height: 58,
-              selectedIndex: _navIndex,
+              selectedIndex: _navIndex.clamp(0, 4),
               onDestinationSelected: (i) => setState(() => _navIndex = i),
               destinations: const [
                 NavigationDestination(icon: Icon(Icons.inbox_rounded, size: 20), label: 'Mail'),
@@ -1010,11 +1030,13 @@ class _HomeShellState extends State<HomeShell> {
                 NavigationDestination(icon: Icon(Icons.dns_rounded, size: 20), label: 'Mailcow'),
               ],
             ),
-      body: isWide ? _buildDesktopBody() : _buildMobileBody(),
+      body: isWide ? _buildDesktopBody(prefs, palette) : _buildMobileBody(prefs, palette),
+        );
+      },
     );
   }
 
-  Widget _buildSidebarContents({required bool closeDrawer}) {
+  Widget _buildSidebarContents({required bool closeDrawer, required MailMasterPalette palette}) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1063,10 +1085,19 @@ class _HomeShellState extends State<HomeShell> {
             if (closeDrawer) Navigator.of(context).pop();
           },
         ),
+        ListTile(
+          selected: _navIndex == 5,
+          leading: const Icon(Icons.tune_rounded),
+          title: const Text('Settings'),
+          onTap: () {
+            setState(() => _navIndex = 5);
+            if (closeDrawer) Navigator.of(context).pop();
+          },
+        ),
         const Divider(),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-          child: Text('ACCOUNTS', style: TextStyle(fontSize: 11, color: Colors.white54)),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Text('ACCOUNTS', style: TextStyle(fontSize: 11, color: palette.textMuted)),
         ),
         ..._accounts.map(
           (a) => ListTile(
@@ -1075,7 +1106,7 @@ class _HomeShellState extends State<HomeShell> {
             leading: Icon(
               a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
               size: 18,
-              color: MailMasterTheme.accentCyan,
+              color: palette.accent,
             ),
             title: Text(a.email, overflow: TextOverflow.ellipsis),
             subtitle: Text(
@@ -1105,7 +1136,7 @@ class _HomeShellState extends State<HomeShell> {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
             child: Row(
               children: [
-                const Text('FOLDERS', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                Text('FOLDERS', style: TextStyle(fontSize: 11, color: palette.textMuted)),
                 const Spacer(),
                 IconButton(
                   tooltip: 'Create New IMAP Folder',
@@ -1115,7 +1146,7 @@ class _HomeShellState extends State<HomeShell> {
                     if (closeDrawer) Navigator.of(context).pop();
                     _promptCreateFolder();
                   },
-                  icon: const Icon(Icons.create_new_folder_outlined, color: MailMasterTheme.accentCyan),
+                  icon: Icon(Icons.create_new_folder_outlined, color: palette.accent),
                 ),
               ],
             ),
@@ -1147,10 +1178,10 @@ class _HomeShellState extends State<HomeShell> {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Text(
               'MailMaster v${_health!.engineVersion} • SQLCipher 4',
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 11,
                 fontFamily: 'monospace',
-                color: Colors.white54,
+                color: palette.textMuted,
               ),
             ),
           ),
@@ -1178,16 +1209,45 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  Widget _buildDesktopBody() {
+  Widget _buildActiveViewerPane(MailMasterPalette palette) {
+    return _selectedMessageId != null
+        ? MessageViewer(
+            messageId: _selectedMessageId!,
+            isInSpamFolder: _isInSpamFolder,
+            activeAccountEmail: _activeAccount?.email,
+            folders: _folders,
+            onReply: _replyToDetail,
+            onReplyAll: _replyAllToDetail,
+            onForward: _forwardDetail,
+            onReportSpam: (d) => _reportSpamIds([d.id]),
+            onNotSpam: (d, wl) => _markNotSpamIds([d.id], whitelistSender: wl),
+            onMoveToFolder: (d, folder) => _moveIdsToFolder([d.id], folder),
+            onDelete: (d) => _deleteIds([d.id]),
+            onToggleStar: (d, star) => _setFlagsOnIds([d.id], isStarred: star),
+            onMarkUnread: (d) => _setFlagsOnIds([d.id], isRead: false),
+            onCreateRuleFromMessage: _openCreateRuleFromMessage,
+          )
+        : _buildEmptyViewer(palette);
+  }
+
+  Widget _buildSettingsPane() {
+    return SettingsView(
+      syncWindowDays: _syncWindowDays,
+      onChangeSyncWindow: _changeSyncWindow,
+      onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
+    );
+  }
+
+  Widget _buildDesktopBody(UiPreferences prefs, MailMasterPalette palette) {
     return Row(
       children: [
         Container(
-          width: 250,
-          decoration: const BoxDecoration(
-            color: MailMasterTheme.surfaceDark,
-            border: Border(right: BorderSide(color: MailMasterTheme.borderDark)),
+          width: prefs.sidebarWidth,
+          decoration: BoxDecoration(
+            color: palette.surface,
+            border: Border(right: BorderSide(color: palette.border)),
           ),
-          child: _buildSidebarContents(closeDrawer: false),
+          child: _buildSidebarContents(closeDrawer: false, palette: palette),
         ),
         if (_navIndex == 1)
           Expanded(child: CalendarView(account: _activeAccount))
@@ -1210,42 +1270,44 @@ class _HomeShellState extends State<HomeShell> {
           )
         else if (_navIndex == 4)
           Expanded(child: MailcowToolsView(account: _activeAccount))
+        else if (_navIndex == 5)
+          Expanded(child: _buildSettingsPane())
+        else if (prefs.readingPanePosition == ReadingPanePosition.hidden)
+          Expanded(child: _buildMessageList(openDetailPage: true, prefs: prefs, palette: palette))
+        else if (prefs.readingPanePosition == ReadingPanePosition.bottom)
+          Expanded(
+            child: Column(
+              children: [
+                Expanded(
+                  flex: 5,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: palette.border)),
+                    ),
+                    child: _buildMessageList(openDetailPage: false, prefs: prefs, palette: palette),
+                  ),
+                ),
+                Expanded(flex: 6, child: _buildActiveViewerPane(palette)),
+              ],
+            ),
+          )
         else ...[
           SizedBox(
-            width: 430,
+            width: prefs.listPaneWidth,
             child: Container(
-              decoration: const BoxDecoration(
-                border: Border(right: BorderSide(color: MailMasterTheme.borderDark)),
+              decoration: BoxDecoration(
+                border: Border(right: BorderSide(color: palette.border)),
               ),
-              child: _buildMessageList(openDetailPage: false),
+              child: _buildMessageList(openDetailPage: false, prefs: prefs, palette: palette),
             ),
           ),
-          Expanded(
-            child: _selectedMessageId != null
-                ? MessageViewer(
-                    messageId: _selectedMessageId!,
-                    isInSpamFolder: _isInSpamFolder,
-                    activeAccountEmail: _activeAccount?.email,
-                    folders: _folders,
-                    onReply: _replyToDetail,
-                    onReplyAll: _replyAllToDetail,
-                    onForward: _forwardDetail,
-                    onReportSpam: (d) => _reportSpamIds([d.id]),
-                    onNotSpam: (d, wl) => _markNotSpamIds([d.id], whitelistSender: wl),
-                    onMoveToFolder: (d, folder) => _moveIdsToFolder([d.id], folder),
-                    onDelete: (d) => _deleteIds([d.id]),
-                    onToggleStar: (d, star) => _setFlagsOnIds([d.id], isStarred: star),
-                    onMarkUnread: (d) => _setFlagsOnIds([d.id], isRead: false),
-                    onCreateRuleFromMessage: _openCreateRuleFromMessage,
-                  )
-                : _buildEmptyViewer(),
-          ),
+          Expanded(child: _buildActiveViewerPane(palette)),
         ],
       ],
     );
   }
 
-  Widget _buildMobileBody() {
+  Widget _buildMobileBody(UiPreferences prefs, MailMasterPalette palette) {
     if (_navIndex == 1) {
       return CalendarView(account: _activeAccount);
     }
@@ -1267,10 +1329,17 @@ class _HomeShellState extends State<HomeShell> {
     if (_navIndex == 4) {
       return MailcowToolsView(account: _activeAccount);
     }
-    return _buildMessageList(openDetailPage: true);
+    if (_navIndex == 5) {
+      return _buildSettingsPane();
+    }
+    return _buildMessageList(openDetailPage: true, prefs: prefs, palette: palette);
   }
 
-  Widget _buildMessageList({required bool openDetailPage}) {
+  Widget _buildMessageList({
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
     final visible = _visibleMessages;
     final showSearch = _searchExpanded || _activeSearchQuery.isNotEmpty;
     final showStatusLine = _searchingServer || (_searchStatusText != null && showSearch);
@@ -1806,9 +1875,12 @@ class _HomeShellState extends State<HomeShell> {
                         },
                         child: Container(
                           color: selected
-                              ? MailMasterTheme.accentCyan.withValues(alpha: 0.14)
+                              ? palette.accent.withValues(alpha: 0.14)
                               : Colors.transparent,
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: prefs.density.horizontalPadding,
+                            vertical: prefs.density.verticalPadding,
+                          ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -1818,7 +1890,7 @@ class _HomeShellState extends State<HomeShell> {
                                     Icon(
                                       isChecked ? Icons.check_box : Icons.check_box_outline_blank,
                                       size: 20,
-                                      color: isChecked ? MailMasterTheme.accentCyan : Colors.white54,
+                                      color: isChecked ? palette.accent : palette.textMuted,
                                     ),
                                     const SizedBox(width: 8),
                                   ],
@@ -1840,17 +1912,17 @@ class _HomeShellState extends State<HomeShell> {
                                       senderLabel,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontFamily: 'monospace',
                                         fontSize: 12,
-                                        color: MailMasterTheme.accentCyan,
+                                        color: palette.accent,
                                       ),
                                     ),
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
                                     dateStr,
-                                    style: const TextStyle(fontSize: 11.5, color: Colors.white54),
+                                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
                                   ),
                                   const SizedBox(width: 4),
                                   InkWell(
@@ -1858,52 +1930,53 @@ class _HomeShellState extends State<HomeShell> {
                                     child: Icon(
                                       m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
                                       size: 18,
-                                      color: m.isStarred ? MailMasterTheme.warnAmber : Colors.white30,
+                                      color: m.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
                                     ),
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 6),
-                              // Hero Subject Line (>= 2x previous 14px font size -> 28px!)
+                              SizedBox(height: prefs.density.itemSpacing),
                               Text(
                                 m.subject.isEmpty ? '(No Subject)' : m.subject,
-                                maxLines: 2,
+                                maxLines: prefs.listSubjectMaxLines,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 28,
-                                  height: 1.18,
-                                  letterSpacing: -0.2,
-                                  fontWeight: m.isRead ? FontWeight.w600 : FontWeight.w800,
+                                  fontSize: prefs.listSubjectSize,
+                                  height: 1.22,
+                                  letterSpacing: -0.15,
+                                  fontWeight: m.isRead ? FontWeight.w500 : FontWeight.w700,
                                   color: m.isRead
-                                      ? Colors.white.withValues(alpha: 0.88)
-                                      : Colors.white,
+                                      ? palette.textPrimary.withValues(alpha: 0.85)
+                                      : palette.textPrimary,
                                 ),
                               ),
-                              if (m.snippet.trim().isNotEmpty) ...[
-                                const SizedBox(height: 6),
+                              if (prefs.listSnippetLines > 0 && m.snippet.trim().isNotEmpty) ...[
+                                SizedBox(height: prefs.density.itemSpacing * 0.8),
                                 Text(
                                   m.snippet,
-                                  maxLines: 2,
+                                  maxLines: prefs.listSnippetLines,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 13, color: Colors.white60),
+                                  style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
                                 ),
                               ],
-                              const SizedBox(height: 7),
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                children: [
-                                  _miniTag(m.threatLevel.toUpperCase(), color),
-                                  if (!m.isRead) _miniTag('UNREAD', MailMasterTheme.accentCyan),
-                                  if (m.hasAttachments)
-                                    _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
-                                  if (m.rspamdScore != null)
-                                    _miniTag(
-                                      'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
-                                      Colors.white70,
-                                    ),
-                                ],
-                              ),
+                              if (prefs.showListBadges) ...[
+                                SizedBox(height: prefs.density.itemSpacing),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  children: [
+                                    _miniTag(m.threatLevel.toUpperCase(), color),
+                                    if (!m.isRead) _miniTag('UNREAD', palette.accent),
+                                    if (m.hasAttachments)
+                                      _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                                    if (m.rspamdScore != null)
+                                      _miniTag(
+                                        'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
+                                        palette.textSecondary,
+                                      ),
+                                  ],
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -1940,14 +2013,14 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  Widget _buildEmptyViewer() {
-    return const Center(
+  Widget _buildEmptyViewer(MailMasterPalette palette) {
+    return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.lock_outline_rounded, size: 54, color: Colors.white24),
-          SizedBox(height: 10),
-          Text('Select a message to inspect safely', style: TextStyle(color: Colors.white54)),
+          Icon(Icons.lock_outline_rounded, size: 54, color: palette.textMuted.withValues(alpha: 0.45)),
+          const SizedBox(height: 10),
+          Text('Select a message to inspect safely', style: TextStyle(color: palette.textMuted)),
         ],
       ),
     );

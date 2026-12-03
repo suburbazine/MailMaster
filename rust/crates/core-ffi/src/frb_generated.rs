@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1315640643;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 452409445;
 
 // Section: executor
 
@@ -768,6 +768,38 @@ fn wire__crate__api__get_sync_window_days_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::get_sync_window_days()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__get_ui_preferences_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_ui_preferences_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::get_ui_preferences_json()?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -2481,6 +2513,39 @@ fn wire__crate__api__set_sync_window_days_impl(
         },
     )
 }
+fn wire__crate__api__set_ui_preferences_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_ui_preferences_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_json = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::set_ui_preferences_json(api_json)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__stream_search_account_server_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3606,74 +3671,76 @@ fn pde_ffi_dispatcher_primary_impl(
         18 => wire__crate__api__get_service_bookmarks_json_impl(port, ptr, rust_vec_len, data_len),
         19 => wire__crate__api__get_spam_report_config_impl(port, ptr, rust_vec_len, data_len),
         20 => wire__crate__api__get_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__list_account_address_books_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__list_account_calendars_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__list_calendar_events_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__list_contacts_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
-        34 => {
+        21 => wire__crate__api__get_ui_preferences_json_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__health_check_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__init_vault_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__inspect_link_json_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__list_account_address_books_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__list_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__list_account_folders_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__list_accounts_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__list_calendar_events_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__list_contacts_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__list_folder_messages_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__list_mail_rules_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__mailcow_create_temp_alias_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__mailcow_list_aliases_json_impl(port, ptr, rust_vec_len, data_len),
+        35 => {
             wire__crate__api__mailcow_list_quarantine_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        35 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__mark_messages_as_not_spam_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        40 => {
+        36 => wire__crate__api__mailcow_quarantine_action_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__mailcow_rspamd_history_json_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__mark_messages_as_not_spam_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__move_messages_to_folder_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__oauth_await_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        41 => {
             wire__crate__api__oauth_complete_callback_flow_impl(port, ptr, rust_vec_len, data_len)
         }
-        41 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__promote_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__report_messages_as_spam_with_options_impl(
+        42 => wire__crate__api__oauth_start_desktop_flow_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__oauth_start_mobile_flow_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__preview_mail_rule_matches_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__preview_message_attachment_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__preview_outgoing_html_json_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__promote_remembered_contact_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__report_messages_as_spam_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__report_messages_as_spam_with_options_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        49 => wire__crate__api__respond_to_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
-        50 => {
+        50 => wire__crate__api__respond_to_calendar_invite_impl(port, ptr, rust_vec_len, data_len),
+        51 => {
             wire__crate__api__run_all_mail_rules_on_folder_impl(port, ptr, rust_vec_len, data_len)
         }
-        51 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
+        52 => wire__crate__api__run_live_mailcow_diagnostics_json_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        52 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__save_calendar_event_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__save_contact_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__save_spam_report_config_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
-        62 => {
+        53 => wire__crate__api__run_mail_rule_on_folder_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__save_account_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__save_calendar_event_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__save_contact_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__save_mail_rule_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__save_spam_report_config_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__search_encrypted_messages_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__seed_security_threat_lab_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__send_email_message_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__set_messages_flags_impl(port, ptr, rust_vec_len, data_len),
+        63 => {
             wire__crate__api__set_sender_allow_remote_images_impl(port, ptr, rust_vec_len, data_len)
         }
-        63 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
-        64 => {
+        64 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__set_ui_preferences_json_impl(port, ptr, rust_vec_len, data_len),
+        66 => {
             wire__crate__api__stream_search_account_server_impl(port, ptr, rust_vec_len, data_len)
         }
-        65 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
