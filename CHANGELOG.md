@@ -2,6 +2,19 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.6] - 2026-12-03
+
+### Fixed
+- **Exact Image Placement & Linked Images in Safe Document AST v2 (`core-mime` + `core-ffi` + `MessageViewer`):**
+  - Fixed HTML table (`<tr>`/`<td>`) and paragraph AST walking so text runs always flush *before* emitting `<img>` blocks, preserving exact document order (`Text → Image → Text`) instead of hoisting approved images above preceding text.
+  - Preserved clickable images wrapped in `<a href="..."><img src="..."></a>` (retaining `link_href`, `width`, and `height` hints with `LinkInterstitialDialog` protection) and raised `MAX_AST_DEPTH` from `24` to `64` for deeply nested marketing newsletters.
+  - Added automatic local AST v2 self-healing so previously cached messages re-parse from their encrypted local `.eml` blob on open with zero IMAP re-download.
+- **Anonymized Remote Image Proxy & CDR Transcoding Reliability (`core-protocols/remote_media.rs` + `core-security/attachments.rs`):**
+  - Replaced the custom bot-flagged `User-Agent` with a generic browser UA (keeping zero cookies, zero `Referer`, and strict per-hop SSRF private-IP blocking), increased redirect hops (`3 → 8`), enabled `deflate` decoding, and cleaned wrapped/entity-encoded image URLs.
+  - Normalized decoded images to 8-bit RGBA before PNG re-encoding in `cdr_transcode_image` (fixing CMYK JPEGs common in retail newsletters), added pure-Rust `bmp`/`ico` support, improved `cid:` inline image matching, and surfaced clear errors when hosts return HTML or blocked SVG.
+- **Windows Velopack Installer Mid-Upgrade Write Lock (`app/windows/runner/main.cpp`):**
+  - Intercepted Velopack / Squirrel lifecycle hook flags (`--veloapp-install`, `--veloapp-updated`, `--veloapp-obsolete`, `--veloapp-uninstall` and `--squirrel-*`) at the start of `wWinMain` so hook invocations exit cleanly in milliseconds before starting Flutter or locking files/DLLs in `current\`, while still launching normally on `--veloapp-firstrun`.
+
 ## [0.2.5] - 2026-12-03
 
 ### Added
