@@ -565,6 +565,7 @@ Future<String> sendEmailMessage({
   required String subject,
   required String bodyPlain,
   String? bodyHtml,
+  String? replyToMessageId,
 }) => MailMasterBridge.instance.api.crateApiSendEmailMessage(
   accountId: accountId,
   toAddresses: toAddresses,
@@ -573,6 +574,7 @@ Future<String> sendEmailMessage({
   subject: subject,
   bodyPlain: bodyPlain,
   bodyHtml: bodyHtml,
+  replyToMessageId: replyToMessageId,
 );
 
 /// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)

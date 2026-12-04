@@ -993,6 +993,16 @@ class RichHtmlEditorController extends TextEditingController {
     return out.toString().trim();
   }
 
+  /// Returns `true` if any rich styling, headings, lists, blockquotes, links, or embedded HTML
+  /// tables/dividers are present. When `false`, MailMaster can send a pure `text/plain` RFC 5322
+  /// message instead of unnecessary HTML markup (improving spam-filter deliverability).
+  bool get hasRichFormatting {
+    if (_htmlEmbeds.isNotEmpty) return true;
+    if (_styles.any((s) => s != RichCharStyle.normal)) return true;
+    if (_lines.any((l) => l != RichLineStyle.normal)) return true;
+    return false;
+  }
+
   /// Export a clean plain-text companion for RFC 2046 `multipart/alternative`.
   String toPlainText() {
     var result = text;

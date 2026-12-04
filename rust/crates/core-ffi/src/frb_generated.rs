@@ -2774,6 +2774,7 @@ fn wire__crate__api__send_email_message_impl(
             let api_subject = <String>::sse_decode(&mut deserializer);
             let api_body_plain = <String>::sse_decode(&mut deserializer);
             let api_body_html = <Option<String>>::sse_decode(&mut deserializer);
+            let api_reply_to_message_id = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -2786,6 +2787,7 @@ fn wire__crate__api__send_email_message_impl(
                             api_subject,
                             api_body_plain,
                             api_body_html,
+                            api_reply_to_message_id,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

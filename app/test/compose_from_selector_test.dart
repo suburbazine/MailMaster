@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mailmaster/features/mail/compose_dialog.dart';
+import 'package:mailmaster/features/mail/rich_html_editor.dart';
 import 'package:mailmaster/src/rust/api.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -98,5 +99,44 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Compose (justin.personal@gmail.com)'), findsOneWidget);
+  });
+
+  test('RichHtmlEditorController.hasRichFormatting detects plain vs formatted text accurately', () {
+    final ctrl = RichHtmlEditorController(initialText: 'Plain follow-up message.');
+    expect(ctrl.hasRichFormatting, isFalse);
+
+    ctrl.selection = const TextSelection(baseOffset: 0, extentOffset: 5);
+    ctrl.toggleBold();
+    expect(ctrl.hasRichFormatting, isTrue);
+
+    ctrl.dispose();
+  });
+
+  testWidgets('ComposeDialog prompts before sending an email with an empty subject', (tester) async {
+    final acc = _account(
+      id: 'acc-work',
+      displayName: 'Justin Russell',
+      email: 'justin@xtremission.com',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: ComposeDialog(
+          account: acc,
+          accounts: [acc],
+          initialTo: 'client@example.org',
+          initialBodyPlain: 'Quick check-in.',
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Send'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Send Without a Subject?'), findsOneWidget);
+    await tester.tap(find.text('Add Subject'));
+    await tester.pumpAndSettle();
+    expect(find.text('Send Without a Subject?'), findsNothing);
   });
 }

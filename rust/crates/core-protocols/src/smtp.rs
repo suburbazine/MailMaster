@@ -1,18 +1,19 @@
 //! Hardened async SMTP submission client (`lettre` over `tokio-rustls` + `ring`).
 //!
 //! Supports both Password / App Password (`PLAIN`/`LOGIN`) and OAuth2 (`XOAUTH2`) SASL.
-//! Uses pure-Rust dual-stack sockets + privacy-preserving `EHLO mailmaster.client`
+//! Uses pure-Rust dual-stack sockets + privacy-preserving RFC 5321 `EHLO [127.0.0.1]`
 //! (immune to mobile IPv6/NAT64 `libetpan` bugs and zero LAN/cellular IP leakage).
 
 use crate::tls::{connect_implicit_tls, ensure_crypto_provider, TlsHandshakeInfo};
 use lettre::address::Envelope;
-use lettre::message::header::ContentType;
+use lettre::message::header::{ContentTransferEncoding, ContentType};
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -43,9 +44,21 @@ pub struct OutgoingEmail {
     /// Optional RFC 5546 iTIP calendar part `(method, ics_body)`, e.g. `("REPLY", ics)`.
     #[serde(default)]
     pub calendar_ics: Option<(String, String)>,
+    /// Optional RFC 5322 `In-Reply-To` parent Message-ID (e.g. `<abc@example.com>`).
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    /// Optional RFC 5322 `References` ancestor Message-ID chain (oldest first).
+    #[serde(default)]
+    pub references: Vec<String>,
 }
 
-/// Probe SMTPS (465 implicit TLS) banner + clean `EHLO mailmaster.client` + `QUIT`.
+/// RFC 5321 §4.1.1.1 privacy-preserving address-literal EHLO identity (accepted by Mailcow, Gmail,
+/// M365, and Exim while leaking zero LAN IP or local hostname).
+fn rfc5321_client_id() -> ClientId {
+    ClientId::Domain("[127.0.0.1]".into())
+}
+
+/// Probe SMTPS (465 implicit TLS) banner + clean RFC 5321 `EHLO [127.0.0.1]` + `QUIT`.
 pub async fn probe_smtps_465(
     host: &str,
     port: u16,
@@ -75,7 +88,7 @@ pub async fn probe_smtps_465(
     }
 
     let ok_banner = banner.starts_with("220");
-    let _ = reader.get_mut().write_all(b"EHLO mailmaster.client\r\n").await;
+    let _ = reader.get_mut().write_all(b"EHLO [127.0.0.1]\r\n").await;
     let mut ehlo_line = String::new();
     let _ = reader.read_line(&mut ehlo_line).await;
     let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
@@ -148,7 +161,31 @@ fn parse_recipient_mailbox(raw: &str) -> Result<Mailbox, String> {
     build_mailbox("", trimmed)
 }
 
-/// Build a standards-compliant RFC 5322 / RFC 2046 message (plain text or `multipart/alternative` HTML + plain).
+/// Normalize a raw Message-ID token into RFC 5322 `<local@domain>` form (rejecting whitespace/CR/LF).
+fn normalize_rfc5322_msgid(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .trim_matches(&['<', '>', ' ', '\t', '\r', '\n'][..]);
+    if stripped.is_empty()
+        || !stripped.contains('@')
+        || stripped.chars().any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
+    {
+        return None;
+    }
+    Some(format!("<{stripped}>"))
+}
+
+/// Build an RFC 2045 `quoted-printable` UTF-8 text part (guarantees <=76-char lines and avoids
+/// `Content-Transfer-Encoding: base64` spam triggers like `MIME_BASE64_TEXT`).
+fn build_qp_part(content_type: ContentType, body: String) -> SinglePart {
+    SinglePart::builder()
+        .header(content_type)
+        .header(ContentTransferEncoding::QuotedPrintable)
+        .body(body)
+}
+
+/// Build a standards-compliant RFC 5322 / RFC 2045 / RFC 2046 message
+/// (clean `text/plain` or `multipart/alternative` quoted-printable plain + HTML).
 pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
     let from_mb = build_mailbox(&email.from_name, &email.from_address)
         .map_err(|e| format!("Invalid From address: {e}"))?;
@@ -158,7 +195,42 @@ pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
         .from(from_mb)
         .message_id(Some(message_id))
         .date_now()
+        .user_agent(format!("MailMaster/{}", env!("CARGO_PKG_VERSION")))
         .subject(&email.subject);
+
+    // RFC 5322 §3.6.4 reply threading headers (prevents FAKE_REPLY_C / broken threads)
+    let clean_irt = email
+        .in_reply_to
+        .as_deref()
+        .and_then(normalize_rfc5322_msgid);
+    if let Some(ref irt) = clean_irt {
+        builder = builder.in_reply_to(irt.clone());
+    }
+    let mut ref_chain: Vec<String> = Vec::new();
+    let mut seen_refs: HashSet<String> = HashSet::new();
+    for raw_ref in &email.references {
+        if let Some(tok) = normalize_rfc5322_msgid(raw_ref) {
+            let key = tok.to_ascii_lowercase();
+            if seen_refs.insert(key) {
+                ref_chain.push(tok);
+            }
+        }
+    }
+    if let Some(irt) = clean_irt {
+        let key = irt.to_ascii_lowercase();
+        if seen_refs.insert(key) {
+            ref_chain.push(irt);
+        }
+    }
+    if ref_chain.len() > 20 {
+        // Keep root ancestor + latest 19 messages per RFC 5322 / JWZ threading best practice
+        let root = ref_chain[0].clone();
+        let tail = ref_chain[ref_chain.len() - 19..].to_vec();
+        ref_chain = std::iter::once(root).chain(tail).collect();
+    }
+    if !ref_chain.is_empty() {
+        builder = builder.references(ref_chain.join(" "));
+    }
 
     if email.to_addresses.is_empty() {
         return Err("At least one recipient (To) is required".into());
@@ -194,8 +266,8 @@ pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
         builder
             .multipart(
                 MultiPart::alternative()
-                    .singlepart(SinglePart::plain(email.body_plain.clone()))
-                    .singlepart(SinglePart::builder().header(ct).body(ics_body.clone())),
+                    .singlepart(build_qp_part(ContentType::TEXT_PLAIN, email.body_plain.clone()))
+                    .singlepart(build_qp_part(ct, ics_body.clone())),
             )
             .map_err(|e| format!("Failed building calendar iTIP message: {e}"))
     } else if let Some(html) = email
@@ -207,20 +279,18 @@ pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
         let full_doc = if html.to_ascii_lowercase().contains("<html") {
             html.to_owned()
         } else {
-            format!(
-                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 15px; line-height: 1.5; color: #1f2937;\">{html}</body></html>"
-            )
+            format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>{html}</body></html>")
         };
         builder
-            .multipart(MultiPart::alternative_plain_html(
-                email.body_plain.clone(),
-                full_doc,
-            ))
+            .multipart(
+                MultiPart::alternative()
+                    .singlepart(build_qp_part(ContentType::TEXT_PLAIN, email.body_plain.clone()))
+                    .singlepart(build_qp_part(ContentType::TEXT_HTML, full_doc)),
+            )
             .map_err(|e| format!("Failed building multipart/alternative message: {e}"))
     } else {
         builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(email.body_plain.clone())
+            .singlepart(build_qp_part(ContentType::TEXT_PLAIN, email.body_plain.clone()))
             .map_err(|e| format!("Failed building RFC 5322 message: {e}"))
     }
 }
@@ -318,7 +388,7 @@ pub async fn send_email_with_copy(
     let mut transport_builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
         .port(port)
         .tls(tls)
-        .hello_name(ClientId::Domain("mailmaster.client".into()))
+        .hello_name(rfc5321_client_id())
         .timeout(Some(Duration::from_secs(20)));
 
     transport_builder = match auth {
@@ -389,7 +459,7 @@ pub async fn send_raw_rfc5322(
     let mut transport_builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
         .port(port)
         .tls(tls)
-        .hello_name(ClientId::Domain("mailmaster.client".into()))
+        .hello_name(rfc5321_client_id())
         .timeout(Some(Duration::from_secs(25)));
 
     transport_builder = match auth {
@@ -424,6 +494,8 @@ mod tests {
             body_plain: "Hello bold world".into(),
             body_html: Some("<p>Hello <strong>bold</strong> world</p>".into()),
             calendar_ics: None,
+            in_reply_to: None,
+            references: vec![],
         };
         let msg = build_rfc5322_message(&email).expect("valid multipart email");
         let raw = String::from_utf8_lossy(&msg.formatted()).to_string();
@@ -436,10 +508,14 @@ mod tests {
             "Message-ID should use sender domain, got: {mid_line}"
         );
         assert!(raw.lines().any(|l| l.starts_with("Date:")));
+        assert!(raw.lines().any(|l| l.starts_with("User-Agent: MailMaster/")));
         assert!(raw.contains("multipart/alternative"));
+        assert!(!raw.to_ascii_lowercase().contains("content-transfer-encoding: base64"));
+        assert!(raw.contains("Content-Transfer-Encoding: quoted-printable"));
         assert!(raw.contains("text/plain"));
         assert!(raw.contains("text/html"));
-        assert!(raw.contains("<strong>bold</strong>"));
+        // Unwrap RFC 2045 quoted-printable soft line breaks (`=\r\n`) when checking HTML payload
+        assert!(raw.replace("=\r\n", "").contains("<strong>bold</strong>"));
         assert!(raw.contains("cc@example.com"));
         // RFC 5322/5321: Bcc is in envelope, stripped from formatted headers by lettre
         assert!(!raw.contains("bcc@example.com"));
@@ -477,12 +553,17 @@ mod tests {
             body_plain: "Hello from Gmail".into(),
             body_html: None,
             calendar_ics: None,
+            in_reply_to: None,
+            references: vec![],
         };
         let msg = build_rfc5322_message(&gmail_default).expect("gmail email-as-display-name must succeed");
         let raw = String::from_utf8_lossy(&msg.formatted()).to_string();
         assert!(raw.contains("From: user.name@gmail.com\r\n"));
         assert!(raw.contains("jane@example.com"));
         assert!(raw.contains("ops@acme.example"));
+        // Pure plain-text sends emit text/plain directly with zero multipart HTML bloat
+        assert!(!raw.contains("multipart/alternative"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8"));
 
         // Display name containing periods, commas, parentheses, and Unicode must also quote cleanly
         let special_name = OutgoingEmail {
@@ -495,6 +576,8 @@ mod tests {
             body_plain: "Body".into(),
             body_html: None,
             calendar_ics: None,
+            in_reply_to: None,
+            references: vec![],
         };
         let msg2 = build_rfc5322_message(&special_name).expect("special display name must quote cleanly");
         let raw2 = String::from_utf8_lossy(&msg2.formatted()).to_string();
@@ -523,9 +606,49 @@ mod tests {
             body_plain: "Body".into(),
             body_html: None,
             calendar_ics: None,
+            in_reply_to: None,
+            references: vec![],
         };
         let err = build_rfc5322_message(&bad_addr).unwrap_err();
         assert!(err.contains("Invalid From address"));
         assert!(err.contains("not-an-email"));
+    }
+
+    #[test]
+    fn enforces_rfc5322_reply_threading_and_line_length_limits() {
+        let long_para = "word ".repeat(500); // 2,500 chars > RFC 5322 998-byte limit!
+        let email = OutgoingEmail {
+            from_name: "Justin Russell".into(),
+            from_address: "jrussell@xtremission.com".into(),
+            to_addresses: vec!["client@example.org".into()],
+            cc_addresses: vec![],
+            bcc_addresses: vec![],
+            subject: "Re: Project Plan".into(),
+            body_plain: format!("Thanks — confirming details: {long_para}"),
+            body_html: Some(format!("<p>Thanks — confirming details: <strong>{long_para}</strong></p>")),
+            calendar_ics: None,
+            in_reply_to: Some("parent-2@example.org".into()),
+            references: vec![
+                "<root-1@example.org>".into(),
+                "parent-2@example.org".into(),
+            ],
+        };
+        let msg = build_rfc5322_message(&email).expect("valid reply message");
+        let raw_bytes = msg.formatted();
+        let raw = String::from_utf8_lossy(&raw_bytes);
+
+        assert!(raw.contains("In-Reply-To: <parent-2@example.org>"));
+        assert!(raw.contains("References: <root-1@example.org> <parent-2@example.org>"));
+        assert!(!raw.to_ascii_lowercase().contains("content-transfer-encoding: base64"));
+
+        // RFC 5322 §2.1.1: EVERY line MUST be <= 998 octets (excluding CRLF)
+        for line in raw_bytes.split(|&b| b == b'\n') {
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            assert!(
+                trimmed.len() <= 998,
+                "RFC 5322 line length exceeded 998 octets: {} bytes",
+                trimmed.len()
+            );
+        }
     }
 }

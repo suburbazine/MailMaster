@@ -3807,6 +3807,7 @@ pub async fn send_email_message(
     subject: String,
     body_plain: String,
     body_html: Option<String>,
+    reply_to_message_id: Option<String>,
 ) -> Result<String, String> {
     let store = get_store()?;
     let accounts = store.list_accounts().map_err(|e| e.to_string())?;
@@ -3829,6 +3830,34 @@ pub async fn send_email_message(
         body_plain
     };
 
+    // Reconstruct exact RFC 5322 `In-Reply-To` and `References` ancestor chain when replying.
+    let mut in_reply_to: Option<String> = None;
+    let mut references: Vec<String> = Vec::new();
+    if let Some(parent_id) = reply_to_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(Some((stored_mid, blob_id))) = store.get_message_reply_metadata(parent_id) {
+            if let Some(bid) = blob_id.as_deref() {
+                if let Ok(raw_bytes) = store.read_quarantine_blob(bid, "raw_eml") {
+                    if let Ok(parsed_parent) = parse_email_bounded(&raw_bytes) {
+                        references = parsed_parent.references;
+                        if let Some(parent_irt) = parsed_parent.in_reply_to {
+                            if !references.iter().any(|r| r.eq_ignore_ascii_case(&parent_irt)) {
+                                references.push(parent_irt);
+                            }
+                        }
+                        in_reply_to = parsed_parent.message_id.or(stored_mid.clone());
+                    }
+                }
+            }
+            if in_reply_to.is_none() {
+                in_reply_to = stored_mid;
+            }
+        }
+    }
+
     let all_recipients: Vec<String> = to_addresses
         .iter()
         .chain(cc_addresses.iter())
@@ -3846,6 +3875,8 @@ pub async fn send_email_message(
         body_plain: effective_plain,
         body_html: clean_html,
         calendar_ics: None,
+        in_reply_to,
+        references,
     };
     let send_res =
         send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
@@ -5337,6 +5368,8 @@ pub async fn respond_to_calendar_invite(
             body_plain: format!("{} has {label} the invitation: {}.", acc.display_name, invite.summary),
             body_html: None,
             calendar_ics: Some(("REPLY".into(), reply_ics)),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
         return Ok(format!("{label} and sent RSVP reply to {organizer}"));

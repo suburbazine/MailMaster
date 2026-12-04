@@ -432,6 +432,7 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required String subject,
     required String bodyPlain,
     String? bodyHtml,
+    String? replyToMessageId,
   });
 
   Future<int> crateApiSetMessagesFlags({
@@ -3026,6 +3027,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     required String subject,
     required String bodyPlain,
     String? bodyHtml,
+    String? replyToMessageId,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -3038,6 +3040,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           sse_encode_String(subject, serializer);
           sse_encode_String(bodyPlain, serializer);
           sse_encode_opt_String(bodyHtml, serializer);
+          sse_encode_opt_String(replyToMessageId, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -3058,6 +3061,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           subject,
           bodyPlain,
           bodyHtml,
+          replyToMessageId,
         ],
         apiImpl: this,
       ),
@@ -3074,6 +3078,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       "subject",
       "bodyPlain",
       "bodyHtml",
+      "replyToMessageId",
     ],
   );
 

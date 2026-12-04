@@ -696,6 +696,7 @@ class _HomeShellState extends State<HomeShell> {
     String? initialCc,
     String? initialSubject,
     String? initialBodyPlain,
+    String? replyToMessageId,
   }) async {
     final acc = _activeAccount;
     if (acc == null) {
@@ -721,6 +722,7 @@ class _HomeShellState extends State<HomeShell> {
               initialCc: initialCc,
               initialSubject: initialSubject,
               initialBodyPlain: initialBodyPlain,
+              replyToMessageId: replyToMessageId,
             ),
           ),
         ),
@@ -736,6 +738,7 @@ class _HomeShellState extends State<HomeShell> {
             initialCc: initialCc,
             initialSubject: initialSubject,
             initialBodyPlain: initialBodyPlain,
+            replyToMessageId: replyToMessageId,
           ),
         ),
       );
@@ -759,6 +762,7 @@ class _HomeShellState extends State<HomeShell> {
       initialTo: target,
       initialSubject: subj,
       initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
+      replyToMessageId: detail.id,
     );
   }
 
@@ -801,6 +805,7 @@ class _HomeShellState extends State<HomeShell> {
       initialCc: ccList.isNotEmpty ? ccList.join(', ') : null,
       initialSubject: subj,
       initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
+      replyToMessageId: detail.id,
     );
   }
 

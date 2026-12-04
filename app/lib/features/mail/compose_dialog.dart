@@ -23,6 +23,7 @@ class ComposeDialog extends StatefulWidget {
   final String? initialCc;
   final String? initialSubject;
   final String? initialBodyPlain;
+  final String? replyToMessageId;
 
   const ComposeDialog({
     super.key,
@@ -32,6 +33,7 @@ class ComposeDialog extends StatefulWidget {
     this.initialCc,
     this.initialSubject,
     this.initialBodyPlain,
+    this.replyToMessageId,
   });
 
   @override
@@ -193,6 +195,18 @@ class _ComposeDialogState extends State<ComposeDialog> {
       return _htmlSourceCtrl.text;
     }
     return _richCtrl.toHtml();
+  }
+
+  /// Returns an HTML part ONLY when the user applied rich formatting or edited HTML source;
+  /// pure unformatted messages send as clean `text/plain` (zero HTML spam-filter overhead).
+  String? _outgoingHtmlPayload() {
+    if (_activeTab == _EditorTab.htmlSource || _htmlSourceModified) {
+      final raw = _htmlSourceCtrl.text.trim();
+      return raw.isEmpty ? null : raw;
+    }
+    if (!_richCtrl.hasRichFormatting) return null;
+    final html = _richCtrl.toHtml().trim();
+    return html.isEmpty ? null : html;
   }
 
   String _currentPlainPayload() {
@@ -374,22 +388,47 @@ class _ComposeDialogState extends State<ComposeDialog> {
       return;
     }
 
+    final cleanSubject = _subjectCtrl.text.trim();
+    if (cleanSubject.isEmpty) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Send Without a Subject?'),
+          content: const Text(
+            'Messages without a subject line are more likely to be flagged by recipient spam filters.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Add Subject'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Send Anyway'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) return;
+    }
+
     setState(() {
       _sending = true;
       _error = null;
     });
 
     try {
-      final htmlPayload = _currentHtmlPayload();
+      final htmlPayload = _outgoingHtmlPayload();
       final plainPayload = _currentPlainPayload();
       final resp = await rust_api.sendEmailMessage(
         accountId: _selectedAccount.id,
         toAddresses: to,
         ccAddresses: cc,
         bccAddresses: bcc,
-        subject: _subjectCtrl.text.trim(),
+        subject: cleanSubject,
         bodyPlain: plainPayload,
-        bodyHtml: htmlPayload.trim().isEmpty ? null : htmlPayload,
+        bodyHtml: htmlPayload,
+        replyToMessageId: widget.replyToMessageId,
       );
       if (!mounted) return;
       Navigator.of(context).pop(resp);

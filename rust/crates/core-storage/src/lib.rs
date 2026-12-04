@@ -1628,6 +1628,23 @@ impl EncryptedStore {
         Ok(None)
     }
 
+    /// Look up `(message_id_header, raw_eml_blob_id)` for constructing RFC 5322
+    /// `In-Reply-To` and `References` headers when replying to a cached message.
+    pub fn get_message_reply_metadata(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            "SELECT message_id_header, raw_eml_blob_id FROM messages WHERE id = ?1 LIMIT 1",
+            &[message_id.into()],
+        )?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((r.get_opt_text(0)?, r.get_opt_text(1)?)));
+        }
+        Ok(None)
+    }
+
     pub fn is_sender_remote_images_allowed(&self, email: &str) -> Result<bool, StorageError> {
         let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
