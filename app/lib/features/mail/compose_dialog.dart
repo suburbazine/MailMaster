@@ -18,6 +18,7 @@ import 'rich_html_editor.dart';
 /// - Sends authentic RFC 2046 `multipart/alternative` (HTML + Plain Text) with To/Cc/Bcc.
 class ComposeDialog extends StatefulWidget {
   final rust_api.AccountDto account;
+  final List<rust_api.AccountDto> accounts;
   final String? initialTo;
   final String? initialCc;
   final String? initialSubject;
@@ -26,6 +27,7 @@ class ComposeDialog extends StatefulWidget {
   const ComposeDialog({
     super.key,
     required this.account,
+    this.accounts = const [],
     this.initialTo,
     this.initialCc,
     this.initialSubject,
@@ -39,6 +41,7 @@ class ComposeDialog extends StatefulWidget {
 enum _EditorTab { rich, htmlSource, preview }
 
 class _ComposeDialogState extends State<ComposeDialog> {
+  late rust_api.AccountDto _selectedAccount;
   late final TextEditingController _toCtrl;
   final _ccCtrl = TextEditingController();
   final _bccCtrl = TextEditingController();
@@ -86,6 +89,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
   @override
   void initState() {
     super.initState();
+    _selectedAccount = widget.account;
     // Strictly blank on fresh compose; only populated when replying/forwarding an opened message.
     _toCtrl = TextEditingController(text: widget.initialTo ?? '');
     if (widget.initialCc != null && widget.initialCc!.trim().isNotEmpty) {
@@ -115,6 +119,21 @@ class _ComposeDialogState extends State<ComposeDialog> {
     super.dispose();
   }
 
+  List<rust_api.AccountDto> get _availableAccounts {
+    if (widget.accounts.isEmpty) return [_selectedAccount];
+    final hasSelected = widget.accounts.any((a) => a.id == _selectedAccount.id);
+    return hasSelected ? widget.accounts : [_selectedAccount, ...widget.accounts];
+  }
+
+  String _formatAccountLabel(rust_api.AccountDto acc) {
+    final name = acc.displayName.trim();
+    final email = acc.email.trim();
+    if (name.isEmpty || name.toLowerCase() == email.toLowerCase()) {
+      return email;
+    }
+    return '$name <$email>';
+  }
+
   void _onRecipientFieldChanged(TextEditingController ctrl, String value) {
     _activeRecipientCtrl = ctrl;
     final rawToken = value.split(',').last.trim();
@@ -128,7 +147,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
     _autocompleteDebounce = Timer(const Duration(milliseconds: 110), () async {
       try {
         final hits = await rust_api.autocompleteContacts(
-          accountId: widget.account.id,
+          accountId: _selectedAccount.id,
           query: rawToken,
           limit: 6,
         );
@@ -159,7 +178,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
   Future<void> _forgetSuggestion(rust_api.ContactSuggestionDto s) async {
     try {
       await rust_api.forgetRememberedContact(
-        accountId: widget.account.id,
+        accountId: _selectedAccount.id,
         contactId: s.contactId,
       );
       if (!mounted) return;
@@ -364,7 +383,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
       final htmlPayload = _currentHtmlPayload();
       final plainPayload = _currentPlainPayload();
       final resp = await rust_api.sendEmailMessage(
-        accountId: widget.account.id,
+        accountId: _selectedAccount.id,
         toAddresses: to,
         ccAddresses: cc,
         bccAddresses: bcc,
@@ -406,7 +425,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
           icon: const Icon(Icons.close_rounded, size: 21),
         ),
         title: Text(
-          isWide ? 'Compose (${widget.account.email})' : 'Compose',
+          isWide ? 'Compose (${_selectedAccount.email})' : 'Compose',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           overflow: TextOverflow.ellipsis,
         ),
@@ -483,6 +502,57 @@ class _ComposeDialogState extends State<ComposeDialog> {
             ),
             child: Column(
               children: [
+                if (_availableAccounts.length > 1)
+                  DropdownButtonFormField<String>(
+                    key: const Key('compose_from_selector'),
+                    initialValue: _selectedAccount.id,
+                    isExpanded: true,
+                    isDense: true,
+                    decoration: const InputDecoration(
+                      labelText: 'From',
+                      isDense: true,
+                    ),
+                    items: _availableAccounts
+                        .map(
+                          (acc) => DropdownMenuItem<String>(
+                            value: acc.id,
+                            child: Text(
+                              _formatAccountLabel(acc),
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: _sending
+                        ? null
+                        : (selectedId) {
+                            if (selectedId == null) return;
+                            final next = _availableAccounts.firstWhere(
+                              (a) => a.id == selectedId,
+                              orElse: () => _selectedAccount,
+                            );
+                            setState(() {
+                              _selectedAccount = next;
+                              _recipientSuggestions = [];
+                              _error = null;
+                            });
+                          },
+                  )
+                else
+                  InputDecorator(
+                    key: const Key('compose_from_display'),
+                    decoration: const InputDecoration(
+                      labelText: 'From',
+                      isDense: true,
+                    ),
+                    child: Text(
+                      _formatAccountLabel(_selectedAccount),
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13, color: Colors.white70),
+                    ),
+                  ),
+                const SizedBox(height: 8),
                 Row(
                   children: [
                     Expanded(

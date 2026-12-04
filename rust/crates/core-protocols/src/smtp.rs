@@ -7,11 +7,11 @@
 use crate::tls::{connect_implicit_tls, ensure_crypto_provider, TlsHandshakeInfo};
 use lettre::address::Envelope;
 use lettre::message::header::ContentType;
-use lettre::message::{MultiPart, SinglePart};
+use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -92,35 +92,90 @@ pub async fn probe_smtps_465(
     }
 }
 
+/// Construct an RFC 5322 / RFC 2047-safe [`Mailbox`] from a display name and bare address.
+///
+/// Unlike formatting `"{name} <{addr}>"` and calling `Mailbox::from_str`, using [`Mailbox::new`]
+/// lets `lettre` automatically quote RFC 5322 specials (`.`, `,`, `(`, `)`, `@`, `"`, etc.) and
+/// encode UTF-8 display names. When the display name is empty or literally identical to the email
+/// address itself (e.g. a Gmail account added without a custom display name), we omit the redundant
+/// display name so the `From:` header is cleanly `user@gmail.com`.
+fn build_mailbox(display_name: &str, raw_address: &str) -> Result<Mailbox, String> {
+    let trimmed_addr = raw_address.trim();
+    let bare_addr = trimmed_addr
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed_addr)
+        .trim();
+    let addr: Address = bare_addr
+        .parse()
+        .map_err(|e| format!("Invalid address '{bare_addr}': {e}"))?;
+
+    // Strip any CR/LF to prevent header injection and unwrap redundant outer double quotes.
+    let sanitized_name: String = display_name
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    let clean_name = sanitized_name.trim();
+    let unquoted = clean_name
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(clean_name);
+
+    let effective_name = if unquoted.is_empty() || unquoted.eq_ignore_ascii_case(bare_addr) {
+        None
+    } else {
+        Some(unquoted.to_owned())
+    };
+    Ok(Mailbox::new(effective_name, addr))
+}
+
+/// Parse a recipient string such as `user@example.com`, `<user@example.com>`, or
+/// `Dr. Jane Smith <user@example.com>` even when the display name contains unquoted RFC 5322
+/// special characters like periods, commas, or parentheses.
+fn parse_recipient_mailbox(raw: &str) -> Result<Mailbox, String> {
+    let trimmed = raw.trim();
+    if let Ok(mb) = trimmed.parse::<Mailbox>() {
+        return Ok(mb);
+    }
+    if let (Some(open), Some(close)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if open < close && trimmed[close + 1..].trim().is_empty() {
+            let name = trimmed[..open].trim();
+            let addr = trimmed[open + 1..close].trim();
+            return build_mailbox(name, addr);
+        }
+    }
+    build_mailbox("", trimmed)
+}
+
 /// Build a standards-compliant RFC 5322 / RFC 2046 message (plain text or `multipart/alternative` HTML + plain).
 pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
-    let from_mb = if email.from_name.trim().is_empty() {
-        email.from_address.clone()
-    } else {
-        format!("{} <{}>", email.from_name.trim(), email.from_address.trim())
-    };
-    let mut builder = Message::builder()
-        .from(
-            from_mb
-                .parse()
-                .map_err(|e| format!("Invalid From address: {e}"))?,
-        )
-        .subject(&email.subject);
+    let from_mb = build_mailbox(&email.from_name, &email.from_address)
+        .map_err(|e| format!("Invalid From address: {e}"))?;
+    let mut builder = Message::builder().from(from_mb).subject(&email.subject);
 
     if email.to_addresses.is_empty() {
         return Err("At least one recipient (To) is required".into());
     }
     for to in &email.to_addresses {
-        builder = builder.to(to.parse().map_err(|e| format!("Invalid To address {to}: {e}"))?);
+        builder = builder.to(
+            parse_recipient_mailbox(to).map_err(|e| format!("Invalid To address {to}: {e}"))?,
+        );
     }
     for cc in &email.cc_addresses {
         if !cc.trim().is_empty() {
-            builder = builder.cc(cc.parse().map_err(|e| format!("Invalid Cc address {cc}: {e}"))?);
+            builder = builder.cc(
+                parse_recipient_mailbox(cc)
+                    .map_err(|e| format!("Invalid Cc address {cc}: {e}"))?,
+            );
         }
     }
     for bcc in &email.bcc_addresses {
         if !bcc.trim().is_empty() {
-            builder = builder.bcc(bcc.parse().map_err(|e| format!("Invalid Bcc address {bcc}: {e}"))?);
+            builder = builder.bcc(
+                parse_recipient_mailbox(bcc)
+                    .map_err(|e| format!("Invalid Bcc address {bcc}: {e}"))?,
+            );
         }
     }
 
@@ -392,5 +447,70 @@ mod tests {
         assert!(provider_auto_saves_sent("standard_imap", "smtp-mail.outlook.com"));
         assert!(!provider_auto_saves_sent("mailcow", "mail.xtremission.com"));
         assert!(!provider_auto_saves_sent("standard_imap", "mail.example.com"));
+    }
+
+    #[test]
+    fn builds_valid_from_header_when_display_name_is_email_or_has_rfc5322_specials() {
+        // Gmail / manual accounts added without a custom display name store `display_name == email`
+        let gmail_default = OutgoingEmail {
+            from_name: "user.name@gmail.com".into(),
+            from_address: "user.name@gmail.com".into(),
+            to_addresses: vec!["Dr. Jane Doe <jane@example.com>".into()],
+            cc_addresses: vec!["Acme, Inc. <ops@acme.example>".into()],
+            bcc_addresses: vec![],
+            subject: "Gmail Send Fix".into(),
+            body_plain: "Hello from Gmail".into(),
+            body_html: None,
+            calendar_ics: None,
+        };
+        let msg = build_rfc5322_message(&gmail_default).expect("gmail email-as-display-name must succeed");
+        let raw = String::from_utf8_lossy(&msg.formatted()).to_string();
+        assert!(raw.contains("From: user.name@gmail.com\r\n"));
+        assert!(raw.contains("jane@example.com"));
+        assert!(raw.contains("ops@acme.example"));
+
+        // Display name containing periods, commas, parentheses, and Unicode must also quote cleanly
+        let special_name = OutgoingEmail {
+            from_name: "J. Russell (Gmail)".into(),
+            from_address: "user.name@gmail.com".into(),
+            to_addresses: vec!["to@example.com".into()],
+            cc_addresses: vec![],
+            bcc_addresses: vec![],
+            subject: "Quoted Display Name".into(),
+            body_plain: "Body".into(),
+            body_html: None,
+            calendar_ics: None,
+        };
+        let msg2 = build_rfc5322_message(&special_name).expect("special display name must quote cleanly");
+        let raw2 = String::from_utf8_lossy(&msg2.formatted()).to_string();
+        let from_line = raw2
+            .lines()
+            .find(|l| l.starts_with("From:"))
+            .expect("From header must exist");
+        assert!(
+            from_line.contains("<user.name@gmail.com>"),
+            "unexpected From header: {from_line}"
+        );
+        // Must be RFC 5322 quoted or RFC 2047 encoded — never raw unquoted specials
+        assert!(
+            from_line.contains("\"J. Russell (Gmail)\"") || from_line.contains("=?utf-8?"),
+            "expected safe RFC 5322/2047 encoding in From header, got: {from_line}"
+        );
+
+        // Truly malformed From address still fails with an informative message
+        let bad_addr = OutgoingEmail {
+            from_name: "Tester".into(),
+            from_address: "not-an-email".into(),
+            to_addresses: vec!["to@example.com".into()],
+            cc_addresses: vec![],
+            bcc_addresses: vec![],
+            subject: "Bad".into(),
+            body_plain: "Body".into(),
+            body_html: None,
+            calendar_ics: None,
+        };
+        let err = build_rfc5322_message(&bad_addr).unwrap_err();
+        assert!(err.contains("Invalid From address"));
+        assert!(err.contains("not-an-email"));
     }
 }

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -16,6 +17,7 @@ import '../security/threat_scanner_view.dart';
 import '../settings/settings_view.dart';
 import '../updates/update_banner.dart';
 import 'compose_dialog.dart';
+import 'mail_context_menu.dart';
 import 'message_grouping.dart';
 import 'message_viewer.dart';
 import 'spam_reporting_dialogs.dart';
@@ -48,6 +50,7 @@ class _HomeShellState extends State<HomeShell> {
   final Set<String> _selectedIds = {};
   final Set<String> _expandedThreadKeys = {};
   final Set<String> _expandedSenderKeys = {};
+  String? _lastSelectionAnchorId;
   bool _booting = true;
   bool _syncing = false;
   bool _searchingServer = false;
@@ -310,6 +313,120 @@ class _HomeShellState extends State<HomeShell> {
     if (!mounted) return;
     setState(() => _accounts = accounts);
     await _selectAccount(added, folder: 'INBOX', autoSync: true);
+  }
+
+  Future<void> _openEditAccount(rust_api.AccountDto account) async {
+    final updated = await showDialog<rust_api.AccountDto>(
+      context: context,
+      builder: (_) => AccountSetupDialog(
+        existingAccount: account,
+        onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
+      ),
+    );
+    if (updated == null || !mounted) return;
+    final accounts = await rust_api.listAccounts();
+    if (!mounted) return;
+    setState(() {
+      _accounts = accounts;
+      if (_activeAccount?.id == updated.id) {
+        _activeAccount = updated;
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Updated account settings for ${updated.email}')),
+    );
+  }
+
+  Future<bool> _confirmAndDeleteAccount(rust_api.AccountDto account) async {
+    final label = account.displayName.trim().isNotEmpty &&
+            account.displayName.trim().toLowerCase() != account.email.trim().toLowerCase()
+        ? '${account.displayName} <${account.email}>'
+        : account.email;
+    final ok = await confirmDeleteAccountDialog(context, accountLabel: label);
+    if (!ok || !mounted) return false;
+
+    final wasActive = _activeAccount?.id == account.id;
+    if (wasActive) {
+      await _syncSub?.cancel();
+      await _searchSub?.cancel();
+    }
+    try {
+      await rust_api.deleteAccount(accountId: account.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to remove account: $e')),
+        );
+      }
+      return false;
+    }
+
+    final remaining = await rust_api.listAccounts();
+    if (!mounted) return true;
+    setState(() => _accounts = remaining);
+
+    if (wasActive) {
+      if (remaining.isNotEmpty) {
+        await _selectAccount(remaining.first, folder: 'INBOX', autoSync: true, switchToMail: true);
+      } else {
+        setState(() {
+          _activeAccount = null;
+          _folders = [];
+          _activeFolderImapName = 'INBOX';
+          _messages = [];
+          _selectedMessageId = null;
+          _selectionMode = false;
+          _selectedIds.clear();
+          _expandedThreadKeys.clear();
+          _expandedSenderKeys.clear();
+          _syncing = false;
+          _syncStatusText = null;
+          _searchingServer = false;
+          _searchStatusText = null;
+        });
+      }
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Removed ${account.email} from MailMaster (server mail untouched).')),
+      );
+    }
+    return true;
+  }
+
+  Future<void> _handleAccountAction(
+    rust_api.AccountDto account,
+    AccountContextAction action, {
+    required bool closeDrawer,
+  }) async {
+    if (closeDrawer) Navigator.of(context).pop();
+    switch (action) {
+      case AccountContextAction.syncNow:
+        await _selectAccount(account, folder: 'INBOX', autoSync: true, switchToMail: true);
+        break;
+      case AccountContextAction.editAccount:
+        await _openEditAccount(account);
+        break;
+      case AccountContextAction.deleteAccount:
+        await _confirmAndDeleteAccount(account);
+        break;
+    }
+  }
+
+  Future<void> _handleAccountContextMenu(
+    rust_api.AccountDto account, {
+    required Offset globalPosition,
+    required MailMasterPalette palette,
+    required bool closeDrawer,
+  }) async {
+    final action = await showAccountContextMenu(
+      context: context,
+      globalPosition: globalPosition,
+      palette: palette,
+      accountLabel: account.email,
+    );
+    if (action == null || !mounted) return;
+    await _handleAccountAction(account, action, closeDrawer: closeDrawer);
   }
 
   /// Real-time 2-pass streaming IMAP sync:
@@ -599,6 +716,7 @@ class _HomeShellState extends State<HomeShell> {
             height: 760,
             child: ComposeDialog(
               account: acc,
+              accounts: _accounts,
               initialTo: initialTo,
               initialCc: initialCc,
               initialSubject: initialSubject,
@@ -613,6 +731,7 @@ class _HomeShellState extends State<HomeShell> {
           fullscreenDialog: true,
           builder: (_) => ComposeDialog(
             account: acc,
+            accounts: _accounts,
             initialTo: initialTo,
             initialCc: initialCc,
             initialSubject: initialSubject,
@@ -828,7 +947,10 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  Future<void> _openCreateRuleFromMessage(rust_api.MessageDetailDto detail) async {
+  Future<void> _openCreateRuleFromMessage(rust_api.MessageDetailDto detail) =>
+      _openCreateRuleForSender(detail.fromAddress);
+
+  Future<void> _openCreateRuleForSender(String senderAddress) async {
     final acc = _activeAccount;
     if (acc == null) return;
     final res = await showDialog<MailRuleDialogResult>(
@@ -837,7 +959,7 @@ class _HomeShellState extends State<HomeShell> {
         account: acc,
         folders: _folders,
         sourceFolderImapName: _activeFolderImapName,
-        seedFrom: detail.fromAddress,
+        seedFrom: senderAddress,
         seedSubject: '',
         onFolderCreated: _reloadActiveFolderFromVault,
       ),
@@ -1298,30 +1420,83 @@ class _HomeShellState extends State<HomeShell> {
                 )
               else
                 ..._accounts.map(
-                  (a) => ListTile(
-                    dense: true,
-                    visualDensity: VisualDensity.compact,
-                    selected: _activeAccount?.id == a.id,
-                    leading: Icon(
-                      a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
-                      size: 18,
-                      color: palette.accent,
+                  (a) => GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onSecondaryTapUp: (details) => _handleAccountContextMenu(
+                      a,
+                      globalPosition: details.globalPosition,
+                      palette: palette,
+                      closeDrawer: closeDrawer,
                     ),
-                    title: Text(a.email, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
-                    subtitle: Text(
-                      '${a.imapHost} • ${a.authMethod == 'oauth2' ? 'OAuth2' : 'IMAP'}',
-                      style: const TextStyle(fontSize: 11),
-                      overflow: TextOverflow.ellipsis,
+                    child: ListTile(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      contentPadding: const EdgeInsets.only(left: 14, right: 4),
+                      selected: _activeAccount?.id == a.id,
+                      leading: Icon(
+                        a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
+                        size: 18,
+                        color: palette.accent,
+                      ),
+                      title: Text(a.email, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                      subtitle: Text(
+                        '${a.imapHost} • ${a.authMethod == 'oauth2' ? 'OAuth2' : 'IMAP'}',
+                        style: const TextStyle(fontSize: 11),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: PopupMenuButton<AccountContextAction>(
+                        tooltip: 'Account options',
+                        padding: EdgeInsets.zero,
+                        iconSize: 17,
+                        icon: Icon(Icons.more_vert_rounded, size: 17, color: palette.textSecondary),
+                        onSelected: (action) => _handleAccountAction(a, action, closeDrawer: closeDrawer),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: AccountContextAction.syncNow,
+                            child: Row(
+                              children: [
+                                Icon(Icons.sync_rounded, size: 16),
+                                SizedBox(width: 8),
+                                Text('Sync Account Now'),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: AccountContextAction.editAccount,
+                            child: Row(
+                              children: [
+                                Icon(Icons.edit_outlined, size: 16),
+                                SizedBox(width: 8),
+                                Text('Edit Account Settings…'),
+                              ],
+                            ),
+                          ),
+                          PopupMenuDivider(height: 6),
+                          PopupMenuItem(
+                            value: AccountContextAction.deleteAccount,
+                            child: Row(
+                              children: [
+                                Icon(Icons.delete_outline_rounded, size: 16, color: MailMasterTheme.criticalRed),
+                                SizedBox(width: 8),
+                                Text(
+                                  'Remove Account…',
+                                  style: TextStyle(color: MailMasterTheme.criticalRed, fontWeight: FontWeight.w600),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      onTap: () async {
+                        if (closeDrawer) Navigator.of(context).pop();
+                        await _selectAccount(
+                          a,
+                          folder: 'INBOX',
+                          autoSync: true,
+                          switchToMail: _navIndex == 0 || _navIndex == 6,
+                        );
+                      },
                     ),
-                    onTap: () async {
-                      if (closeDrawer) Navigator.of(context).pop();
-                      await _selectAccount(
-                        a,
-                        folder: 'INBOX',
-                        autoSync: true,
-                        switchToMail: _navIndex == 0 || _navIndex == 6,
-                      );
-                    },
                   ),
                 ),
               if (_folders.isNotEmpty) ...[
@@ -1355,23 +1530,32 @@ class _HomeShellState extends State<HomeShell> {
                 ),
                 ..._folders.map((f) {
                   final selected = f.imapName == _activeFolderImapName && _navIndex == 0;
-                  return ListTile(
-                    dense: true,
-                    visualDensity: VisualDensity.compact,
-                    selected: selected,
-                    leading: Icon(_folderIcon(f.role), size: 18),
-                    title: Text(f.displayName, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
-                    onTap: () async {
-                      if (closeDrawer) Navigator.of(context).pop();
-                      if (_activeAccount != null) {
-                        await _selectAccount(
-                          _activeAccount!,
-                          folder: f.imapName,
-                          autoSync: true,
-                          switchToMail: true,
-                        );
-                      }
-                    },
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onSecondaryTapUp: (details) => _handleFolderContextMenu(
+                      f,
+                      globalPosition: details.globalPosition,
+                      palette: palette,
+                      closeDrawer: closeDrawer,
+                    ),
+                    child: ListTile(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      selected: selected,
+                      leading: Icon(_folderIcon(f.role), size: 18),
+                      title: Text(f.displayName, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                      onTap: () async {
+                        if (closeDrawer) Navigator.of(context).pop();
+                        if (_activeAccount != null) {
+                          await _selectAccount(
+                            _activeAccount!,
+                            folder: f.imapName,
+                            autoSync: true,
+                            switchToMail: true,
+                          );
+                        }
+                      },
+                    ),
                   );
                 }),
               ],
@@ -1449,6 +1633,11 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildSettingsPane() {
     return SettingsView(
+      accounts: _accounts,
+      activeAccountId: _activeAccount?.id,
+      onAddAccount: _openAddAccount,
+      onEditAccount: _openEditAccount,
+      onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
       syncWindowDays: _syncWindowDays,
       onChangeSyncWindow: _changeSyncWindow,
       onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
@@ -1928,7 +2117,12 @@ class _HomeShellState extends State<HomeShell> {
                   IconButton(
                     tooltip: 'Delete Selected',
                     visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty ? null : () => _deleteIds(_selectedIds.toList()),
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => _confirmAndDeleteIds(
+                              _selectedIds.toList(),
+                              description: '${_selectedIds.length} selected messages',
+                            ),
                     icon: const Icon(Icons.delete_outline, size: 18, color: MailMasterTheme.criticalRed),
                   ),
                   IconButton(
@@ -2115,7 +2309,7 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  void _toggleSelectionForIds(Iterable<String> ids) {
+  void _toggleSelectionForIds(Iterable<String> ids, {String? anchorId}) {
     final list = ids.toList();
     if (list.isEmpty) return;
     setState(() {
@@ -2127,7 +2321,323 @@ class _HomeShellState extends State<HomeShell> {
       } else {
         _selectedIds.addAll(list);
       }
+      if (anchorId != null) {
+        _lastSelectionAnchorId = anchorId;
+      }
     });
+  }
+
+  bool _isCtrlOrMetaPressed() {
+    final keys = HardwareKeyboard.instance.logicalKeysPressed;
+    return keys.contains(LogicalKeyboardKey.controlLeft) ||
+        keys.contains(LogicalKeyboardKey.controlRight) ||
+        keys.contains(LogicalKeyboardKey.metaLeft) ||
+        keys.contains(LogicalKeyboardKey.metaRight);
+  }
+
+  bool _isShiftPressed() {
+    final keys = HardwareKeyboard.instance.logicalKeysPressed;
+    return keys.contains(LogicalKeyboardKey.shiftLeft) ||
+        keys.contains(LogicalKeyboardKey.shiftRight);
+  }
+
+  void _selectRangeTo(String targetId, List<rust_api.MessageSummaryDto> visible) {
+    final anchorId = _lastSelectionAnchorId ?? _selectedMessageId;
+    if (anchorId == null) {
+      _toggleSelectionForIds([targetId], anchorId: targetId);
+      return;
+    }
+    final start = visible.indexWhere((m) => m.id == anchorId);
+    final end = visible.indexWhere((m) => m.id == targetId);
+    if (start == -1 || end == -1) {
+      _toggleSelectionForIds([targetId], anchorId: targetId);
+      return;
+    }
+    final lo = start < end ? start : end;
+    final hi = start > end ? start : end;
+    setState(() {
+      _selectionMode = true;
+      for (var i = lo; i <= hi; i++) {
+        _selectedIds.add(visible[i].id);
+      }
+    });
+  }
+
+  Future<void> _confirmAndDeleteIds(
+    List<String> ids, {
+    required String description,
+  }) async {
+    if (ids.isEmpty) return;
+    if (ids.length > 1) {
+      final ok = await confirmBulkDeleteDialog(
+        context,
+        count: ids.length,
+        description: description,
+      );
+      if (!ok || !mounted) return;
+    }
+    await _deleteIds(ids);
+  }
+
+  Future<void> _handleMailContextMenu({
+    required Offset globalPosition,
+    required MailMasterPalette palette,
+    required List<rust_api.MessageSummaryDto> targetMessages,
+    required List<rust_api.MessageSummaryDto> visibleMessages,
+    required String headerTitle,
+    required String targetNoun,
+    String? senderDisplay,
+    String? senderAddress,
+  }) async {
+    if (targetMessages.isEmpty) return;
+
+    // If multiple messages are already selected and the user right-clicks inside the selection,
+    // operate seamlessly on the active multi-selection!
+    final targetIds = targetMessages.map((m) => m.id).toList();
+    final useActiveSelection = _selectionMode &&
+        _selectedIds.length > 1 &&
+        targetIds.every(_selectedIds.contains);
+
+    final effectiveMessages = useActiveSelection
+        ? visibleMessages.where((m) => _selectedIds.contains(m.id)).toList()
+        : targetMessages;
+    final effectiveIds = effectiveMessages.map((m) => m.id).toList();
+    final effectiveHeader = useActiveSelection
+        ? '${effectiveIds.length} selected messages'
+        : headerTitle;
+    final effectiveNoun = useActiveSelection ? 'selected' : targetNoun;
+
+    // Find all visible messages from the same sender so users can delete/select an entire
+    // sender block from ANY view mode (Flat, Threads, or By Sender)!
+    final primarySender = extractEffectiveSender(targetMessages.first);
+    final resolvedSenderAddr =
+        (senderAddress != null && senderAddress.trim().isNotEmpty)
+            ? senderAddress.trim()
+            : primarySender.address;
+    final resolvedSenderDisp =
+        (senderDisplay != null && senderDisplay.trim().isNotEmpty)
+            ? senderDisplay.trim()
+            : primarySender.display;
+
+    final sameSenderMessages = (!useActiveSelection && primarySender.key.isNotEmpty)
+        ? visibleMessages
+            .where((m) => extractEffectiveSender(m).key == primarySender.key)
+            .toList()
+        : const <rust_api.MessageSummaryDto>[];
+
+    final allSelected = effectiveIds.every(_selectedIds.contains);
+    final hasUnread = effectiveMessages.any((m) => !m.isRead);
+    final hasRead = effectiveMessages.any((m) => m.isRead);
+    final allStarred = effectiveMessages.every((m) => m.isStarred);
+
+    final action = await showMailContextMenu(
+      context: context,
+      globalPosition: globalPosition,
+      palette: palette,
+      headerTitle: effectiveHeader,
+      targetNoun: effectiveNoun,
+      targetCount: effectiveIds.length,
+      allTargetSelected: allSelected,
+      hasUnread: hasUnread,
+      hasRead: hasRead,
+      allStarred: allStarred,
+      isInSpamFolder: _isInSpamFolder,
+      hasFolders: _folders.length > 1,
+      senderDisplay: resolvedSenderDisp,
+      senderAddress: resolvedSenderAddr,
+      sameSenderCount: sameSenderMessages.length,
+    );
+    if (action == null || !mounted) return;
+
+    switch (action) {
+      case MailContextAction.toggleSelect:
+        _toggleSelectionForIds(effectiveIds, anchorId: effectiveIds.first);
+        break;
+      case MailContextAction.selectAllFromSender:
+        final ids = sameSenderMessages.map((m) => m.id).toList();
+        if (ids.isNotEmpty) {
+          setState(() {
+            _selectionMode = true;
+            _selectedIds.addAll(ids);
+            _lastSelectionAnchorId = ids.first;
+          });
+        }
+        break;
+      case MailContextAction.markRead:
+        await _setFlagsOnIds(effectiveIds, isRead: true);
+        break;
+      case MailContextAction.markUnread:
+        await _setFlagsOnIds(effectiveIds, isRead: false);
+        break;
+      case MailContextAction.star:
+        await _setFlagsOnIds(effectiveIds, isStarred: true);
+        break;
+      case MailContextAction.unstar:
+        await _setFlagsOnIds(effectiveIds, isStarred: false);
+        break;
+      case MailContextAction.moveToFolder:
+        final dest = await showMoveToFolderDialog(
+          context,
+          folders: _folders,
+          activeFolderImapName: _activeFolderImapName,
+          messageCount: effectiveIds.length,
+          iconForRole: _folderIcon,
+        );
+        if (dest != null && mounted) {
+          await _moveIdsToFolder(effectiveIds, dest);
+        }
+        break;
+      case MailContextAction.createRule:
+        if (resolvedSenderAddr.isNotEmpty) {
+          await _openCreateRuleForSender(resolvedSenderAddr);
+        }
+        break;
+      case MailContextAction.reportSpam:
+        await _reportSpamIds(effectiveIds);
+        break;
+      case MailContextAction.markNotSpam:
+        await _markNotSpamIds(effectiveIds, whitelistSender: false);
+        break;
+      case MailContextAction.markNotSpamAllowlist:
+        await _markNotSpamIds(effectiveIds, whitelistSender: true);
+        break;
+      case MailContextAction.deleteTarget:
+        await _confirmAndDeleteIds(
+          effectiveIds,
+          description: effectiveHeader,
+        );
+        break;
+      case MailContextAction.deleteAllFromSender:
+        final ids = sameSenderMessages.map((m) => m.id).toList();
+        await _confirmAndDeleteIds(
+          ids,
+          description: 'all messages from $resolvedSenderDisp',
+        );
+        break;
+    }
+  }
+
+  Future<void> _handleFolderContextMenu(
+    rust_api.FolderDto folder, {
+    required Offset globalPosition,
+    required MailMasterPalette palette,
+    required bool closeDrawer,
+  }) async {
+    final action = await showFolderContextMenu(
+      context: context,
+      globalPosition: globalPosition,
+      palette: palette,
+      folderDisplayName: folder.displayName,
+    );
+    if (action == null || !mounted || _activeAccount == null) return;
+    if (closeDrawer) Navigator.of(context).pop();
+
+    // Ensure target folder is active before running folder-level operations.
+    if (folder.imapName != _activeFolderImapName || _navIndex != 0) {
+      await _selectAccount(
+        _activeAccount!,
+        folder: folder.imapName,
+        autoSync: false,
+        switchToMail: true,
+      );
+      if (!mounted) return;
+    }
+
+    switch (action) {
+      case FolderContextAction.syncNow:
+        await _streamSyncActiveFolder();
+        break;
+      case FolderContextAction.selectAllInFolder:
+        final ids = _visibleMessages.map((m) => m.id).toList();
+        if (ids.isNotEmpty) {
+          setState(() {
+            _selectionMode = true;
+            _selectedIds
+              ..clear()
+              ..addAll(ids);
+          });
+        }
+        break;
+      case FolderContextAction.markAllRead:
+        final unreadIds = _messages.where((m) => !m.isRead).map((m) => m.id).toList();
+        if (unreadIds.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('No unread messages in ${folder.displayName}')),
+          );
+        } else {
+          await _setFlagsOnIds(unreadIds, isRead: true);
+        }
+        break;
+      case FolderContextAction.runRules:
+        await _runAllRulesOnActiveFolder();
+        break;
+    }
+  }
+
+  /// Inline tri-state checkbox selector shown when selection mode is active OR on desktop hover.
+  Widget _buildInlineSelector({
+    required bool visible,
+    required bool allSelected,
+    required bool someSelected,
+    required MailMasterPalette palette,
+    required VoidCallback onTap,
+    required String tooltip,
+    double iconSize = 19,
+  }) {
+    if (!visible) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: Tooltip(
+        message: tooltip,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(4),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(2),
+            child: Icon(
+              allSelected
+                  ? Icons.check_box_rounded
+                  : someSelected
+                      ? Icons.indeterminate_check_box_rounded
+                      : Icons.check_box_outline_blank_rounded,
+              size: iconSize,
+              color: (allSelected || someSelected) ? palette.accent : palette.textMuted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Compact `⋮` quick-menu trigger button so trackpad/touch users can open the exact same
+  /// context menu as right-click.
+  Widget _buildQuickMenuButton({
+    required bool visible,
+    required MailMasterPalette palette,
+    required void Function(Offset globalPosition) onOpenMenu,
+    double iconSize = 16,
+  }) {
+    if (!visible) return const SizedBox.shrink();
+    return Builder(
+      builder: (btnCtx) => InkWell(
+        borderRadius: BorderRadius.circular(4),
+        onTap: () {
+          final box = btnCtx.findRenderObject() as RenderBox?;
+          final pos = box != null
+              ? box.localToGlobal(Offset(box.size.width, box.size.height))
+              : Offset.zero;
+          onOpenMenu(pos);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+          child: Icon(
+            Icons.more_vert_rounded,
+            size: iconSize,
+            color: palette.textSecondary,
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildViewModeBar({
@@ -2224,8 +2734,29 @@ class _HomeShellState extends State<HomeShell> {
               '${senders.length} ${senders.length == 1 ? 'sender' : 'senders'}',
               style: TextStyle(fontSize: 11, fontFamily: 'monospace', color: palette.textMuted),
             ),
-          if (canExpandAny) ...[
+          if (visible.isNotEmpty) ...[
             const SizedBox(width: 4),
+            IconButton(
+              key: const Key('toggle_selection_mode_button'),
+              tooltip: _selectionMode ? 'Exit Selection Mode' : 'Select Messages / Senders',
+              padding: const EdgeInsets.all(4),
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              iconSize: 16,
+              color: _selectionMode ? palette.accent : palette.textSecondary,
+              icon: Icon(_selectionMode ? Icons.check_box_rounded : Icons.checklist_rounded),
+              onPressed: () {
+                setState(() {
+                  _selectionMode = !_selectionMode;
+                  if (!_selectionMode) {
+                    _selectedIds.clear();
+                    _lastSelectionAnchorId = null;
+                  }
+                });
+              },
+            ),
+          ],
+          if (canExpandAny) ...[
+            const SizedBox(width: 2),
             IconButton(
               key: const Key('toggle_expand_all_groups'),
               tooltip: anyExpanded ? 'Collapse All' : 'Expand All',
@@ -2276,6 +2807,7 @@ class _HomeShellState extends State<HomeShell> {
       separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, idx) => _buildMessageRowCard(
         visible[idx],
+        visibleMessages: visible,
         openDetailPage: openDetailPage,
         prefs: prefs,
         palette: palette,
@@ -2285,6 +2817,7 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildMessageRowCard(
     rust_api.MessageSummaryDto m, {
+    required List<rust_api.MessageSummaryDto> visibleMessages,
     required bool openDetailPage,
     required UiPreferences prefs,
     required MailMasterPalette palette,
@@ -2299,116 +2832,158 @@ class _HomeShellState extends State<HomeShell> {
     final senderLabel = m.fromDisplay.trim().isNotEmpty
         ? '${m.fromDisplay} <${m.fromAddress}>'
         : m.fromAddress;
+    final senderInfo = extractEffectiveSender(m);
 
-    return InkWell(
-      onLongPress: () => _toggleSelectionForIds([m.id]),
-      onTap: () => _openMessage(m, openDetailPage: openDetailPage),
-      child: Container(
-        color: selected ? palette.accent.withValues(alpha: 0.14) : Colors.transparent,
-        padding: EdgeInsets.symmetric(
-          horizontal: compactNested
-              ? (prefs.density.horizontalPadding - 2).clamp(8.0, 20.0)
-              : prefs.density.horizontalPadding,
-          vertical: compactNested
-              ? (prefs.density.verticalPadding * 0.8).clamp(5.0, 14.0)
-              : prefs.density.verticalPadding,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+    void openMenu(Offset pos) {
+      _handleMailContextMenu(
+        globalPosition: pos,
+        palette: palette,
+        targetMessages: [m],
+        visibleMessages: visibleMessages,
+        headerTitle: 'Message from ${senderInfo.display}',
+        targetNoun: 'message',
+        senderDisplay: senderInfo.display,
+        senderAddress: senderInfo.address,
+      );
+    }
+
+    return HoverSelectableSurface(
+      onSecondaryTap: openMenu,
+      builder: (context, hovered) {
+        final showSelector = _selectionMode || hovered || isChecked;
+        return InkWell(
+          onLongPress: () => _toggleSelectionForIds([m.id], anchorId: m.id),
+          onTap: () {
+            if (_isShiftPressed()) {
+              _selectRangeTo(m.id, visibleMessages);
+              return;
+            }
+            if (_isCtrlOrMetaPressed()) {
+              _toggleSelectionForIds([m.id], anchorId: m.id);
+              return;
+            }
+            _lastSelectionAnchorId = m.id;
+            _openMessage(m, openDetailPage: openDetailPage);
+          },
+          child: Container(
+            color: selected
+                ? palette.accent.withValues(alpha: 0.14)
+                : hovered
+                    ? palette.surfaceElevated.withValues(alpha: 0.4)
+                    : Colors.transparent,
+            padding: EdgeInsets.symmetric(
+              horizontal: compactNested
+                  ? (prefs.density.horizontalPadding - 2).clamp(8.0, 20.0)
+                  : prefs.density.horizontalPadding,
+              vertical: compactNested
+                  ? (prefs.density.verticalPadding * 0.8).clamp(5.0, 14.0)
+                  : prefs.density.verticalPadding,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (_selectionMode) ...[
-                  Icon(
-                    isChecked ? Icons.check_box : Icons.check_box_outline_blank,
-                    size: 19,
-                    color: isChecked ? palette.accent : palette.textMuted,
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Container(
-                  padding: EdgeInsets.all(compactNested ? 3 : 4),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.18),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    MailMasterTheme.threatIcon(m.threatLevel),
-                    color: color,
-                    size: compactNested ? 12 : 14,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    senderLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: compactNested ? 11.2 : 12,
-                      color: palette.accent,
+                Row(
+                  children: [
+                    _buildInlineSelector(
+                      visible: showSelector,
+                      allSelected: isChecked,
+                      someSelected: false,
+                      palette: palette,
+                      tooltip: isChecked ? 'Deselect message' : 'Select message',
+                      iconSize: compactNested ? 17 : 19,
+                      onTap: () => _toggleSelectionForIds([m.id], anchorId: m.id),
                     ),
-                  ),
+                    Container(
+                      padding: EdgeInsets.all(compactNested ? 3 : 4),
+                      decoration: BoxDecoration(
+                        color: color.withValues(alpha: 0.18),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        MailMasterTheme.threatIcon(m.threatLevel),
+                        color: color,
+                        size: compactNested ? 12 : 14,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        senderLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: compactNested ? 11.2 : 12,
+                          color: palette.accent,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      dateStr,
+                      style: TextStyle(fontSize: compactNested ? 10.8 : 11.5, color: palette.textMuted),
+                    ),
+                    const SizedBox(width: 4),
+                    InkWell(
+                      onTap: () => _setFlagsOnIds([m.id], isStarred: !m.isStarred),
+                      child: Icon(
+                        m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
+                        size: compactNested ? 16 : 18,
+                        color: m.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                      ),
+                    ),
+                    _buildQuickMenuButton(
+                      visible: hovered || selected,
+                      palette: palette,
+                      onOpenMenu: openMenu,
+                      iconSize: compactNested ? 15 : 16,
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 6),
+                SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
                 Text(
-                  dateStr,
-                  style: TextStyle(fontSize: compactNested ? 10.8 : 11.5, color: palette.textMuted),
-                ),
-                const SizedBox(width: 4),
-                InkWell(
-                  onTap: () => _setFlagsOnIds([m.id], isStarred: !m.isStarred),
-                  child: Icon(
-                    m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
-                    size: compactNested ? 16 : 18,
-                    color: m.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                  m.subject.isEmpty ? '(No Subject)' : m.subject,
+                  maxLines: compactNested ? 1 : prefs.listSubjectMaxLines,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compactNested ? (prefs.listSubjectSize - 1.5).clamp(12.0, 22.0) : prefs.listSubjectSize,
+                    height: 1.22,
+                    letterSpacing: -0.15,
+                    fontWeight: m.isRead ? FontWeight.w500 : FontWeight.w700,
+                    color: m.isRead ? palette.textPrimary.withValues(alpha: 0.85) : palette.textPrimary,
                   ),
                 ),
+                if (prefs.listSnippetLines > 0 && m.snippet.trim().isNotEmpty) ...[
+                  SizedBox(height: prefs.density.itemSpacing * 0.65),
+                  Text(
+                    m.snippet,
+                    maxLines: compactNested ? 1 : prefs.listSnippetLines,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: compactNested ? 11.8 : 12.5, color: palette.textSecondary),
+                  ),
+                ],
+                if (prefs.showListBadges) ...[
+                  SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      _miniTag(m.threatLevel.toUpperCase(), color),
+                      if (!m.isRead) _miniTag('UNREAD', palette.accent),
+                      if (m.hasAttachments) _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                      if (m.rspamdScore != null)
+                        _miniTag(
+                          'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
+                          palette.textSecondary,
+                        ),
+                    ],
+                  ),
+                ],
               ],
             ),
-            SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
-            Text(
-              m.subject.isEmpty ? '(No Subject)' : m.subject,
-              maxLines: compactNested ? 1 : prefs.listSubjectMaxLines,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: compactNested ? (prefs.listSubjectSize - 1.5).clamp(12.0, 22.0) : prefs.listSubjectSize,
-                height: 1.22,
-                letterSpacing: -0.15,
-                fontWeight: m.isRead ? FontWeight.w500 : FontWeight.w700,
-                color: m.isRead ? palette.textPrimary.withValues(alpha: 0.85) : palette.textPrimary,
-              ),
-            ),
-            if (prefs.listSnippetLines > 0 && m.snippet.trim().isNotEmpty) ...[
-              SizedBox(height: prefs.density.itemSpacing * 0.65),
-              Text(
-                m.snippet,
-                maxLines: compactNested ? 1 : prefs.listSnippetLines,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: compactNested ? 11.8 : 12.5, color: palette.textSecondary),
-              ),
-            ],
-            if (prefs.showListBadges) ...[
-              SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: [
-                  _miniTag(m.threatLevel.toUpperCase(), color),
-                  if (!m.isRead) _miniTag('UNREAD', palette.accent),
-                  if (m.hasAttachments) _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
-                  if (m.rspamdScore != null)
-                    _miniTag(
-                      'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
-                      palette.textSecondary,
-                    ),
-                ],
-              ),
-            ],
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -2427,6 +3002,7 @@ class _HomeShellState extends State<HomeShell> {
         if (!thread.isMultiMessage) {
           return _buildMessageRowCard(
             thread.latest,
+            visibleMessages: visible,
             openDetailPage: openDetailPage,
             prefs: prefs,
             palette: palette,
@@ -2435,12 +3011,13 @@ class _HomeShellState extends State<HomeShell> {
 
         final isExpanded = _expandedThreadKeys.contains(thread.threadKey);
         final threadIds = thread.messages.map((m) => m.id).toList();
-        final allSelected = _selectionMode && threadIds.every(_selectedIds.contains);
-        final someSelected = _selectionMode && threadIds.any(_selectedIds.contains);
+        final allSelected = threadIds.every(_selectedIds.contains);
+        final someSelected = threadIds.any(_selectedIds.contains);
         final containsActive = !openDetailPage &&
             !_selectionMode &&
             thread.messages.any((m) => m.id == _selectedMessageId);
         final latest = thread.latest;
+        final latestSender = extractEffectiveSender(latest);
         final color = MailMasterTheme.threatColor(thread.highestThreatLevel);
         final dt = DateTime.fromMillisecondsSinceEpoch(latest.dateUnix.toInt() * 1000);
         final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
@@ -2458,161 +3035,183 @@ class _HomeShellState extends State<HomeShell> {
           });
         }
 
+        void openMenu(Offset pos) {
+          _handleMailContextMenu(
+            globalPosition: pos,
+            palette: palette,
+            targetMessages: thread.messages,
+            visibleMessages: visible,
+            headerTitle: 'Thread: ${thread.displaySubject} (${thread.messageCount})',
+            targetNoun: 'thread',
+            senderDisplay: latestSender.display,
+            senderAddress: latestSender.address,
+          );
+        }
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            InkWell(
-              key: Key('thread_row_${thread.threadKey}'),
-              onLongPress: () => _toggleSelectionForIds(threadIds),
-              onTap: () {
-                if (_selectionMode) {
-                  _toggleSelectionForIds(threadIds);
-                  return;
-                }
-                toggleExpand();
-                if (!openDetailPage) {
-                  setState(() => _selectedMessageId = latest.id);
-                }
-              },
-              child: Container(
-                color: (allSelected || (containsActive && !isExpanded))
-                    ? palette.accent.withValues(alpha: 0.14)
-                    : isExpanded
-                        ? palette.surfaceElevated.withValues(alpha: 0.45)
-                        : Colors.transparent,
-                padding: EdgeInsets.symmetric(
-                  horizontal: prefs.density.horizontalPadding,
-                  vertical: prefs.density.verticalPadding,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+            HoverSelectableSurface(
+              onSecondaryTap: openMenu,
+              builder: (context, hovered) {
+                final showSelector = _selectionMode || hovered || someSelected;
+                return InkWell(
+                  key: Key('thread_row_${thread.threadKey}'),
+                  onLongPress: () => _toggleSelectionForIds(threadIds, anchorId: latest.id),
+                  onTap: () {
+                    if (_selectionMode || _isCtrlOrMetaPressed()) {
+                      _toggleSelectionForIds(threadIds, anchorId: latest.id);
+                      return;
+                    }
+                    toggleExpand();
+                    if (!openDetailPage) {
+                      setState(() => _selectedMessageId = latest.id);
+                    }
+                  },
+                  child: Container(
+                    color: (allSelected || (containsActive && !isExpanded))
+                        ? palette.accent.withValues(alpha: 0.14)
+                        : (isExpanded || hovered)
+                            ? palette.surfaceElevated.withValues(alpha: 0.45)
+                            : Colors.transparent,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: prefs.density.horizontalPadding,
+                      vertical: prefs.density.verticalPadding,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (_selectionMode) ...[
-                          Icon(
-                            allSelected
-                                ? Icons.check_box
-                                : someSelected
-                                    ? Icons.indeterminate_check_box
-                                    : Icons.check_box_outline_blank,
-                            size: 20,
-                            color: (allSelected || someSelected) ? palette.accent : palette.textMuted,
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: BoxDecoration(
-                            color: color.withValues(alpha: 0.18),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            MailMasterTheme.threatIcon(thread.highestThreatLevel),
-                            color: color,
-                            size: 14,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            participantsText,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: palette.accent,
+                        Row(
+                          children: [
+                            _buildInlineSelector(
+                              visible: showSelector,
+                              allSelected: allSelected,
+                              someSelected: someSelected,
+                              palette: palette,
+                              tooltip: allSelected
+                                  ? 'Deselect thread (${thread.messageCount})'
+                                  : 'Select entire thread (${thread.messageCount})',
+                              onTap: () => _toggleSelectionForIds(threadIds, anchorId: latest.id),
                             ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(10),
-                          onTap: toggleExpand,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: palette.accent.withValues(alpha: isExpanded ? 0.24 : 0.14),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: palette.accent.withValues(alpha: 0.4)),
+                            Container(
+                              padding: const EdgeInsets.all(4),
+                              decoration: BoxDecoration(
+                                color: color.withValues(alpha: 0.18),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                MailMasterTheme.threatIcon(thread.highestThreatLevel),
+                                color: color,
+                                size: 14,
+                              ),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.forum_outlined, size: 11.5, color: palette.accent),
-                                const SizedBox(width: 3),
-                                Text(
-                                  '${thread.messageCount}',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: palette.accent,
-                                  ),
-                                ),
-                                Icon(
-                                  isExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                                  size: 14,
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                participantsText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
                                   color: palette.accent,
                                 ),
-                              ],
+                              ),
                             ),
+                            const SizedBox(width: 6),
+                            InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: toggleExpand,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: palette.accent.withValues(alpha: isExpanded ? 0.24 : 0.14),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: palette.accent.withValues(alpha: 0.4)),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.forum_outlined, size: 11.5, color: palette.accent),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      '${thread.messageCount}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: palette.accent,
+                                      ),
+                                    ),
+                                    Icon(
+                                      isExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                                      size: 14,
+                                      color: palette.accent,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              dateStr,
+                              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                            ),
+                            _buildQuickMenuButton(
+                              visible: hovered || isExpanded || someSelected,
+                              palette: palette,
+                              onOpenMenu: openMenu,
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: prefs.density.itemSpacing),
+                        Text(
+                          thread.displaySubject,
+                          maxLines: prefs.listSubjectMaxLines,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: prefs.listSubjectSize,
+                            height: 1.22,
+                            letterSpacing: -0.15,
+                            fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
+                            color: thread.unreadCount > 0
+                                ? palette.textPrimary
+                                : palette.textPrimary.withValues(alpha: 0.85),
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Text(
-                          dateStr,
-                          style: TextStyle(fontSize: 11.5, color: palette.textMuted),
-                        ),
+                        if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                          SizedBox(height: prefs.density.itemSpacing * 0.75),
+                          Text(
+                            latest.snippet,
+                            maxLines: prefs.listSnippetLines,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                          ),
+                        ],
+                        if (prefs.showListBadges) ...[
+                          SizedBox(height: prefs.density.itemSpacing),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              _miniTag(thread.highestThreatLevel.toUpperCase(), color),
+                              if (thread.unreadCount > 0)
+                                _miniTag('${thread.unreadCount} UNREAD', palette.accent),
+                              if (thread.hasAttachments)
+                                _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                              if (latest.rspamdScore != null)
+                                _miniTag(
+                                  'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
+                                  palette.textSecondary,
+                                ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
-                    SizedBox(height: prefs.density.itemSpacing),
-                    Text(
-                      thread.displaySubject,
-                      maxLines: prefs.listSubjectMaxLines,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: prefs.listSubjectSize,
-                        height: 1.22,
-                        letterSpacing: -0.15,
-                        fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
-                        color: thread.unreadCount > 0
-                            ? palette.textPrimary
-                            : palette.textPrimary.withValues(alpha: 0.85),
-                      ),
-                    ),
-                    if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
-                      SizedBox(height: prefs.density.itemSpacing * 0.75),
-                      Text(
-                        latest.snippet,
-                        maxLines: prefs.listSnippetLines,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
-                      ),
-                    ],
-                    if (prefs.showListBadges) ...[
-                      SizedBox(height: prefs.density.itemSpacing),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          _miniTag(thread.highestThreatLevel.toUpperCase(), color),
-                          if (thread.unreadCount > 0)
-                            _miniTag('${thread.unreadCount} UNREAD', palette.accent),
-                          if (thread.hasAttachments)
-                            _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
-                          if (latest.rspamdScore != null)
-                            _miniTag(
-                              'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
-                              palette.textSecondary,
-                            ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
             if (isExpanded)
               Container(
@@ -2630,6 +3229,7 @@ class _HomeShellState extends State<HomeShell> {
                       if (i > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.6)),
                       _buildMessageRowCard(
                         thread.messages[i],
+                        visibleMessages: visible,
                         openDetailPage: openDetailPage,
                         prefs: prefs,
                         palette: palette,
@@ -2659,9 +3259,10 @@ class _HomeShellState extends State<HomeShell> {
         final group = senderGroups[idx];
         final latest = group.latestMessage;
         final isSenderExpanded = _expandedSenderKeys.contains(group.senderKey);
-        final allGroupIds = group.threads.expand((t) => t.messages.map((m) => m.id)).toList();
-        final allSelected = _selectionMode && allGroupIds.every(_selectedIds.contains);
-        final someSelected = _selectionMode && allGroupIds.any(_selectedIds.contains);
+        final allGroupMessages = group.threads.expand((t) => t.messages).toList();
+        final allGroupIds = allGroupMessages.map((m) => m.id).toList();
+        final allSelected = allGroupIds.every(_selectedIds.contains);
+        final someSelected = allGroupIds.any(_selectedIds.contains);
         final latestSelected = (!_selectionMode && !openDetailPage && latest.id == _selectedMessageId) ||
             (_selectionMode && allSelected);
         final color = MailMasterTheme.threatColor(group.highestThreatLevel);
@@ -2691,191 +3292,215 @@ class _HomeShellState extends State<HomeShell> {
             ? '${group.threadCount} threads · ${group.totalMessages}'
             : '${group.totalMessages} msgs';
 
+        void openSenderMenu(Offset pos) {
+          _handleMailContextMenu(
+            globalPosition: pos,
+            palette: palette,
+            targetMessages: allGroupMessages,
+            visibleMessages: visible,
+            headerTitle: group.totalMessages > 1
+                ? '${group.senderDisplay} · ${group.totalMessages} messages (${group.threadCount} ${group.threadCount == 1 ? 'thread' : 'threads'})'
+                : 'Message from ${group.senderDisplay}',
+            targetNoun: group.totalMessages > 1 ? 'all from ${group.senderDisplay}' : 'message',
+            senderDisplay: group.senderDisplay,
+            senderAddress: group.senderAddress,
+          );
+        }
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // Top of Sender Group: Sender Identity Header + Latest Email from this Sender (in any thread)
-            InkWell(
-              key: Key('sender_group_${group.senderKey}'),
-              onLongPress: () => _toggleSelectionForIds(allGroupIds),
-              onTap: () {
-                if (_selectionMode) {
-                  _toggleSelectionForIds(allGroupIds);
-                  return;
-                }
-                _openMessage(latest, openDetailPage: openDetailPage);
-              },
-              child: Container(
-                color: latestSelected
-                    ? palette.accent.withValues(alpha: 0.14)
-                    : isSenderExpanded
-                        ? palette.surfaceElevated.withValues(alpha: 0.45)
-                        : Colors.transparent,
-                padding: EdgeInsets.symmetric(
-                  horizontal: prefs.density.horizontalPadding,
-                  vertical: prefs.density.verticalPadding,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Sender Header Strip
-                    Row(
+            HoverSelectableSurface(
+              onSecondaryTap: openSenderMenu,
+              builder: (context, hovered) {
+                final showSelector = _selectionMode || hovered || someSelected;
+                return InkWell(
+                  key: Key('sender_group_${group.senderKey}'),
+                  onLongPress: () => _toggleSelectionForIds(allGroupIds, anchorId: latest.id),
+                  onTap: () {
+                    if (_selectionMode || _isCtrlOrMetaPressed()) {
+                      _toggleSelectionForIds(allGroupIds, anchorId: latest.id);
+                      return;
+                    }
+                    _openMessage(latest, openDetailPage: openDetailPage);
+                  },
+                  child: Container(
+                    color: latestSelected
+                        ? palette.accent.withValues(alpha: 0.14)
+                        : (isSenderExpanded || hovered)
+                            ? palette.surfaceElevated.withValues(alpha: 0.45)
+                            : Colors.transparent,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: prefs.density.horizontalPadding,
+                      vertical: prefs.density.verticalPadding,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (_selectionMode) ...[
-                          Icon(
-                            allSelected
-                                ? Icons.check_box
-                                : someSelected
-                                    ? Icons.indeterminate_check_box
-                                    : Icons.check_box_outline_blank,
-                            size: 20,
-                            color: (allSelected || someSelected) ? palette.accent : palette.textMuted,
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: BoxDecoration(
-                            color: color.withValues(alpha: 0.18),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            MailMasterTheme.threatIcon(group.highestThreatLevel),
-                            color: color,
-                            size: 14,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                group.senderDisplay,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: palette.accent,
-                                ),
-                              ),
-                              if (showSubAddress)
-                                Text(
-                                  group.senderAddress,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 10.5,
-                                    color: palette.textMuted,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        if (group.isExpandable)
-                          InkWell(
-                            key: Key('sender_expand_${group.senderKey}'),
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: toggleSenderExpand,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                        // Sender Header Strip
+                        Row(
+                          children: [
+                            _buildInlineSelector(
+                              visible: showSelector,
+                              allSelected: allSelected,
+                              someSelected: someSelected,
+                              palette: palette,
+                              tooltip: allSelected
+                                  ? 'Deselect all ${group.totalMessages} from ${group.senderDisplay}'
+                                  : 'Select all ${group.totalMessages} from ${group.senderDisplay}',
+                              onTap: () => _toggleSelectionForIds(allGroupIds, anchorId: latest.id),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.all(4),
                               decoration: BoxDecoration(
-                                color: palette.accent.withValues(alpha: isSenderExpanded ? 0.24 : 0.13),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: palette.accent.withValues(alpha: 0.42)),
+                                color: color.withValues(alpha: 0.18),
+                                shape: BoxShape.circle,
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
+                              child: Icon(
+                                MailMasterTheme.threatIcon(group.highestThreatLevel),
+                                color: color,
+                                size: 14,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    countLabel,
+                                    group.senderDisplay,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 10.8,
+                                      fontSize: 13,
                                       fontWeight: FontWeight.w700,
                                       color: palette.accent,
                                     ),
                                   ),
-                                  const SizedBox(width: 2),
-                                  Icon(
-                                    isSenderExpanded
-                                        ? Icons.expand_less_rounded
-                                        : Icons.expand_more_rounded,
-                                    size: 15,
-                                    color: palette.accent,
-                                  ),
+                                  if (showSubAddress)
+                                    Text(
+                                      group.senderAddress,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 10.5,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
                                 ],
                               ),
                             ),
-                          ),
-                        const SizedBox(width: 6),
+                            const SizedBox(width: 6),
+                            if (group.isExpandable)
+                              InkWell(
+                                key: Key('sender_expand_${group.senderKey}'),
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: toggleSenderExpand,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                  decoration: BoxDecoration(
+                                    color: palette.accent.withValues(alpha: isSenderExpanded ? 0.24 : 0.13),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: palette.accent.withValues(alpha: 0.42)),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        countLabel,
+                                        style: TextStyle(
+                                          fontSize: 10.8,
+                                          fontWeight: FontWeight.w700,
+                                          color: palette.accent,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      Icon(
+                                        isSenderExpanded
+                                            ? Icons.expand_less_rounded
+                                            : Icons.expand_more_rounded,
+                                        size: 15,
+                                        color: palette.accent,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(width: 6),
+                            Text(
+                              dateStr,
+                              style: TextStyle(fontSize: 11.2, color: palette.textMuted),
+                            ),
+                            const SizedBox(width: 4),
+                            InkWell(
+                              onTap: () => _setFlagsOnIds([latest.id], isStarred: !latest.isStarred),
+                              child: Icon(
+                                latest.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
+                                size: 17,
+                                color: latest.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                              ),
+                            ),
+                            _buildQuickMenuButton(
+                              visible: hovered || isSenderExpanded || someSelected,
+                              palette: palette,
+                              onOpenMenu: openSenderMenu,
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: prefs.density.itemSpacing),
+                        // Latest Email from this Sender (across any thread) right on top!
                         Text(
-                          dateStr,
-                          style: TextStyle(fontSize: 11.2, color: palette.textMuted),
-                        ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          onTap: () => _setFlagsOnIds([latest.id], isStarred: !latest.isStarred),
-                          child: Icon(
-                            latest.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
-                            size: 17,
-                            color: latest.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                          latest.subject.isEmpty ? '(No Subject)' : latest.subject,
+                          maxLines: prefs.listSubjectMaxLines,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: prefs.listSubjectSize,
+                            height: 1.22,
+                            letterSpacing: -0.15,
+                            fontWeight: latest.isRead ? FontWeight.w500 : FontWeight.w700,
+                            color: latest.isRead
+                                ? palette.textPrimary.withValues(alpha: 0.85)
+                                : palette.textPrimary,
                           ),
                         ),
+                        if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                          SizedBox(height: prefs.density.itemSpacing * 0.7),
+                          Text(
+                            latest.snippet,
+                            maxLines: prefs.listSnippetLines,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                          ),
+                        ],
+                        if (prefs.showListBadges) ...[
+                          SizedBox(height: prefs.density.itemSpacing),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              _miniTag(latest.threatLevel.toUpperCase(), latestColor),
+                              if (group.unreadCount > 0)
+                                _miniTag(
+                                  group.unreadCount == 1 ? 'UNREAD' : '${group.unreadCount} UNREAD',
+                                  palette.accent,
+                                ),
+                              if (group.hasAttachments)
+                                _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                              if (latest.rspamdScore != null)
+                                _miniTag(
+                                  'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
+                                  palette.textSecondary,
+                                ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
-                    SizedBox(height: prefs.density.itemSpacing),
-                    // Latest Email from this Sender (across any thread) right on top!
-                    Text(
-                      latest.subject.isEmpty ? '(No Subject)' : latest.subject,
-                      maxLines: prefs.listSubjectMaxLines,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: prefs.listSubjectSize,
-                        height: 1.22,
-                        letterSpacing: -0.15,
-                        fontWeight: latest.isRead ? FontWeight.w500 : FontWeight.w700,
-                        color: latest.isRead
-                            ? palette.textPrimary.withValues(alpha: 0.85)
-                            : palette.textPrimary,
-                      ),
-                    ),
-                    if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
-                      SizedBox(height: prefs.density.itemSpacing * 0.7),
-                      Text(
-                        latest.snippet,
-                        maxLines: prefs.listSnippetLines,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
-                      ),
-                    ],
-                    if (prefs.showListBadges) ...[
-                      SizedBox(height: prefs.density.itemSpacing),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          _miniTag(latest.threatLevel.toUpperCase(), latestColor),
-                          if (group.unreadCount > 0)
-                            _miniTag(
-                              group.unreadCount == 1 ? 'UNREAD' : '${group.unreadCount} UNREAD',
-                              palette.accent,
-                            ),
-                          if (group.hasAttachments)
-                            _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
-                          if (latest.rspamdScore != null)
-                            _miniTag(
-                              'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
-                              palette.textSecondary,
-                            ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
 
             // Nested Below: Each of this sender's threads, ordered most-recent first!
@@ -2896,7 +3521,10 @@ class _HomeShellState extends State<HomeShell> {
                       if (tIdx > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.6)),
                       _buildNestedSenderThread(
                         senderKey: group.senderKey,
+                        senderDisplay: group.senderDisplay,
+                        senderAddress: group.senderAddress,
                         thread: group.threads[tIdx],
+                        visibleMessages: visible,
                         openDetailPage: openDetailPage,
                         prefs: prefs,
                         palette: palette,
@@ -2913,7 +3541,10 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildNestedSenderThread({
     required String senderKey,
+    required String senderDisplay,
+    required String senderAddress,
     required MessageThreadGroup thread,
+    required List<rust_api.MessageSummaryDto> visibleMessages,
     required bool openDetailPage,
     required UiPreferences prefs,
     required MailMasterPalette palette,
@@ -2922,7 +3553,8 @@ class _HomeShellState extends State<HomeShell> {
     final isThreadExpanded = _expandedThreadKeys.contains(compositeKey);
     final latest = thread.latest;
     final threadIds = thread.messages.map((m) => m.id).toList();
-    final allSelected = _selectionMode && threadIds.every(_selectedIds.contains);
+    final allSelected = threadIds.every(_selectedIds.contains);
+    final someSelected = threadIds.any(_selectedIds.contains);
     final isActive = !openDetailPage &&
         !_selectionMode &&
         (!thread.isMultiMessage
@@ -2942,124 +3574,164 @@ class _HomeShellState extends State<HomeShell> {
       });
     }
 
+    void openThreadMenu(Offset pos) {
+      _handleMailContextMenu(
+        globalPosition: pos,
+        palette: palette,
+        targetMessages: thread.messages,
+        visibleMessages: visibleMessages,
+        headerTitle: thread.isMultiMessage
+            ? 'Thread: ${thread.displaySubject} (${thread.messageCount})'
+            : 'Message: ${thread.displaySubject}',
+        targetNoun: thread.isMultiMessage ? 'thread' : 'message',
+        senderDisplay: senderDisplay,
+        senderAddress: senderAddress,
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        InkWell(
-          key: Key('sender_thread_$compositeKey'),
-          onLongPress: () => _toggleSelectionForIds(threadIds),
-          onTap: () {
-            if (_selectionMode) {
-              _toggleSelectionForIds(threadIds);
-              return;
-            }
-            if (!thread.isMultiMessage) {
-              _openMessage(latest, openDetailPage: openDetailPage);
-            } else {
-              toggleThread();
-              if (!openDetailPage) {
-                setState(() => _selectedMessageId = latest.id);
-              }
-            }
-          },
-          child: Container(
-            color: (allSelected || isActive)
-                ? palette.accent.withValues(alpha: 0.14)
-                : Colors.transparent,
-            padding: EdgeInsets.symmetric(
-              horizontal: (prefs.density.horizontalPadding - 2).clamp(8.0, 18.0),
-              vertical: (prefs.density.verticalPadding * 0.8).clamp(6.0, 13.0),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+        HoverSelectableSurface(
+          onSecondaryTap: openThreadMenu,
+          builder: (context, hovered) {
+            final showSelector = _selectionMode || hovered || someSelected;
+            return InkWell(
+              key: Key('sender_thread_$compositeKey'),
+              onLongPress: () => _toggleSelectionForIds(threadIds, anchorId: latest.id),
+              onTap: () {
+                if (_selectionMode || _isCtrlOrMetaPressed()) {
+                  _toggleSelectionForIds(threadIds, anchorId: latest.id);
+                  return;
+                }
+                if (!thread.isMultiMessage) {
+                  _openMessage(latest, openDetailPage: openDetailPage);
+                } else {
+                  toggleThread();
+                  if (!openDetailPage) {
+                    setState(() => _selectedMessageId = latest.id);
+                  }
+                }
+              },
+              child: Container(
+                color: (allSelected || isActive)
+                    ? palette.accent.withValues(alpha: 0.14)
+                    : hovered
+                        ? palette.surfaceElevated.withValues(alpha: 0.4)
+                        : Colors.transparent,
+                padding: EdgeInsets.symmetric(
+                  horizontal: (prefs.density.horizontalPadding - 2).clamp(8.0, 18.0),
+                  vertical: (prefs.density.verticalPadding * 0.8).clamp(6.0, 13.0),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
-                      thread.isMultiMessage
-                          ? Icons.forum_outlined
-                          : Icons.subdirectory_arrow_right_rounded,
-                      size: 14,
-                      color: thread.unreadCount > 0 ? palette.accent : palette.textMuted,
-                    ),
-                    const SizedBox(width: 6),
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-                    ),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        thread.displaySubject,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: (prefs.listSubjectSize - 1.5).clamp(12.0, 20.0),
-                          fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
-                          color: thread.unreadCount > 0
-                              ? palette.textPrimary
-                              : palette.textPrimary.withValues(alpha: 0.88),
+                    Row(
+                      children: [
+                        _buildInlineSelector(
+                          visible: showSelector,
+                          allSelected: allSelected,
+                          someSelected: someSelected,
+                          palette: palette,
+                          tooltip: allSelected
+                              ? 'Deselect thread'
+                              : 'Select thread (${thread.messageCount})',
+                          iconSize: 17,
+                          onTap: () => _toggleSelectionForIds(threadIds, anchorId: latest.id),
                         ),
-                      ),
-                    ),
-                    if (thread.isMultiMessage) ...[
-                      const SizedBox(width: 6),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: toggleThread,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            color: palette.surfaceElevated,
+                        Icon(
+                          thread.isMultiMessage
+                              ? Icons.forum_outlined
+                              : Icons.subdirectory_arrow_right_rounded,
+                          size: 14,
+                          color: thread.unreadCount > 0 ? palette.accent : palette.textMuted,
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            thread.displaySubject,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: (prefs.listSubjectSize - 1.5).clamp(12.0, 20.0),
+                              fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
+                              color: thread.unreadCount > 0
+                                  ? palette.textPrimary
+                                  : palette.textPrimary.withValues(alpha: 0.88),
+                            ),
+                          ),
+                        ),
+                        if (thread.isMultiMessage) ...[
+                          const SizedBox(width: 6),
+                          InkWell(
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: palette.border),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '${thread.messageCount}',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: palette.textPrimary,
-                                ),
+                            onTap: toggleThread,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                              decoration: BoxDecoration(
+                                color: palette.surfaceElevated,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: palette.border),
                               ),
-                              Icon(
-                                isThreadExpanded
-                                    ? Icons.expand_less_rounded
-                                    : Icons.expand_more_rounded,
-                                size: 13,
-                                color: palette.textSecondary,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '${thread.messageCount}',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.textPrimary,
+                                    ),
+                                  ),
+                                  Icon(
+                                    isThreadExpanded
+                                        ? Icons.expand_less_rounded
+                                        : Icons.expand_more_rounded,
+                                    size: 13,
+                                    color: palette.textSecondary,
+                                  ),
+                                ],
                               ),
-                            ],
+                            ),
                           ),
+                        ],
+                        const SizedBox(width: 6),
+                        Text(
+                          dateStr,
+                          style: TextStyle(fontSize: 10.8, color: palette.textMuted),
+                        ),
+                        _buildQuickMenuButton(
+                          visible: hovered || isThreadExpanded || someSelected,
+                          palette: palette,
+                          onOpenMenu: openThreadMenu,
+                          iconSize: 15,
+                        ),
+                      ],
+                    ),
+                    if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 27),
+                        child: Text(
+                          latest.snippet,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.8, color: palette.textSecondary),
                         ),
                       ),
                     ],
-                    const SizedBox(width: 6),
-                    Text(
-                      dateStr,
-                      style: TextStyle(fontSize: 10.8, color: palette.textMuted),
-                    ),
                   ],
                 ),
-                if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
-                  const SizedBox(height: 3),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 27),
-                    child: Text(
-                      latest.snippet,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11.8, color: palette.textSecondary),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         ),
         if (thread.isMultiMessage && isThreadExpanded)
           Container(
@@ -3077,6 +3749,7 @@ class _HomeShellState extends State<HomeShell> {
                   if (mIdx > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.5)),
                   _buildMessageRowCard(
                     thread.messages[mIdx],
+                    visibleMessages: visibleMessages,
                     openDetailPage: openDetailPage,
                     prefs: prefs,
                     palette: palette,

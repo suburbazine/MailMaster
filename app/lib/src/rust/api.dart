@@ -173,6 +173,46 @@ Future<AccountDto> saveAccount({
 Future<List<AccountDto>> listAccounts() =>
     MailMasterBridge.instance.api.crateApiListAccounts();
 
+/// Update an existing account's display name, email, IMAP/SMTP settings, or optional new password/API key.
+/// Preserves existing sealed passwords, Mailcow API keys, and OAuth2 tokens when omitted.
+Future<AccountDto> updateAccount({
+  required String accountId,
+  required String displayName,
+  required String email,
+  required String imapHost,
+  required int imapPort,
+  required String imapTlsMode,
+  required String smtpHost,
+  required int smtpPort,
+  required String smtpTlsMode,
+  required String username,
+  String? newPassword,
+  String? mailcowBaseUrl,
+  String? newMailcowApiKey,
+  String? pinnedSpkiSha256,
+}) => MailMasterBridge.instance.api.crateApiUpdateAccount(
+  accountId: accountId,
+  displayName: displayName,
+  email: email,
+  imapHost: imapHost,
+  imapPort: imapPort,
+  imapTlsMode: imapTlsMode,
+  smtpHost: smtpHost,
+  smtpPort: smtpPort,
+  smtpTlsMode: smtpTlsMode,
+  username: username,
+  newPassword: newPassword,
+  mailcowBaseUrl: mailcowBaseUrl,
+  newMailcowApiKey: newMailcowApiKey,
+  pinnedSpkiSha256: pinnedSpkiSha256,
+);
+
+/// Permanently remove an account and its local encrypted cache from MailMaster
+/// (cascades folders, messages, FTS indexes, rules, PIM data, and shreds encrypted blobs).
+/// Does NOT delete messages on the remote mail server.
+Future<bool> deleteAccount({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiDeleteAccount(accountId: accountId);
+
 Future<List<FolderDto>> listAccountFolders({required String accountId}) =>
     MailMasterBridge.instance.api.crateApiListAccountFolders(
       accountId: accountId,

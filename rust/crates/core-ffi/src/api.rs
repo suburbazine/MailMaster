@@ -21,9 +21,9 @@ use core_protocols::updater;
 use core_security::analyze_message;
 use core_security::attachments::{cdr_transcode_image, export_with_motw, inspect_attachment};
 use core_storage::{
-    split_name_and_email, AccountRecord, AccountSecretsInput, AccountThreatRow, AddressBookRow,
-    CalendarEventRow, CalendarRow, ContactRow, ContactSuggestionRow, EncryptedStore, FolderRow,
-    MailRuleRow, MessageSummaryRow,
+    split_name_and_email, AccountRecord, AccountSecretsInput, AccountThreatRow, AccountUpdateInput,
+    AddressBookRow, CalendarEventRow, CalendarRow, ContactRow, ContactSuggestionRow,
+    EncryptedStore, FolderRow, MailRuleRow, MessageSummaryRow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -839,6 +839,127 @@ pub fn list_accounts() -> Result<Vec<AccountDto>, String> {
     let store = get_store()?;
     let accounts = store.list_accounts().map_err(|e| e.to_string())?;
     Ok(accounts.into_iter().map(Into::into).collect())
+}
+
+/// Update an existing account's display name, email, IMAP/SMTP settings, or optional new password/API key.
+/// Preserves existing sealed passwords, Mailcow API keys, and OAuth2 tokens when omitted.
+#[allow(clippy::too_many_arguments)]
+pub fn update_account(
+    account_id: String,
+    display_name: String,
+    email: String,
+    imap_host: String,
+    imap_port: u16,
+    imap_tls_mode: String,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_tls_mode: String,
+    username: String,
+    new_password: Option<String>,
+    mailcow_base_url: Option<String>,
+    new_mailcow_api_key: Option<String>,
+    pinned_spki_sha256: Option<String>,
+) -> Result<AccountDto, String> {
+    let store = get_store()?;
+    let existing = find_account_record(&store, &account_id)?;
+    let clean_email = email.trim().to_ascii_lowercase();
+    if !clean_email.contains('@') {
+        return Err("Please enter a valid email address.".into());
+    }
+    let clean_imap = imap_host.trim().to_owned();
+    let clean_smtp = if smtp_host.trim().is_empty() {
+        clean_imap.clone()
+    } else {
+        smtp_host.trim().to_owned()
+    };
+    if clean_imap.is_empty() {
+        return Err("IMAP hostname is required.".into());
+    }
+    if let Some(other_id) = store
+        .find_account_id_by_email(&clean_email)
+        .map_err(|e| e.to_string())?
+    {
+        if other_id != account_id {
+            return Err(format!("Another account already uses {clean_email}."));
+        }
+    }
+
+    let clean_display = if display_name.trim().is_empty() {
+        clean_email.clone()
+    } else {
+        display_name.trim().to_owned()
+    };
+    let clean_user = if username.trim().is_empty() {
+        clean_email.clone()
+    } else {
+        username.trim().to_owned()
+    };
+    let trusted_auth = Some(clean_imap.to_ascii_lowercase());
+    let (sieve_host, sieve_port, caldav, carddav) = if existing.account_kind == "mailcow" {
+        let d = discover_mailcow_endpoints(&clean_imap, &clean_email);
+        (
+            Some(d.sieve_host),
+            Some(d.sieve_port),
+            Some(d.caldav_url),
+            Some(d.carddav_url),
+        )
+    } else {
+        (
+            existing.sieve_host.clone(),
+            existing.sieve_port,
+            existing.caldav_url.clone(),
+            existing.carddav_url.clone(),
+        )
+    };
+    let clean_pin = pinned_spki_sha256
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let clean_mc_url = mailcow_base_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if existing.account_kind == "mailcow" {
+                Some(format!("https://{clean_imap}"))
+            } else {
+                None
+            }
+        });
+
+    let updated = store
+        .update_account_settings(&AccountUpdateInput {
+            account_id: &account_id,
+            display_name: &clean_display,
+            email: &clean_email,
+            imap_host: &clean_imap,
+            imap_port,
+            imap_tls_mode: imap_tls_mode.trim(),
+            smtp_host: &clean_smtp,
+            smtp_port,
+            smtp_tls_mode: smtp_tls_mode.trim(),
+            username: &clean_user,
+            mailcow_base_url: clean_mc_url.as_deref(),
+            sieve_host: sieve_host.as_deref(),
+            sieve_port,
+            caldav_url: caldav.as_deref(),
+            carddav_url: carddav.as_deref(),
+            pinned_spki_sha256: clean_pin.as_deref(),
+            trusted_authserv_id: trusted_auth.as_deref(),
+            new_password: new_password.as_deref().filter(|s| !s.is_empty()),
+            new_mailcow_api_key: new_mailcow_api_key.as_deref().filter(|s| !s.trim().is_empty()),
+        })
+        .map_err(|e| e.to_string())?;
+    if !updated {
+        return Err("Account not found".into());
+    }
+    Ok(find_account_record(&store, &account_id)?.into())
+}
+
+/// Permanently remove an account and its local encrypted cache from MailMaster
+/// (cascades folders, messages, FTS indexes, rules, PIM data, and shreds encrypted blobs).
+/// Does NOT delete messages on the remote mail server.
+pub fn delete_account(account_id: String) -> Result<bool, String> {
+    let store = get_store()?;
+    store.delete_account(&account_id).map_err(|e| e.to_string())
 }
 
 pub fn list_account_folders(account_id: String) -> Result<Vec<FolderDto>, String> {

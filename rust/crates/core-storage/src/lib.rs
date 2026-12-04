@@ -79,6 +79,33 @@ pub struct AccountSecretsInput<'a> {
     pub oauth_refresh_token: Option<&'a str>,
 }
 
+/// Non-destructive update payload for editing an existing account without wiping
+/// its sealed OAuth2 tokens, password, or Mailcow API key when omitted.
+#[derive(Debug, Clone)]
+pub struct AccountUpdateInput<'a> {
+    pub account_id: &'a str,
+    pub display_name: &'a str,
+    pub email: &'a str,
+    pub imap_host: &'a str,
+    pub imap_port: u16,
+    pub imap_tls_mode: &'a str,
+    pub smtp_host: &'a str,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: &'a str,
+    pub username: &'a str,
+    pub mailcow_base_url: Option<&'a str>,
+    pub sieve_host: Option<&'a str>,
+    pub sieve_port: Option<u16>,
+    pub caldav_url: Option<&'a str>,
+    pub carddav_url: Option<&'a str>,
+    pub pinned_spki_sha256: Option<&'a str>,
+    pub trusted_authserv_id: Option<&'a str>,
+    /// When `Some(non_empty)`, re-seals the account password; when `None` or empty, keeps existing.
+    pub new_password: Option<&'a str>,
+    /// When `Some(non_empty)`, re-seals the Mailcow API key; when `None` or empty, keeps existing.
+    pub new_mailcow_api_key: Option<&'a str>,
+}
+
 pub struct StoredOAuthCredentials {
     pub access_token: Option<Zeroizing<String>>,
     pub refresh_token: Option<Zeroizing<String>>,
@@ -680,6 +707,132 @@ impl EncryptedStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Update editable account settings in place while preserving existing OAuth2 config/tokens
+    /// and keeping existing sealed password / Mailcow API key whenever new values are blank.
+    pub fn update_account_settings(
+        &self,
+        upd: &AccountUpdateInput<'_>,
+    ) -> Result<bool, StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let sealed_pw = match upd.new_password {
+            Some(v) if !v.is_empty() => Some(core_crypto::seal_secret(
+                &self.master_key,
+                &format!("acc:{}:pw", upd.account_id),
+                v,
+            )?),
+            _ => None,
+        };
+        let sealed_api = match upd.new_mailcow_api_key {
+            Some(v) if !v.is_empty() => Some(core_crypto::seal_secret(
+                &self.master_key,
+                &format!("acc:{}:mailcow_api", upd.account_id),
+                v,
+            )?),
+            _ => None,
+        };
+
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let changed = db.execute(
+            r#"UPDATE accounts
+               SET display_name = ?1,
+                   email = ?2,
+                   imap_host = ?3,
+                   imap_port = ?4,
+                   imap_tls_mode = ?5,
+                   smtp_host = ?6,
+                   smtp_port = ?7,
+                   smtp_tls_mode = ?8,
+                   username = ?9,
+                   sealed_password = COALESCE(?10, sealed_password),
+                   mailcow_base_url = ?11,
+                   sealed_mailcow_api_key = COALESCE(?12, sealed_mailcow_api_key),
+                   sieve_host = ?13,
+                   sieve_port = ?14,
+                   caldav_url = ?15,
+                   carddav_url = ?16,
+                   pinned_spki_sha256 = ?17,
+                   trusted_authserv_id = ?18,
+                   updated_at = ?19
+               WHERE id = ?20"#,
+            &[
+                upd.display_name.into(),
+                upd.email.into(),
+                upd.imap_host.into(),
+                (upd.imap_port as i64).into(),
+                upd.imap_tls_mode.into(),
+                upd.smtp_host.into(),
+                (upd.smtp_port as i64).into(),
+                upd.smtp_tls_mode.into(),
+                upd.username.into(),
+                sealed_pw.into(),
+                upd.mailcow_base_url.into(),
+                sealed_api.into(),
+                upd.sieve_host.into(),
+                upd.sieve_port.map(|p| p as i64).into(),
+                upd.caldav_url.into(),
+                upd.carddav_url.into(),
+                upd.pinned_spki_sha256.into(),
+                upd.trusted_authserv_id.into(),
+                now.into(),
+                upd.account_id.into(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Permanently remove an account from SQLCipher (cascading folders, messages, attachments,
+    /// rules, aliases, calendars, and contacts), clean FTS5 indexes, and shred all associated
+    /// encrypted `.eml` / attachment blobs from disk. Does NOT delete mail on the remote server.
+    pub fn delete_account(&self, account_id: &str) -> Result<bool, StorageError> {
+        let mut blob_ids: Vec<String> = Vec::new();
+        let deleted = {
+            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+
+            if let Ok(rows) = db.query(
+                "SELECT raw_eml_blob_id FROM messages WHERE account_id = ?1 AND raw_eml_blob_id IS NOT NULL",
+                &[account_id.into()],
+            ) {
+                for r in rows {
+                    if let Ok(Some(bid)) = r.get_opt_text(0) {
+                        if !bid.is_empty() {
+                            blob_ids.push(bid);
+                        }
+                    }
+                }
+            }
+            if let Ok(rows) = db.query(
+                "SELECT a.blob_id FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.account_id = ?1",
+                &[account_id.into()],
+            ) {
+                for r in rows {
+                    if let Ok(bid) = r.get_text(0) {
+                        if !bid.is_empty() {
+                            blob_ids.push(bid);
+                        }
+                    }
+                }
+            }
+
+            // Virtual FTS5 tables do not support FK cascades — prune them explicitly first.
+            let _ = db.execute(
+                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+                &[account_id.into()],
+            );
+            let _ = db.execute(
+                "DELETE FROM contacts_fts WHERE contact_id IN (SELECT id FROM contacts WHERE account_id = ?1)",
+                &[account_id.into()],
+            );
+
+            let affected = db.execute("DELETE FROM accounts WHERE id = ?1", &[account_id.into()])?;
+            affected > 0
+        };
+
+        for bid in blob_ids {
+            let _ = self.vault.shred(&bid);
+        }
+        Ok(deleted)
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StorageError> {
@@ -2275,6 +2428,87 @@ mod tests {
         let crit_row = listed.iter().find(|m| m.id == "m-threat-crit").expect("crit row");
         assert_eq!(med_row.thread_id.as_deref(), Some("ref:root-0@example.com"));
         assert_eq!(crit_row.thread_id.as_deref(), Some("ref:root-0@example.com"));
+
+        // Verify updating account settings preserves sealed secrets/OAuth tokens while applying edits
+        let updated = healed
+            .update_account_settings(&AccountUpdateInput {
+                account_id: "acc-1",
+                display_name: "Updated Name".into(),
+                email: "renamed@example.com".into(),
+                imap_host: "imap.example.com",
+                imap_port: 993,
+                imap_tls_mode: "implicit_tls",
+                smtp_host: "smtp.example.com",
+                smtp_port: 465,
+                smtp_tls_mode: "implicit_tls",
+                username: "renamed@example.com",
+                mailcow_base_url: None,
+                sieve_host: None,
+                sieve_port: None,
+                caldav_url: None,
+                carddav_url: None,
+                pinned_spki_sha256: None,
+                trusted_authserv_id: Some("imap.example.com"),
+                new_password: None,
+                new_mailcow_api_key: None,
+            })
+            .expect("update account settings");
+        assert!(updated);
+        let acc_after = healed
+            .list_accounts()
+            .expect("list after update")
+            .into_iter()
+            .find(|a| a.id == "acc-1")
+            .expect("acc-1 present");
+        assert_eq!(acc_after.display_name, "Updated Name");
+        assert_eq!(acc_after.email, "renamed@example.com");
+        assert_eq!(acc_after.imap_host, "imap.example.com");
+        assert!(acc_after.has_oauth_tokens);
+
+        // Verify deleting an account cascades folders/messages/FTS and shreds encrypted blobs
+        let raw_blob_meta = healed
+            .store_quarantine_blob("raw_eml", b"From: a@example.com\r\nSubject: Bye\r\n\r\nBody")
+            .expect("store raw blob");
+        let _ = healed.upsert_message(
+            "m-shred-test",
+            "acc-1",
+            "f-inbox",
+            999,
+            "Shred me",
+            "Alice",
+            "alice@example.com",
+            None,
+            "[]",
+            "[]",
+            1700000999,
+            "Body",
+            "Body",
+            "{}",
+            Some(&raw_blob_meta.blob_id),
+            false,
+            false,
+            false,
+            0,
+            "low",
+            "{}",
+            None,
+        );
+        assert!(healed
+            .read_quarantine_blob(&raw_blob_meta.blob_id, "raw_eml")
+            .is_ok());
+
+        assert!(healed.delete_account("acc-1").expect("delete account"));
+        assert!(!healed.delete_account("acc-1").expect("second delete is false"));
+        assert!(healed
+            .list_accounts()
+            .expect("accounts after delete")
+            .into_iter()
+            .all(|a| a.id != "acc-1"));
+        assert!(healed.list_folders("acc-1").expect("folders cascaded").is_empty());
+        assert!(healed.list_folder_messages("f-inbox", 10).expect("msgs cascaded").is_empty());
+        assert!(healed
+            .read_quarantine_blob(&raw_blob_meta.blob_id, "raw_eml")
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

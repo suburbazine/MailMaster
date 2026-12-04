@@ -9,6 +9,11 @@ import '../../src/rust/api.dart' as rust_api;
 class SettingsView extends StatelessWidget {
   const SettingsView({
     super.key,
+    this.accounts,
+    this.activeAccountId,
+    this.onAddAccount,
+    this.onEditAccount,
+    this.onDeleteAccount,
     this.syncWindowDays,
     this.onChangeSyncWindow,
     this.onOpenSpamSettings,
@@ -20,6 +25,11 @@ class SettingsView extends StatelessWidget {
     this.persistChanges = true,
   });
 
+  final List<rust_api.AccountDto>? accounts;
+  final String? activeAccountId;
+  final VoidCallback? onAddAccount;
+  final ValueChanged<rust_api.AccountDto>? onEditAccount;
+  final ValueChanged<rust_api.AccountDto>? onDeleteAccount;
   final int? syncWindowDays;
   final ValueChanged<int>? onChangeSyncWindow;
   final VoidCallback? onOpenSpamSettings;
@@ -79,6 +89,108 @@ class SettingsView extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 16),
+
+                if (accounts != null) ...[
+                  _buildSectionCard(
+                    palette: palette,
+                    icon: Icons.manage_accounts_outlined,
+                    title: 'Connected Email Accounts',
+                    subtitle: 'Edit display names, IMAP/SMTP hosts, passwords, or remove accounts from this device.',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (accounts!.isEmpty)
+                          Text(
+                            'No email accounts connected yet.',
+                            style: TextStyle(fontSize: 13, color: palette.textSecondary),
+                          )
+                        else
+                          ...accounts!.map((acc) {
+                            final isActive = acc.id == activeAccountId;
+                            final hasCustomName = acc.displayName.trim().isNotEmpty &&
+                                acc.displayName.trim().toLowerCase() != acc.email.trim().toLowerCase();
+                            return Container(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              decoration: BoxDecoration(
+                                color: palette.surfaceElevated,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isActive ? palette.accent.withValues(alpha: 0.65) : palette.border,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    acc.accountKind == 'mailcow'
+                                        ? Icons.verified_user_outlined
+                                        : Icons.mail_outline_rounded,
+                                    size: 20,
+                                    color: palette.accent,
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          hasCustomName ? '${acc.displayName} <${acc.email}>' : acc.email,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: palette.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          'IMAP ${acc.imapHost}:${acc.imapPort} • SMTP ${acc.smtpHost}:${acc.smtpPort} • ${acc.authMethod == 'oauth2' ? 'OAuth2' : 'Password'}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (onEditAccount != null)
+                                    IconButton(
+                                      tooltip: 'Edit Account',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onEditAccount!(acc),
+                                      icon: Icon(Icons.edit_outlined, size: 18, color: palette.textSecondary),
+                                    ),
+                                  if (onDeleteAccount != null)
+                                    IconButton(
+                                      tooltip: 'Remove Account',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onDeleteAccount!(acc),
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                        color: MailMasterTheme.criticalRed,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            );
+                          }),
+                        if (onAddAccount != null) ...[
+                          const SizedBox(height: 4),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: OutlinedButton.icon(
+                              onPressed: onAddAccount,
+                              icon: const Icon(Icons.add_rounded, size: 17),
+                              label: const Text('Add Email Account'),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
 
                 // Live Preview Card
                 _buildLivePreviewCard(context, prefs, palette),

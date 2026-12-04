@@ -19,14 +19,27 @@ import '../../src/rust/api.dart' as rust_api;
 ///   `autoconfig` XML discovery by email domain.
 /// - Normal users never see Client IDs, secrets, or OAuth URLs.
 class AccountSetupDialog extends StatefulWidget {
-  const AccountSetupDialog({super.key});
+  /// When null, opens in 100% blank Add Account mode.
+  /// When provided, opens in Edit Account mode for that already-saved account
+  /// (never exposing raw sealed passwords, OAuth tokens, or API keys).
+  final rust_api.AccountDto? existingAccount;
+
+  /// Optional callback invoked when the user clicks "Remove Account" inside Edit mode.
+  /// Return `true` if the account was deleted so the dialog closes automatically.
+  final Future<bool> Function(rust_api.AccountDto account)? onDeleteAccount;
+
+  const AccountSetupDialog({
+    super.key,
+    this.existingAccount,
+    this.onDeleteAccount,
+  });
 
   @override
   State<AccountSetupDialog> createState() => _AccountSetupDialogState();
 }
 
 class _AccountSetupDialogState extends State<AccountSetupDialog> {
-  // All fields start 100% blank (zero pre-population).
+  // All fields start 100% blank in Add mode (zero pre-population).
   final _emailCtrl = TextEditingController();
   final _displayNameCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
@@ -41,6 +54,9 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
   List<Map<String, dynamic>> _bookmarks = [];
   String _accountKind = 'standard_imap';
   String? _mailcowBaseUrl;
+  String? _existingPinnedCertSha256;
+
+  bool get _isEditing => widget.existingAccount != null;
 
   bool _showOtherEmailForm = false;
   bool _showManualServers = false;
@@ -49,6 +65,7 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
   String? _oauthStatusLabel;
   bool _testing = false;
   bool _saving = false;
+  bool _deleting = false;
   bool _pinLiveCert = false;
 
   String? _activeMobileSessionId;
@@ -60,6 +77,24 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
   @override
   void initState() {
     super.initState();
+    final existing = widget.existingAccount;
+    if (existing != null) {
+      _emailCtrl.text = existing.email;
+      _displayNameCtrl.text = existing.displayName.trim().toLowerCase() == existing.email.trim().toLowerCase()
+          ? ''
+          : existing.displayName;
+      _usernameCtrl.text = existing.username;
+      _imapHostCtrl.text = existing.imapHost;
+      _imapPortCtrl.text = existing.imapPort.toString();
+      _smtpHostCtrl.text = existing.smtpHost;
+      _smtpPortCtrl.text = existing.smtpPort.toString();
+      _accountKind = existing.accountKind;
+      _mailcowBaseUrl = existing.mailcowBaseUrl;
+      _existingPinnedCertSha256 = existing.pinnedSpkiSha256;
+      _pinLiveCert = existing.pinnedSpkiSha256 != null && existing.pinnedSpkiSha256!.trim().isNotEmpty;
+      _showOtherEmailForm = true;
+      _showManualServers = true;
+    }
     _loadBookmarks();
   }
 
@@ -352,9 +387,39 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
       _error = null;
     });
     try {
-      final certPin = _pinLiveCert ? (_diagResult?['leaf_cert_sha256'] as String?) : null;
+      final livePin = _diagResult?['leaf_cert_sha256'] as String?;
+      final certPin = _pinLiveCert ? (livePin ?? _existingPinnedCertSha256) : null;
       final imapPort = int.tryParse(_imapPortCtrl.text.trim()) ?? 993;
       final smtpPort = int.tryParse(_smtpPortCtrl.text.trim()) ?? 465;
+
+      final existing = widget.existingAccount;
+      if (existing != null) {
+        final imapTls = imapPort == existing.imapPort
+            ? existing.imapTlsMode
+            : (imapPort == 993 ? 'implicit_tls' : 'starttls');
+        final smtpTls = smtpPort == existing.smtpPort
+            ? existing.smtpTlsMode
+            : (smtpPort == 465 ? 'implicit_tls' : 'starttls');
+        final updated = await rust_api.updateAccount(
+          accountId: existing.id,
+          displayName: _displayNameCtrl.text.trim().isEmpty ? email : _displayNameCtrl.text.trim(),
+          email: email,
+          imapHost: imapHost,
+          imapPort: imapPort,
+          imapTlsMode: imapTls,
+          smtpHost: smtpHost,
+          smtpPort: smtpPort,
+          smtpTlsMode: smtpTls,
+          username: _usernameCtrl.text.trim().isEmpty ? email : _usernameCtrl.text.trim(),
+          newPassword: _passwordCtrl.text.isEmpty ? null : _passwordCtrl.text,
+          mailcowBaseUrl: _mailcowBaseUrl,
+          newMailcowApiKey: _apiKeyCtrl.text.trim().isEmpty ? null : _apiKeyCtrl.text.trim(),
+          pinnedSpkiSha256: certPin,
+        );
+        if (!mounted) return;
+        Navigator.of(context).pop(updated);
+        return;
+      }
 
       final acc = await rust_api.saveAccount(
         displayName: _displayNameCtrl.text.trim().isEmpty ? email : _displayNameCtrl.text.trim(),
@@ -385,17 +450,53 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
     }
   }
 
+  Future<void> _handleDeleteFromEdit() async {
+    final existing = widget.existingAccount;
+    final onDelete = widget.onDeleteAccount;
+    if (existing == null || onDelete == null) return;
+    setState(() {
+      _deleting = true;
+      _error = null;
+    });
+    try {
+      final deleted = await onDelete(existing);
+      if (!mounted) return;
+      if (deleted) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() => _deleting = false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _deleting = false;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final certSha = _diagResult?['leaf_cert_sha256'] as String?;
+    final certSha = (_diagResult?['leaf_cert_sha256'] as String?) ?? _existingPinnedCertSha256;
+    final existing = widget.existingAccount;
+    final isOAuthAccount = existing?.authMethod == 'oauth2';
+    final oauthBookmarkId = existing?.oauthProvider;
 
     return AlertDialog(
       backgroundColor: MailMasterTheme.surfaceDark,
-      title: const Row(
+      title: Row(
         children: [
-          Icon(Icons.shield_rounded, color: MailMasterTheme.accentCyan),
-          SizedBox(width: 10),
-          Text('Add Email Account'),
+          Icon(
+            _isEditing ? Icons.manage_accounts_rounded : Icons.shield_rounded,
+            color: MailMasterTheme.accentCyan,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _isEditing ? 'Edit Account' : 'Add Email Account',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
         ],
       ),
       content: ConstrainedBox(
@@ -405,30 +506,61 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                'Sign in with a portal in your browser to auto-configure everything — no manual server settings or keys required.',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-              const SizedBox(height: 16),
+              if (!_isEditing) ...[
+                const Text(
+                  'Sign in with a portal in your browser to auto-configure everything — no manual server settings or keys required.',
+                  style: TextStyle(color: Colors.white70, fontSize: 13),
+                ),
+                const SizedBox(height: 16),
 
-              // 1-Click Browser Sign-In Bookmarks
-              _portalButton(
-                title: 'Continue with Xtremission',
-                subtitle: 'Browser OAuth2 + MFA • Auto-configures IMAPS / SMTPS / SOGo',
-                icon: Icons.verified_user_rounded,
-                accent: MailMasterTheme.accentCyan,
-                onTap: _oauthInProgress ? null : () => _signInWithPortalBookmark('xtremission'),
-              ),
-              const SizedBox(height: 10),
-              _portalButton(
-                title: 'Continue with Google',
-                subtitle: OAuthClientConfig.googleClientIdForCurrentPlatform() != null
-                    ? 'Browser OAuth2 • Auto-configures Gmail XOAUTH2'
-                    : 'Google OAuth2 (add build-time Google Client ID to enable 1-click)',
-                icon: Icons.g_mobiledata_rounded,
-                accent: const Color(0xFF818CF8),
-                onTap: _oauthInProgress ? null : () => _signInWithPortalBookmark('google'),
-              ),
+                // 1-Click Browser Sign-In Bookmarks
+                _portalButton(
+                  title: 'Continue with Xtremission',
+                  subtitle: 'Browser OAuth2 + MFA • Auto-configures IMAPS / SMTPS / SOGo',
+                  icon: Icons.verified_user_rounded,
+                  accent: MailMasterTheme.accentCyan,
+                  onTap: _oauthInProgress ? null : () => _signInWithPortalBookmark('xtremission'),
+                ),
+                const SizedBox(height: 10),
+                _portalButton(
+                  title: 'Continue with Google',
+                  subtitle: OAuthClientConfig.googleClientIdForCurrentPlatform() != null
+                      ? 'Browser OAuth2 • Auto-configures Gmail XOAUTH2'
+                      : 'Google OAuth2 (add build-time Google Client ID to enable 1-click)',
+                  icon: Icons.g_mobiledata_rounded,
+                  accent: const Color(0xFF818CF8),
+                  onTap: _oauthInProgress ? null : () => _signInWithPortalBookmark('google'),
+                ),
+              ] else if (isOAuthAccount) ...[
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: MailMasterTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: MailMasterTheme.accentCyan.withValues(alpha: 0.4)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.verified_user_outlined, size: 18, color: MailMasterTheme.accentCyan),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'Connected via OAuth2. Editing Display Name or server settings preserves your sealed tokens.',
+                          style: TextStyle(fontSize: 12, color: Colors.white70),
+                        ),
+                      ),
+                      if (oauthBookmarkId == 'xtremission' || oauthBookmarkId == 'google') ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: _oauthInProgress ? null : () => _signInWithPortalBookmark(oauthBookmarkId!),
+                          child: const Text('Re-auth'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
 
               if (_oauthInProgress) ...[
                 const SizedBox(height: 14),
@@ -490,18 +622,20 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
                 ),
               ],
 
-              const SizedBox(height: 16),
-              const Row(
-                children: [
-                  Expanded(child: Divider()),
-                  Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 12),
-                    child: Text('OR', style: TextStyle(fontSize: 11, color: Colors.white54)),
-                  ),
-                  Expanded(child: Divider()),
-                ],
-              ),
-              const SizedBox(height: 10),
+              if (!_isEditing) ...[
+                const SizedBox(height: 16),
+                const Row(
+                  children: [
+                    Expanded(child: Divider()),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 12),
+                      child: Text('OR', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                    ),
+                    Expanded(child: Divider()),
+                  ],
+                ),
+                const SizedBox(height: 10),
+              ],
 
               if (!_showOtherEmailForm)
                 OutlinedButton.icon(
@@ -529,15 +663,30 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
         ),
       ),
       actions: [
+        if (_isEditing && widget.onDeleteAccount != null)
+          TextButton.icon(
+            key: const Key('edit_account_delete_button'),
+            style: TextButton.styleFrom(foregroundColor: MailMasterTheme.criticalRed),
+            onPressed: (_saving || _deleting) ? null : _handleDeleteFromEdit,
+            icon: _deleting
+                ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.delete_outline_rounded, size: 17),
+            label: Text(_deleting ? 'Removing…' : 'Remove Account'),
+          ),
         TextButton(
-          onPressed: _saving ? null : () => Navigator.of(context).pop(),
-          child: const Text('Close'),
+          onPressed: (_saving || _deleting) ? null : () => Navigator.of(context).pop(),
+          child: Text(_isEditing ? 'Cancel' : 'Close'),
         ),
         if (_showOtherEmailForm)
           FilledButton.icon(
-            onPressed: _saving ? null : _saveManualAccount,
-            icon: const Icon(Icons.lock_rounded, size: 17),
-            label: Text(_saving ? 'Encrypting...' : 'Connect & Encrypt'),
+            key: const Key('account_save_button'),
+            onPressed: (_saving || _deleting) ? null : _saveManualAccount,
+            icon: Icon(_isEditing ? Icons.save_rounded : Icons.lock_rounded, size: 17),
+            label: Text(
+              _saving
+                  ? (_isEditing ? 'Saving…' : 'Encrypting...')
+                  : (_isEditing ? 'Save Changes' : 'Connect & Encrypt'),
+            ),
           ),
       ],
     );
@@ -609,15 +758,19 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
-        TextField(
-          controller: _passwordCtrl,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Password / App Password',
-            hintText: 'Sealed with XChaCha20-Poly1305',
+        if (!(_isEditing && widget.existingAccount?.authMethod == 'oauth2')) ...[
+          const SizedBox(height: 10),
+          TextField(
+            controller: _passwordCtrl,
+            obscureText: true,
+            decoration: InputDecoration(
+              labelText: _isEditing ? 'New Password / App Password (Optional)' : 'Password / App Password',
+              hintText: _isEditing
+                  ? 'Leave blank to keep existing sealed password'
+                  : 'Sealed with XChaCha20-Poly1305',
+            ),
           ),
-        ),
+        ],
         const SizedBox(height: 8),
         Row(
           children: [
@@ -634,6 +787,7 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
             children: [
               Expanded(
                 child: TextField(
+                  key: const Key('account_display_name_field'),
                   controller: _displayNameCtrl,
                   decoration: const InputDecoration(labelText: 'Display Name (Optional)', isDense: true),
                 ),
@@ -692,8 +846,10 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
             TextField(
               controller: _apiKeyCtrl,
               obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Mailcow API Key (Optional — Admin Quarantine/Aliases)',
+              decoration: InputDecoration(
+                labelText: _isEditing
+                    ? 'New Mailcow API Key (Leave blank to keep existing)'
+                    : 'Mailcow API Key (Optional — Admin Quarantine/Aliases)',
                 isDense: true,
               ),
             ),
@@ -706,7 +862,7 @@ class _AccountSetupDialogState extends State<AccountSetupDialog> {
                 : const Icon(Icons.radar_rounded, size: 17),
             label: const Text('Probe Live TLS & Certificate'),
           ),
-          if (_diagResult != null && certSha != null && certSha.length == 64)
+          if (certSha != null && certSha.length == 64)
             CheckboxListTile(
               contentPadding: EdgeInsets.zero,
               value: _pinLiveCert,

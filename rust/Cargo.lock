@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "core-e2ee"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.22.1",
  "core-mime",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "chrono",
  "core-crypto",
@@ -485,7 +485,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-mailcow"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "core-protocols",
  "reqwest",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "core-mime"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "ammonia",
  "chrono",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "core-protocols"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "core-security"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "core-mime",
  "idna",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cc",
  "chrono",

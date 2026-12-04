@@ -2,6 +2,24 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.9] - 2026-12-04
+
+### Added
+- **Right-Click Context Menus & Always-Accessible Selectors (`mail_context_menu.dart` + `HomeShell`):**
+  - Added native right-click context menus (plus hover/active `⋮` quick-menu triggers for trackpad/touch users) across individual emails, conversation threads, nested sender threads, entire sender group blocks, sidebar folders, and connected accounts.
+  - Added one-action bulk sender operations (**`Delete all N from <sender>`** and **`Select all N from <sender>`**) both on Sender Group cards in **`By Sender`** mode and directly from any single email in **`List`** or **`Threads`** mode, paired with a bulk delete confirmation dialog whenever deleting more than 1 message.
+  - Added a 1-click **Select Mode** toggle in the view-mode bar, hover-revealed inline tri-state checkboxes across messages/threads/sender groups, smart multi-selection right-click targeting, and desktop `Ctrl`/`Cmd`+Click & `Shift`+Click range selection.
+- **Compose `From:` Account Selector (`ComposeDialog` + `HomeShell`):**
+  - Added an interactive **`From:`** account dropdown right above **`To:`** when multiple accounts are connected (re-scoping recipient autocomplete to the selected sender account) and a clean read-only `From:` display when a single account is connected.
+- **Account Edit & Remove Management (`core-storage` + `core-ffi` + `AccountSetupDialog` + `HomeShell` + `SettingsView`):**
+  - Added `update_account` and `delete_account` Rust/FFI APIs: editing updates Display Name, Email, Username, IMAP/SMTP hosts/ports/TLS modes, TLS certificate pin, and optional new Password or Mailcow API Key while preserving sealed passwords, API keys, and OAuth2 tokens when left blank; removing an account cascades SQLCipher tables, prunes FTS5 indexes, and shreds all local encrypted `.eml`/attachment blobs on disk without touching server mail.
+  - Accessible via right-click or `⋮` menu on sidebar accounts, via **Settings → Connected Email Accounts**, and directly inside the **Edit Account** dialog.
+
+### Fixed
+- **Gmail / Auto-Detect IMAP `"Invalid From address"` Send Error (`core-protocols/smtp.rs`):**
+  - Replaced unquoted string concatenation (`"{name} <{addr}>".parse()`) with `lettre::message::Mailbox::new(...)` so accounts whose Display Name defaulted to their email address (e.g., Gmail added via Auto-Detect IMAP) or contains RFC 5322 special characters (`.`, `,`, `(`, `)`, `@`, `"`, Unicode) encode cleanly instead of failing with `Invalid From address`.
+  - Applied the same safe mailbox parser to `To`, `Cc`, and `Bcc` recipients containing dots, commas, or parentheses in contact display names.
+
 ## [0.2.8] - 2026-12-03
 
 ### Added
