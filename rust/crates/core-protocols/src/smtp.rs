@@ -152,7 +152,13 @@ fn parse_recipient_mailbox(raw: &str) -> Result<Mailbox, String> {
 pub fn build_rfc5322_message(email: &OutgoingEmail) -> Result<Message, String> {
     let from_mb = build_mailbox(&email.from_name, &email.from_address)
         .map_err(|e| format!("Invalid From address: {e}"))?;
-    let mut builder = Message::builder().from(from_mb).subject(&email.subject);
+    let mid_domain = from_mb.email.domain();
+    let message_id = format!("<{}@{mid_domain}>", uuid::Uuid::new_v4());
+    let mut builder = Message::builder()
+        .from(from_mb)
+        .message_id(Some(message_id))
+        .date_now()
+        .subject(&email.subject);
 
     if email.to_addresses.is_empty() {
         return Err("At least one recipient (To) is required".into());
@@ -421,6 +427,15 @@ mod tests {
         };
         let msg = build_rfc5322_message(&email).expect("valid multipart email");
         let raw = String::from_utf8_lossy(&msg.formatted()).to_string();
+        let mid_line = raw
+            .lines()
+            .find(|l| l.starts_with("Message-ID:"))
+            .expect("RFC 5322 Message-ID header must always be present");
+        assert!(
+            mid_line.contains("@example.com>"),
+            "Message-ID should use sender domain, got: {mid_line}"
+        );
+        assert!(raw.lines().any(|l| l.starts_with("Date:")));
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("text/plain"));
         assert!(raw.contains("text/html"));
