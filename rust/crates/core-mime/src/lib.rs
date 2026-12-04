@@ -109,6 +109,8 @@ pub struct SafeDocument {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedEmail {
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
     pub subject: String,
     pub from: Vec<EmailAddress>,
     pub reply_to: Vec<EmailAddress>,
@@ -124,6 +126,56 @@ pub struct ParsedEmail {
     pub attachments: Vec<ExtractedAttachment>,
     pub bidi_controls_stripped: usize,
     pub truncated_parts: bool,
+}
+
+fn normalize_message_id_token(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(&['<', '>', ' ', '\t', '\r', '\n'][..])
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_header_message_ids(val: Option<mail_parser::TextList<'_>>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(list) = val else {
+        return out;
+    };
+    for t in list.iter() {
+        for part in t.split_whitespace() {
+            if let Some(tok) = normalize_message_id_token(part) {
+                if !out.contains(&tok) {
+                    out.push(tok);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl ParsedEmail {
+    /// Compute a canonical RFC 5322 thread root key (`ref:<root-message-id>`).
+    ///
+    /// Order of precedence:
+    /// 1. First entry in `References:` (canonical RFC 5322 §3.6.4 thread root)
+    /// 2. `In-Reply-To:`
+    /// 3. Own `Message-ID:` (seeds the thread root for future replies)
+    pub fn compute_thread_key(&self) -> Option<String> {
+        if let Some(root) = self.references.first() {
+            return Some(format!("ref:{root}"));
+        }
+        if let Some(ref irt) = self.in_reply_to {
+            return Some(format!("ref:{irt}"));
+        }
+        self.message_id
+            .as_deref()
+            .and_then(normalize_message_id_token)
+            .map(|mid| format!("ref:{mid}"))
+    }
 }
 
 /// Strip dangerous Unicode bidirectional override/isolate controls (Trojan Source / filename RLO spoofing).
@@ -171,7 +223,13 @@ pub fn parse_email_bounded(raw: &[u8]) -> Result<ParsedEmail, MimeError> {
         .return_path()
         .and_then(|tl| tl.first())
         .map(|s| clean_str(s, &mut bidi_total));
-    let message_id = msg.message_id().map(|s| s.to_owned());
+    let message_id = msg
+        .message_id()
+        .and_then(normalize_message_id_token);
+    let in_reply_to = extract_header_message_ids(msg.in_reply_to())
+        .into_iter()
+        .next();
+    let references = extract_header_message_ids(msg.references());
     let (date_unix, has_date_header) = if let Some(d) = msg.date() {
         (d.to_timestamp(), true)
     } else if let Some(recv_ts) = extract_received_timestamp(&msg) {
@@ -270,6 +328,8 @@ pub fn parse_email_bounded(raw: &[u8]) -> Result<ParsedEmail, MimeError> {
 
     Ok(ParsedEmail {
         message_id,
+        in_reply_to,
+        references,
         subject,
         from,
         reply_to,
@@ -1257,5 +1317,38 @@ mod tests {
             "CID:logo1@example.com|Some(120)|Some(\"https://shop.example.com/footer\")"
         );
         assert!(kinds[6].starts_with("P:Closing paragraph after all images."));
+    }
+
+    #[test]
+    fn computes_consistent_rfc5322_thread_key_across_replies() {
+        let root_raw = concat!(
+            "Message-ID: <Root-001@Example.COM>\r\n",
+            "From: alice@example.com\r\n",
+            "Subject: Launch Plan\r\n\r\n",
+            "Initial note"
+        );
+        let reply1_raw = concat!(
+            "Message-ID: <reply-002@partner.org>\r\n",
+            "In-Reply-To: <root-001@example.com>\r\n",
+            "From: bob@partner.org\r\n",
+            "Subject: Re: Launch Plan\r\n\r\n",
+            "Looks good"
+        );
+        let reply2_raw = concat!(
+            "Message-ID: <reply-003@example.com>\r\n",
+            "In-Reply-To: <reply-002@partner.org>\r\n",
+            "References: <root-001@example.com> <reply-002@partner.org>\r\n",
+            "From: alice@example.com\r\n",
+            "Subject: Re: Launch Plan (Updated)\r\n\r\n",
+            "Thanks!"
+        );
+        let r0 = parse_email_bounded(root_raw.as_bytes()).unwrap();
+        let r1 = parse_email_bounded(reply1_raw.as_bytes()).unwrap();
+        let r2 = parse_email_bounded(reply2_raw.as_bytes()).unwrap();
+
+        assert_eq!(r0.compute_thread_key().as_deref(), Some("ref:root-001@example.com"));
+        assert_eq!(r1.compute_thread_key().as_deref(), Some("ref:root-001@example.com"));
+        assert_eq!(r2.compute_thread_key().as_deref(), Some("ref:root-001@example.com"));
+        assert_eq!(r2.references.len(), 2);
     }
 }

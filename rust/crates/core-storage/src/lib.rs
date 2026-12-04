@@ -114,6 +114,7 @@ pub struct MessageSummaryRow {
     pub threat_level: String,
     pub rspamd_score: Option<f64>,
     pub e2ee_status: String,
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,6 +1089,78 @@ impl EncryptedStore {
         Ok(())
     }
 
+    /// Persist RFC 5322 `message_id_header` and resolve a unified `thread_id` across replies
+    /// within the same account (inheriting an existing parent's `thread_id` when a client omits
+    /// `References:` and only sets `In-Reply-To:`, and re-parenting earlier child rows if the
+    /// root arrives later during streaming sync).
+    pub fn set_message_thread_metadata(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        message_id_header: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: &[String],
+        computed_thread_id: Option<&str>,
+    ) -> Result<Option<String>, StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut resolved = computed_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // If any referenced ancestor already exists in this account with a thread_id, adopt it.
+        let mut lookup_ids: Vec<&str> = Vec::with_capacity(references.len() + 1);
+        for r in references {
+            if !r.is_empty() {
+                lookup_ids.push(r.as_str());
+            }
+        }
+        if let Some(irt) = in_reply_to.filter(|s| !s.is_empty()) {
+            if !lookup_ids.contains(&irt) {
+                lookup_ids.push(irt);
+            }
+        }
+        for anc_mid in lookup_ids {
+            if let Ok(rows) = db.query(
+                "SELECT thread_id FROM messages WHERE account_id = ?1 AND lower(message_id_header) = lower(?2) AND thread_id IS NOT NULL AND length(thread_id) > 0 LIMIT 1",
+                &[account_id.into(), anc_mid.into()],
+            ) {
+                if let Some(r) = rows.first() {
+                    if let Ok(existing_tid) = r.get_text(0) {
+                        if !existing_tid.is_empty() {
+                            resolved = Some(existing_tid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let clean_mid = message_id_header
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        db.execute(
+            "UPDATE messages SET message_id_header = COALESCE(?1, message_id_header), thread_id = COALESCE(?2, thread_id) WHERE id = ?3",
+            &[clean_mid.clone().into(), resolved.clone().into(), message_id.into()],
+        )?;
+
+        // If this message itself has a message_id_header and an even earlier root thread_id,
+        // unify any previously ingested replies that pointed at `ref:<this_mid>`.
+        if let (Some(mid), Some(tid)) = (&clean_mid, &resolved) {
+            let child_key = format!("ref:{mid}");
+            if &child_key != tid {
+                let _ = db.execute(
+                    "UPDATE messages SET thread_id = ?1 WHERE account_id = ?2 AND thread_id = ?3",
+                    &[tid.clone().into(), account_id.into(), child_key.into()],
+                );
+            }
+        }
+
+        Ok(resolved)
+    }
+
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageSummaryRow>, StorageError> {
         let tokens: Vec<String> = query
             .split_whitespace()
@@ -1109,7 +1182,7 @@ impl EncryptedStore {
             r#"SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.subject,
                       m.from_display, m.from_address, m.date_unix, m.snippet,
                       m.is_read, m.is_starred, m.has_attachments, m.threat_level,
-                      m.rspamd_score, m.e2ee_status
+                      m.rspamd_score, m.e2ee_status, m.thread_id
                FROM messages_fts f
                JOIN messages m ON m.id = f.message_id
                WHERE messages_fts MATCH ?1
@@ -1130,7 +1203,7 @@ impl EncryptedStore {
             r#"SELECT id, account_id, folder_id, imap_uid, subject,
                       from_display, from_address, date_unix, snippet,
                       is_read, is_starred, has_attachments, threat_level,
-                      rspamd_score, e2ee_status
+                      rspamd_score, e2ee_status, thread_id
                FROM messages
                WHERE folder_id = ?1
                ORDER BY date_unix DESC
@@ -1295,6 +1368,10 @@ impl EncryptedStore {
                     Err(_) => None,
                 },
                 e2ee_status: r.get_text(14)?,
+                thread_id: match r.get_text(15) {
+                    Ok(v) if !v.is_empty() => Some(v),
+                    _ => None,
+                },
             });
         }
         Ok(out)
@@ -2167,6 +2244,37 @@ mod tests {
         assert_eq!(inbox_threats.len(), 2);
         assert!(inbox_threats.iter().any(|t| t.message_id == "m-threat-crit"));
         assert!(!inbox_threats.iter().any(|t| t.folder_role == "sent"));
+
+        // Verify RFC 5322 thread metadata persistence & parent/child unification across out-of-order sync
+        let t_reply = healed
+            .set_message_thread_metadata(
+                "acc-1",
+                "m-threat-med",
+                Some("reply-2@example.com"),
+                Some("reply-1@example.com"),
+                &[],
+                Some("ref:reply-1@example.com"),
+            )
+            .expect("reply thread");
+        assert_eq!(t_reply.as_deref(), Some("ref:reply-1@example.com"));
+
+        // Now reply-1 arrives pointing back to root-0 -> reply-2 should automatically unify to ref:root-0!
+        let t_mid = healed
+            .set_message_thread_metadata(
+                "acc-1",
+                "m-threat-crit",
+                Some("reply-1@example.com"),
+                Some("root-0@example.com"),
+                &["root-0@example.com".into()],
+                Some("ref:root-0@example.com"),
+            )
+            .expect("mid thread");
+        assert_eq!(t_mid.as_deref(), Some("ref:root-0@example.com"));
+        let listed = healed.list_folder_messages("f-inbox", 20).expect("list with threads");
+        let med_row = listed.iter().find(|m| m.id == "m-threat-med").expect("med row");
+        let crit_row = listed.iter().find(|m| m.id == "m-threat-crit").expect("crit row");
+        assert_eq!(med_row.thread_id.as_deref(), Some("ref:root-0@example.com"));
+        assert_eq!(crit_row.thread_id.as_deref(), Some("ref:root-0@example.com"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -89,6 +89,23 @@ enum ReadingPanePosition {
   }
 }
 
+enum MessageListViewMode {
+  flat('Messages', 'Flat chronological list of individual emails'),
+  threaded('Threads', 'Group replies into expandable conversation threads'),
+  senderGrouped('By Sender', 'Latest email per sender on top with nested threads below');
+
+  const MessageListViewMode(this.label, this.description);
+  final String label;
+  final String description;
+
+  static MessageListViewMode fromName(String? raw) {
+    for (final v in values) {
+      if (v.name == raw) return v;
+    }
+    return MessageListViewMode.flat;
+  }
+}
+
 /// Immutable thematic, typography, and layout preferences persisted in encrypted SQLCipher.
 class UiPreferences {
   const UiPreferences({
@@ -101,6 +118,7 @@ class UiPreferences {
     required this.listSnippetLines,
     required this.density,
     required this.readingPanePosition,
+    required this.viewMode,
     required this.sidebarWidth,
     required this.listPaneWidth,
     required this.showListBadges,
@@ -116,6 +134,7 @@ class UiPreferences {
   final int listSnippetLines;
   final MessageListDensity density;
   final ReadingPanePosition readingPanePosition;
+  final MessageListViewMode viewMode;
   final double sidebarWidth;
   final double listPaneWidth;
   final bool showListBadges;
@@ -143,6 +162,7 @@ class UiPreferences {
       listSnippetLines: desktop ? 1 : 2,
       density: MessageListDensity.comfortable,
       readingPanePosition: ReadingPanePosition.right,
+      viewMode: MessageListViewMode.flat,
       sidebarWidth: 240.0,
       listPaneWidth: 390.0,
       showListBadges: true,
@@ -186,6 +206,7 @@ class UiPreferences {
       listSnippetLines: readInt('listSnippetLines', base.listSnippetLines, 0, 3),
       density: MessageListDensity.fromName(map['density'] as String?),
       readingPanePosition: ReadingPanePosition.fromName(map['readingPanePosition'] as String?),
+      viewMode: MessageListViewMode.fromName(map['viewMode'] as String?),
       sidebarWidth: readDouble('sidebarWidth', base.sidebarWidth, 190.0, 320.0),
       listPaneWidth: readDouble('listPaneWidth', base.listPaneWidth, 300.0, 560.0),
       showListBadges: readBool('showListBadges', base.showListBadges),
@@ -213,6 +234,7 @@ class UiPreferences {
         'listSnippetLines': listSnippetLines,
         'density': density.name,
         'readingPanePosition': readingPanePosition.name,
+        'viewMode': viewMode.name,
         'sidebarWidth': sidebarWidth,
         'listPaneWidth': listPaneWidth,
         'showListBadges': showListBadges,
@@ -231,6 +253,7 @@ class UiPreferences {
     int? listSnippetLines,
     MessageListDensity? density,
     ReadingPanePosition? readingPanePosition,
+    MessageListViewMode? viewMode,
     double? sidebarWidth,
     double? listPaneWidth,
     bool? showListBadges,
@@ -246,6 +269,7 @@ class UiPreferences {
       listSnippetLines: (listSnippetLines ?? this.listSnippetLines).clamp(0, 3),
       density: density ?? this.density,
       readingPanePosition: readingPanePosition ?? this.readingPanePosition,
+      viewMode: viewMode ?? this.viewMode,
       sidebarWidth: (sidebarWidth ?? this.sidebarWidth).clamp(190.0, 320.0),
       listPaneWidth: (listPaneWidth ?? this.listPaneWidth).clamp(300.0, 560.0),
       showListBadges: showListBadges ?? this.showListBadges,

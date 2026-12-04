@@ -25,6 +25,7 @@ void main() {
       bodyFontSize: 13.5,
       density: MessageListDensity.compact,
       readingPanePosition: ReadingPanePosition.bottom,
+      viewMode: MessageListViewMode.senderGrouped,
       sidebarWidth: 215.0,
       listPaneWidth: 350.0,
       showListBadges: false,
@@ -38,6 +39,7 @@ void main() {
     expect(restored.bodyFontSize, 13.5);
     expect(restored.density, MessageListDensity.compact);
     expect(restored.readingPanePosition, ReadingPanePosition.bottom);
+    expect(restored.viewMode, MessageListViewMode.senderGrouped);
     expect(restored.sidebarWidth, 215.0);
     expect(restored.listPaneWidth, 350.0);
     expect(restored.showListBadges, isFalse);
@@ -115,5 +117,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(UiPreferencesController.instance.value.listSubjectSize, 14.0);
     expect(UiPreferencesController.instance.value.density, MessageListDensity.compact);
+
+    await tester.scrollUntilVisible(find.text('By Sender'), 200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('By Sender'));
+    await tester.pumpAndSettle();
+    expect(UiPreferencesController.instance.value.viewMode, MessageListViewMode.senderGrouped);
   });
 }

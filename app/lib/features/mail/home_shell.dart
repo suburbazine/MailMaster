@@ -16,6 +16,7 @@ import '../security/threat_scanner_view.dart';
 import '../settings/settings_view.dart';
 import '../updates/update_banner.dart';
 import 'compose_dialog.dart';
+import 'message_grouping.dart';
 import 'message_viewer.dart';
 import 'spam_reporting_dialogs.dart';
 
@@ -45,6 +46,8 @@ class _HomeShellState extends State<HomeShell> {
   bool _searchExpanded = false;
   bool _optionsTrayExpanded = false;
   final Set<String> _selectedIds = {};
+  final Set<String> _expandedThreadKeys = {};
+  final Set<String> _expandedSenderKeys = {};
   bool _booting = true;
   bool _syncing = false;
   bool _searchingServer = false;
@@ -1589,6 +1592,13 @@ class _HomeShellState extends State<HomeShell> {
             ),
           ),
 
+        // Compact View Mode Switcher Bar (List | Threads | By Sender)
+        _buildViewModeBar(
+          visible: visible,
+          prefs: prefs,
+          palette: palette,
+        ),
+
         // On-demand Collapsible Search Bar (hidden until user taps Search icon)
         if (showSearch)
           Container(
@@ -2011,207 +2021,1071 @@ class _HomeShellState extends State<HomeShell> {
                 )
               : RefreshIndicator(
                   onRefresh: _streamSyncActiveFolder,
-                  child: ListView.separated(
-                    itemCount: visible.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, idx) {
-                      final m = visible[idx];
-                      final isChecked = _selectedIds.contains(m.id);
-                      final selected = (!_selectionMode && !openDetailPage && m.id == _selectedMessageId) ||
-                          (_selectionMode && isChecked);
-                      final color = MailMasterTheme.threatColor(m.threatLevel);
-                      final dt = DateTime.fromMillisecondsSinceEpoch(m.dateUnix.toInt() * 1000);
-                      final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
-                      final senderLabel = m.fromDisplay.trim().isNotEmpty
-                          ? '${m.fromDisplay} <${m.fromAddress}>'
-                          : m.fromAddress;
+                  child: switch (prefs.viewMode) {
+                    MessageListViewMode.flat => _buildFlatMessageListView(
+                        visible: visible,
+                        openDetailPage: openDetailPage,
+                        prefs: prefs,
+                        palette: palette,
+                      ),
+                    MessageListViewMode.threaded => _buildThreadedListView(
+                        visible: visible,
+                        openDetailPage: openDetailPage,
+                        prefs: prefs,
+                        palette: palette,
+                      ),
+                    MessageListViewMode.senderGrouped => _buildSenderGroupedListView(
+                        visible: visible,
+                        openDetailPage: openDetailPage,
+                        prefs: prefs,
+                        palette: palette,
+                      ),
+                  },
+                ),
+        ),
+      ],
+    );
+  }
 
-                      return InkWell(
-                        onLongPress: () {
-                          setState(() {
-                            _selectionMode = true;
-                            _selectedIds.add(m.id);
-                          });
-                        },
-                        onTap: () {
-                          if (_selectionMode) {
-                            setState(() {
-                              if (isChecked) {
-                                _selectedIds.remove(m.id);
-                                if (_selectedIds.isEmpty) _selectionMode = false;
-                              } else {
-                                _selectedIds.add(m.id);
-                              }
-                            });
-                            return;
-                          }
-                          if (openDetailPage) {
-                            Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (detailCtx) => Scaffold(
-                                  body: SafeArea(
-                                    child: MessageViewer(
-                                      messageId: m.id,
-                                      showBackButton: true,
-                                      isInSpamFolder: _isInSpamFolder,
-                                      activeAccountEmail: _activeAccount?.email,
-                                      folders: _folders,
-                                      onReply: (detail) {
-                                        Navigator.of(detailCtx).pop();
-                                        _replyToDetail(detail);
-                                      },
-                                      onReplyAll: (detail) {
-                                        Navigator.of(detailCtx).pop();
-                                        _replyAllToDetail(detail);
-                                      },
-                                      onForward: (detail) {
-                                        Navigator.of(detailCtx).pop();
-                                        _forwardDetail(detail);
-                                      },
-                                      onReportSpam: (detail) async {
-                                        await _reportSpamIds([detail.id]);
-                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
-                                      },
-                                      onNotSpam: (detail, wl) async {
-                                        await _markNotSpamIds([detail.id], whitelistSender: wl);
-                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
-                                      },
-                                      onMoveToFolder: (detail, target) async {
-                                        await _moveIdsToFolder([detail.id], target);
-                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
-                                      },
-                                      onDelete: (detail) async {
-                                        await _deleteIds([detail.id]);
-                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
-                                      },
-                                      onToggleStar: (detail, star) =>
-                                          _setFlagsOnIds([detail.id], isStarred: star),
-                                      onMarkUnread: (detail) async {
-                                        await _setFlagsOnIds([detail.id], isRead: false);
-                                        if (detailCtx.mounted) Navigator.of(detailCtx).pop();
-                                      },
-                                      onCreateRuleFromMessage: _openCreateRuleFromMessage,
-                                    ),
+  void _openMessage(rust_api.MessageSummaryDto m, {required bool openDetailPage}) {
+    if (_selectionMode) {
+      setState(() {
+        if (_selectedIds.contains(m.id)) {
+          _selectedIds.remove(m.id);
+          if (_selectedIds.isEmpty) _selectionMode = false;
+        } else {
+          _selectedIds.add(m.id);
+        }
+      });
+      return;
+    }
+    if (openDetailPage) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (detailCtx) => Scaffold(
+            body: SafeArea(
+              child: MessageViewer(
+                messageId: m.id,
+                showBackButton: true,
+                isInSpamFolder: _isInSpamFolder,
+                activeAccountEmail: _activeAccount?.email,
+                folders: _folders,
+                onReply: (detail) {
+                  Navigator.of(detailCtx).pop();
+                  _replyToDetail(detail);
+                },
+                onReplyAll: (detail) {
+                  Navigator.of(detailCtx).pop();
+                  _replyAllToDetail(detail);
+                },
+                onForward: (detail) {
+                  Navigator.of(detailCtx).pop();
+                  _forwardDetail(detail);
+                },
+                onReportSpam: (detail) async {
+                  await _reportSpamIds([detail.id]);
+                  if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                },
+                onNotSpam: (detail, wl) async {
+                  await _markNotSpamIds([detail.id], whitelistSender: wl);
+                  if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                },
+                onMoveToFolder: (detail, target) async {
+                  await _moveIdsToFolder([detail.id], target);
+                  if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                },
+                onDelete: (detail) async {
+                  await _deleteIds([detail.id]);
+                  if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                },
+                onToggleStar: (detail, star) =>
+                    _setFlagsOnIds([detail.id], isStarred: star),
+                onMarkUnread: (detail) async {
+                  await _setFlagsOnIds([detail.id], isRead: false);
+                  if (detailCtx.mounted) Navigator.of(detailCtx).pop();
+                },
+                onCreateRuleFromMessage: _openCreateRuleFromMessage,
+              ),
+            ),
+          ),
+        ),
+      );
+    } else {
+      setState(() => _selectedMessageId = m.id);
+    }
+  }
+
+  void _toggleSelectionForIds(Iterable<String> ids) {
+    final list = ids.toList();
+    if (list.isEmpty) return;
+    setState(() {
+      _selectionMode = true;
+      final allSelected = list.every(_selectedIds.contains);
+      if (allSelected) {
+        _selectedIds.removeAll(list);
+        if (_selectedIds.isEmpty) _selectionMode = false;
+      } else {
+        _selectedIds.addAll(list);
+      }
+    });
+  }
+
+  Widget _buildViewModeBar({
+    required List<rust_api.MessageSummaryDto> visible,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
+    final mode = prefs.viewMode;
+    final threads = mode == MessageListViewMode.threaded ? buildThreadGroups(visible) : const <MessageThreadGroup>[];
+    final senders = mode == MessageListViewMode.senderGrouped ? buildSenderGroups(visible) : const <SenderThreadGroup>[];
+
+    final anyExpanded = mode == MessageListViewMode.threaded
+        ? threads.any((t) => t.isMultiMessage && _expandedThreadKeys.contains(t.threadKey))
+        : mode == MessageListViewMode.senderGrouped
+            ? senders.any((s) => s.isExpandable && _expandedSenderKeys.contains(s.senderKey))
+            : false;
+
+    final canExpandAny = mode == MessageListViewMode.threaded
+        ? threads.any((t) => t.isMultiMessage)
+        : mode == MessageListViewMode.senderGrouped
+            ? senders.any((s) => s.isExpandable)
+            : false;
+
+    Widget modePill(MessageListViewMode target, IconData icon, String label) {
+      final active = mode == target;
+      return InkWell(
+        key: Key('view_mode_${target.name}'),
+        borderRadius: BorderRadius.circular(6),
+        onTap: () {
+          if (mode == target) return;
+          UiPreferencesController.instance.update(prefs.copyWith(viewMode: target));
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: active ? palette.accent.withValues(alpha: 0.18) : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: active ? palette.accent.withValues(alpha: 0.55) : Colors.transparent,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 13.5, color: active ? palette.accent : palette.textSecondary),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  color: active ? palette.accent : palette.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(bottom: BorderSide(color: palette.border)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: palette.surfaceElevated.withValues(alpha: 0.7),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: palette.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                modePill(MessageListViewMode.flat, Icons.view_agenda_outlined, 'List'),
+                modePill(MessageListViewMode.threaded, Icons.forum_outlined, 'Threads'),
+                modePill(MessageListViewMode.senderGrouped, Icons.people_outline_rounded, 'By Sender'),
+              ],
+            ),
+          ),
+          const Spacer(),
+          if (mode == MessageListViewMode.threaded && visible.isNotEmpty)
+            Text(
+              '${threads.length} ${threads.length == 1 ? 'thread' : 'threads'}',
+              style: TextStyle(fontSize: 11, fontFamily: 'monospace', color: palette.textMuted),
+            )
+          else if (mode == MessageListViewMode.senderGrouped && visible.isNotEmpty)
+            Text(
+              '${senders.length} ${senders.length == 1 ? 'sender' : 'senders'}',
+              style: TextStyle(fontSize: 11, fontFamily: 'monospace', color: palette.textMuted),
+            ),
+          if (canExpandAny) ...[
+            const SizedBox(width: 4),
+            IconButton(
+              key: const Key('toggle_expand_all_groups'),
+              tooltip: anyExpanded ? 'Collapse All' : 'Expand All',
+              padding: const EdgeInsets.all(4),
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              iconSize: 16,
+              color: palette.textSecondary,
+              icon: Icon(anyExpanded ? Icons.unfold_less_rounded : Icons.unfold_more_rounded),
+              onPressed: () {
+                setState(() {
+                  if (mode == MessageListViewMode.threaded) {
+                    if (anyExpanded) {
+                      _expandedThreadKeys.clear();
+                    } else {
+                      _expandedThreadKeys.addAll(
+                        threads.where((t) => t.isMultiMessage).map((t) => t.threadKey),
+                      );
+                    }
+                  } else if (mode == MessageListViewMode.senderGrouped) {
+                    if (anyExpanded) {
+                      _expandedSenderKeys.clear();
+                      _expandedThreadKeys.removeWhere((k) => k.contains('::'));
+                    } else {
+                      for (final s in senders) {
+                        if (s.isExpandable) {
+                          _expandedSenderKeys.add(s.senderKey);
+                        }
+                      }
+                    }
+                  }
+                });
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFlatMessageListView({
+    required List<rust_api.MessageSummaryDto> visible,
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
+    return ListView.separated(
+      itemCount: visible.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, idx) => _buildMessageRowCard(
+        visible[idx],
+        openDetailPage: openDetailPage,
+        prefs: prefs,
+        palette: palette,
+      ),
+    );
+  }
+
+  Widget _buildMessageRowCard(
+    rust_api.MessageSummaryDto m, {
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+    bool compactNested = false,
+  }) {
+    final isChecked = _selectedIds.contains(m.id);
+    final selected = (!_selectionMode && !openDetailPage && m.id == _selectedMessageId) ||
+        (_selectionMode && isChecked);
+    final color = MailMasterTheme.threatColor(m.threatLevel);
+    final dt = DateTime.fromMillisecondsSinceEpoch(m.dateUnix.toInt() * 1000);
+    final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
+    final senderLabel = m.fromDisplay.trim().isNotEmpty
+        ? '${m.fromDisplay} <${m.fromAddress}>'
+        : m.fromAddress;
+
+    return InkWell(
+      onLongPress: () => _toggleSelectionForIds([m.id]),
+      onTap: () => _openMessage(m, openDetailPage: openDetailPage),
+      child: Container(
+        color: selected ? palette.accent.withValues(alpha: 0.14) : Colors.transparent,
+        padding: EdgeInsets.symmetric(
+          horizontal: compactNested
+              ? (prefs.density.horizontalPadding - 2).clamp(8.0, 20.0)
+              : prefs.density.horizontalPadding,
+          vertical: compactNested
+              ? (prefs.density.verticalPadding * 0.8).clamp(5.0, 14.0)
+              : prefs.density.verticalPadding,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (_selectionMode) ...[
+                  Icon(
+                    isChecked ? Icons.check_box : Icons.check_box_outline_blank,
+                    size: 19,
+                    color: isChecked ? palette.accent : palette.textMuted,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Container(
+                  padding: EdgeInsets.all(compactNested ? 3 : 4),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.18),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    MailMasterTheme.threatIcon(m.threatLevel),
+                    color: color,
+                    size: compactNested ? 12 : 14,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    senderLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: compactNested ? 11.2 : 12,
+                      color: palette.accent,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  dateStr,
+                  style: TextStyle(fontSize: compactNested ? 10.8 : 11.5, color: palette.textMuted),
+                ),
+                const SizedBox(width: 4),
+                InkWell(
+                  onTap: () => _setFlagsOnIds([m.id], isStarred: !m.isStarred),
+                  child: Icon(
+                    m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
+                    size: compactNested ? 16 : 18,
+                    color: m.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                  ),
+                ),
+              ],
+            ),
+            SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
+            Text(
+              m.subject.isEmpty ? '(No Subject)' : m.subject,
+              maxLines: compactNested ? 1 : prefs.listSubjectMaxLines,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compactNested ? (prefs.listSubjectSize - 1.5).clamp(12.0, 22.0) : prefs.listSubjectSize,
+                height: 1.22,
+                letterSpacing: -0.15,
+                fontWeight: m.isRead ? FontWeight.w500 : FontWeight.w700,
+                color: m.isRead ? palette.textPrimary.withValues(alpha: 0.85) : palette.textPrimary,
+              ),
+            ),
+            if (prefs.listSnippetLines > 0 && m.snippet.trim().isNotEmpty) ...[
+              SizedBox(height: prefs.density.itemSpacing * 0.65),
+              Text(
+                m.snippet,
+                maxLines: compactNested ? 1 : prefs.listSnippetLines,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: compactNested ? 11.8 : 12.5, color: palette.textSecondary),
+              ),
+            ],
+            if (prefs.showListBadges) ...[
+              SizedBox(height: compactNested ? prefs.density.itemSpacing * 0.7 : prefs.density.itemSpacing),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  _miniTag(m.threatLevel.toUpperCase(), color),
+                  if (!m.isRead) _miniTag('UNREAD', palette.accent),
+                  if (m.hasAttachments) _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                  if (m.rspamdScore != null)
+                    _miniTag(
+                      'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
+                      palette.textSecondary,
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildThreadedListView({
+    required List<rust_api.MessageSummaryDto> visible,
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
+    final threads = buildThreadGroups(visible);
+    return ListView.separated(
+      itemCount: threads.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, idx) {
+        final thread = threads[idx];
+        if (!thread.isMultiMessage) {
+          return _buildMessageRowCard(
+            thread.latest,
+            openDetailPage: openDetailPage,
+            prefs: prefs,
+            palette: palette,
+          );
+        }
+
+        final isExpanded = _expandedThreadKeys.contains(thread.threadKey);
+        final threadIds = thread.messages.map((m) => m.id).toList();
+        final allSelected = _selectionMode && threadIds.every(_selectedIds.contains);
+        final someSelected = _selectionMode && threadIds.any(_selectedIds.contains);
+        final containsActive = !openDetailPage &&
+            !_selectionMode &&
+            thread.messages.any((m) => m.id == _selectedMessageId);
+        final latest = thread.latest;
+        final color = MailMasterTheme.threatColor(thread.highestThreatLevel);
+        final dt = DateTime.fromMillisecondsSinceEpoch(latest.dateUnix.toInt() * 1000);
+        final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
+        final participantsText = thread.participantLabels.length <= 2
+            ? thread.participantLabels.join(', ')
+            : '${thread.participantLabels.take(2).join(', ')} +${thread.participantLabels.length - 2}';
+
+        void toggleExpand() {
+          setState(() {
+            if (isExpanded) {
+              _expandedThreadKeys.remove(thread.threadKey);
+            } else {
+              _expandedThreadKeys.add(thread.threadKey);
+            }
+          });
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              key: Key('thread_row_${thread.threadKey}'),
+              onLongPress: () => _toggleSelectionForIds(threadIds),
+              onTap: () {
+                if (_selectionMode) {
+                  _toggleSelectionForIds(threadIds);
+                  return;
+                }
+                toggleExpand();
+                if (!openDetailPage) {
+                  setState(() => _selectedMessageId = latest.id);
+                }
+              },
+              child: Container(
+                color: (allSelected || (containsActive && !isExpanded))
+                    ? palette.accent.withValues(alpha: 0.14)
+                    : isExpanded
+                        ? palette.surfaceElevated.withValues(alpha: 0.45)
+                        : Colors.transparent,
+                padding: EdgeInsets.symmetric(
+                  horizontal: prefs.density.horizontalPadding,
+                  vertical: prefs.density.verticalPadding,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (_selectionMode) ...[
+                          Icon(
+                            allSelected
+                                ? Icons.check_box
+                                : someSelected
+                                    ? Icons.indeterminate_check_box
+                                    : Icons.check_box_outline_blank,
+                            size: 20,
+                            color: (allSelected || someSelected) ? palette.accent : palette.textMuted,
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: color.withValues(alpha: 0.18),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            MailMasterTheme.threatIcon(thread.highestThreatLevel),
+                            color: color,
+                            size: 14,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            participantsText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: toggleExpand,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: palette.accent.withValues(alpha: isExpanded ? 0.24 : 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: palette.accent.withValues(alpha: 0.4)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.forum_outlined, size: 11.5, color: palette.accent),
+                                const SizedBox(width: 3),
+                                Text(
+                                  '${thread.messageCount}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: palette.accent,
                                   ),
                                 ),
-                              ),
-                            );
-                          } else {
-                            setState(() => _selectedMessageId = m.id);
-                          }
-                        },
-                        child: Container(
-                          color: selected
-                              ? palette.accent.withValues(alpha: 0.14)
-                              : Colors.transparent,
-                          padding: EdgeInsets.symmetric(
-                            horizontal: prefs.density.horizontalPadding,
-                            vertical: prefs.density.verticalPadding,
+                                Icon(
+                                  isExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                                  size: 14,
+                                  color: palette.accent,
+                                ),
+                              ],
+                            ),
                           ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          dateStr,
+                          style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: prefs.density.itemSpacing),
+                    Text(
+                      thread.displaySubject,
+                      maxLines: prefs.listSubjectMaxLines,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: prefs.listSubjectSize,
+                        height: 1.22,
+                        letterSpacing: -0.15,
+                        fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
+                        color: thread.unreadCount > 0
+                            ? palette.textPrimary
+                            : palette.textPrimary.withValues(alpha: 0.85),
+                      ),
+                    ),
+                    if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                      SizedBox(height: prefs.density.itemSpacing * 0.75),
+                      Text(
+                        latest.snippet,
+                        maxLines: prefs.listSnippetLines,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                      ),
+                    ],
+                    if (prefs.showListBadges) ...[
+                      SizedBox(height: prefs.density.itemSpacing),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          _miniTag(thread.highestThreatLevel.toUpperCase(), color),
+                          if (thread.unreadCount > 0)
+                            _miniTag('${thread.unreadCount} UNREAD', palette.accent),
+                          if (thread.hasAttachments)
+                            _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                          if (latest.rspamdScore != null)
+                            _miniTag(
+                              'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
+                              palette.textSecondary,
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            if (isExpanded)
+              Container(
+                margin: const EdgeInsets.only(left: 14),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated.withValues(alpha: 0.28),
+                  border: Border(
+                    left: BorderSide(color: palette.accent.withValues(alpha: 0.5), width: 2.5),
+                    top: BorderSide(color: palette.border.withValues(alpha: 0.6)),
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    for (var i = 0; i < thread.messages.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.6)),
+                      _buildMessageRowCard(
+                        thread.messages[i],
+                        openDetailPage: openDetailPage,
+                        prefs: prefs,
+                        palette: palette,
+                        compactNested: true,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildSenderGroupedListView({
+    required List<rust_api.MessageSummaryDto> visible,
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
+    final senderGroups = buildSenderGroups(visible);
+    return ListView.separated(
+      itemCount: senderGroups.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, idx) {
+        final group = senderGroups[idx];
+        final latest = group.latestMessage;
+        final isSenderExpanded = _expandedSenderKeys.contains(group.senderKey);
+        final allGroupIds = group.threads.expand((t) => t.messages.map((m) => m.id)).toList();
+        final allSelected = _selectionMode && allGroupIds.every(_selectedIds.contains);
+        final someSelected = _selectionMode && allGroupIds.any(_selectedIds.contains);
+        final latestSelected = (!_selectionMode && !openDetailPage && latest.id == _selectedMessageId) ||
+            (_selectionMode && allSelected);
+        final color = MailMasterTheme.threatColor(group.highestThreatLevel);
+        final latestColor = MailMasterTheme.threatColor(latest.threatLevel);
+        final dt = DateTime.fromMillisecondsSinceEpoch(latest.dateUnix.toInt() * 1000);
+        final dateStr = DateFormat('MMM d, yyyy • HH:mm').format(dt);
+        final showSubAddress = group.senderAddress.isNotEmpty &&
+            group.senderDisplay.toLowerCase() != group.senderAddress.toLowerCase() &&
+            !group.senderDisplay.toLowerCase().contains(group.senderAddress.toLowerCase());
+
+        void toggleSenderExpand() {
+          if (!group.isExpandable) return;
+          setState(() {
+            if (isSenderExpanded) {
+              _expandedSenderKeys.remove(group.senderKey);
+            } else {
+              _expandedSenderKeys.add(group.senderKey);
+              // If this sender has only 1 multi-message thread, auto-expand that thread for 1-click access.
+              if (group.threadCount == 1 && group.threads.first.isMultiMessage) {
+                _expandedThreadKeys.add('${group.senderKey}::${group.threads.first.threadKey}');
+              }
+            }
+          });
+        }
+
+        final countLabel = group.threadCount > 1
+            ? '${group.threadCount} threads · ${group.totalMessages}'
+            : '${group.totalMessages} msgs';
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Top of Sender Group: Sender Identity Header + Latest Email from this Sender (in any thread)
+            InkWell(
+              key: Key('sender_group_${group.senderKey}'),
+              onLongPress: () => _toggleSelectionForIds(allGroupIds),
+              onTap: () {
+                if (_selectionMode) {
+                  _toggleSelectionForIds(allGroupIds);
+                  return;
+                }
+                _openMessage(latest, openDetailPage: openDetailPage);
+              },
+              child: Container(
+                color: latestSelected
+                    ? palette.accent.withValues(alpha: 0.14)
+                    : isSenderExpanded
+                        ? palette.surfaceElevated.withValues(alpha: 0.45)
+                        : Colors.transparent,
+                padding: EdgeInsets.symmetric(
+                  horizontal: prefs.density.horizontalPadding,
+                  vertical: prefs.density.verticalPadding,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Sender Header Strip
+                    Row(
+                      children: [
+                        if (_selectionMode) ...[
+                          Icon(
+                            allSelected
+                                ? Icons.check_box
+                                : someSelected
+                                    ? Icons.indeterminate_check_box
+                                    : Icons.check_box_outline_blank,
+                            size: 20,
+                            color: (allSelected || someSelected) ? palette.accent : palette.textMuted,
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: color.withValues(alpha: 0.18),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            MailMasterTheme.threatIcon(group.highestThreatLevel),
+                            color: color,
+                            size: 14,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Row(
-                                children: [
-                                  if (_selectionMode) ...[
-                                    Icon(
-                                      isChecked ? Icons.check_box : Icons.check_box_outline_blank,
-                                      size: 20,
-                                      color: isChecked ? palette.accent : palette.textMuted,
-                                    ),
-                                    const SizedBox(width: 8),
-                                  ],
-                                  Container(
-                                    padding: const EdgeInsets.all(4),
-                                    decoration: BoxDecoration(
-                                      color: color.withValues(alpha: 0.18),
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Icon(
-                                      MailMasterTheme.threatIcon(m.threatLevel),
-                                      color: color,
-                                      size: 14,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      senderLabel,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontFamily: 'monospace',
-                                        fontSize: 12,
-                                        color: palette.accent,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    dateStr,
-                                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  InkWell(
-                                    onTap: () => _setFlagsOnIds([m.id], isStarred: !m.isStarred),
-                                    child: Icon(
-                                      m.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
-                                      size: 18,
-                                      color: m.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              SizedBox(height: prefs.density.itemSpacing),
                               Text(
-                                m.subject.isEmpty ? '(No Subject)' : m.subject,
-                                maxLines: prefs.listSubjectMaxLines,
+                                group.senderDisplay,
+                                maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: prefs.listSubjectSize,
-                                  height: 1.22,
-                                  letterSpacing: -0.15,
-                                  fontWeight: m.isRead ? FontWeight.w500 : FontWeight.w700,
-                                  color: m.isRead
-                                      ? palette.textPrimary.withValues(alpha: 0.85)
-                                      : palette.textPrimary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.accent,
                                 ),
                               ),
-                              if (prefs.listSnippetLines > 0 && m.snippet.trim().isNotEmpty) ...[
-                                SizedBox(height: prefs.density.itemSpacing * 0.8),
+                              if (showSubAddress)
                                 Text(
-                                  m.snippet,
-                                  maxLines: prefs.listSnippetLines,
+                                  group.senderAddress,
+                                  maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 10.5,
+                                    color: palette.textMuted,
+                                  ),
                                 ),
-                              ],
-                              if (prefs.showListBadges) ...[
-                                SizedBox(height: prefs.density.itemSpacing),
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  children: [
-                                    _miniTag(m.threatLevel.toUpperCase(), color),
-                                    if (!m.isRead) _miniTag('UNREAD', palette.accent),
-                                    if (m.hasAttachments)
-                                      _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
-                                    if (m.rspamdScore != null)
-                                      _miniTag(
-                                        'RSPAMD ${m.rspamdScore!.toStringAsFixed(1)}',
-                                        palette.textSecondary,
-                                      ),
-                                  ],
-                                ),
-                              ],
                             ],
                           ),
                         ),
-                      );
-                    },
+                        const SizedBox(width: 6),
+                        if (group.isExpandable)
+                          InkWell(
+                            key: Key('sender_expand_${group.senderKey}'),
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: toggleSenderExpand,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                              decoration: BoxDecoration(
+                                color: palette.accent.withValues(alpha: isSenderExpanded ? 0.24 : 0.13),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: palette.accent.withValues(alpha: 0.42)),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    countLabel,
+                                    style: TextStyle(
+                                      fontSize: 10.8,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.accent,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    isSenderExpanded
+                                        ? Icons.expand_less_rounded
+                                        : Icons.expand_more_rounded,
+                                    size: 15,
+                                    color: palette.accent,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        const SizedBox(width: 6),
+                        Text(
+                          dateStr,
+                          style: TextStyle(fontSize: 11.2, color: palette.textMuted),
+                        ),
+                        const SizedBox(width: 4),
+                        InkWell(
+                          onTap: () => _setFlagsOnIds([latest.id], isStarred: !latest.isStarred),
+                          child: Icon(
+                            latest.isStarred ? Icons.star_rounded : Icons.star_border_rounded,
+                            size: 17,
+                            color: latest.isStarred ? MailMasterTheme.warnAmber : palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: prefs.density.itemSpacing),
+                    // Latest Email from this Sender (across any thread) right on top!
+                    Text(
+                      latest.subject.isEmpty ? '(No Subject)' : latest.subject,
+                      maxLines: prefs.listSubjectMaxLines,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: prefs.listSubjectSize,
+                        height: 1.22,
+                        letterSpacing: -0.15,
+                        fontWeight: latest.isRead ? FontWeight.w500 : FontWeight.w700,
+                        color: latest.isRead
+                            ? palette.textPrimary.withValues(alpha: 0.85)
+                            : palette.textPrimary,
+                      ),
+                    ),
+                    if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                      SizedBox(height: prefs.density.itemSpacing * 0.7),
+                      Text(
+                        latest.snippet,
+                        maxLines: prefs.listSnippetLines,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
+                      ),
+                    ],
+                    if (prefs.showListBadges) ...[
+                      SizedBox(height: prefs.density.itemSpacing),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          _miniTag(latest.threatLevel.toUpperCase(), latestColor),
+                          if (group.unreadCount > 0)
+                            _miniTag(
+                              group.unreadCount == 1 ? 'UNREAD' : '${group.unreadCount} UNREAD',
+                              palette.accent,
+                            ),
+                          if (group.hasAttachments)
+                            _miniTag('ATTACHMENTS', MailMasterTheme.warnAmber),
+                          if (latest.rspamdScore != null)
+                            _miniTag(
+                              'RSPAMD ${latest.rspamdScore!.toStringAsFixed(1)}',
+                              palette.textSecondary,
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+
+            // Nested Below: Each of this sender's threads, ordered most-recent first!
+            if (isSenderExpanded)
+              Container(
+                margin: const EdgeInsets.only(left: 12),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated.withValues(alpha: 0.28),
+                  border: Border(
+                    left: BorderSide(color: palette.accent.withValues(alpha: 0.55), width: 2.5),
+                    top: BorderSide(color: palette.border.withValues(alpha: 0.6)),
                   ),
                 ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var tIdx = 0; tIdx < group.threads.length; tIdx++) ...[
+                      if (tIdx > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.6)),
+                      _buildNestedSenderThread(
+                        senderKey: group.senderKey,
+                        thread: group.threads[tIdx],
+                        openDetailPage: openDetailPage,
+                        prefs: prefs,
+                        palette: palette,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildNestedSenderThread({
+    required String senderKey,
+    required MessageThreadGroup thread,
+    required bool openDetailPage,
+    required UiPreferences prefs,
+    required MailMasterPalette palette,
+  }) {
+    final compositeKey = '$senderKey::${thread.threadKey}';
+    final isThreadExpanded = _expandedThreadKeys.contains(compositeKey);
+    final latest = thread.latest;
+    final threadIds = thread.messages.map((m) => m.id).toList();
+    final allSelected = _selectionMode && threadIds.every(_selectedIds.contains);
+    final isActive = !openDetailPage &&
+        !_selectionMode &&
+        (!thread.isMultiMessage
+            ? latest.id == _selectedMessageId
+            : (!isThreadExpanded && thread.messages.any((m) => m.id == _selectedMessageId)));
+    final color = MailMasterTheme.threatColor(thread.highestThreatLevel);
+    final dt = DateTime.fromMillisecondsSinceEpoch(latest.dateUnix.toInt() * 1000);
+    final dateStr = DateFormat('MMM d • HH:mm').format(dt);
+
+    void toggleThread() {
+      setState(() {
+        if (isThreadExpanded) {
+          _expandedThreadKeys.remove(compositeKey);
+        } else {
+          _expandedThreadKeys.add(compositeKey);
+        }
+      });
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        InkWell(
+          key: Key('sender_thread_$compositeKey'),
+          onLongPress: () => _toggleSelectionForIds(threadIds),
+          onTap: () {
+            if (_selectionMode) {
+              _toggleSelectionForIds(threadIds);
+              return;
+            }
+            if (!thread.isMultiMessage) {
+              _openMessage(latest, openDetailPage: openDetailPage);
+            } else {
+              toggleThread();
+              if (!openDetailPage) {
+                setState(() => _selectedMessageId = latest.id);
+              }
+            }
+          },
+          child: Container(
+            color: (allSelected || isActive)
+                ? palette.accent.withValues(alpha: 0.14)
+                : Colors.transparent,
+            padding: EdgeInsets.symmetric(
+              horizontal: (prefs.density.horizontalPadding - 2).clamp(8.0, 18.0),
+              vertical: (prefs.density.verticalPadding * 0.8).clamp(6.0, 13.0),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      thread.isMultiMessage
+                          ? Icons.forum_outlined
+                          : Icons.subdirectory_arrow_right_rounded,
+                      size: 14,
+                      color: thread.unreadCount > 0 ? palette.accent : palette.textMuted,
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        thread.displaySubject,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: (prefs.listSubjectSize - 1.5).clamp(12.0, 20.0),
+                          fontWeight: thread.unreadCount > 0 ? FontWeight.w700 : FontWeight.w500,
+                          color: thread.unreadCount > 0
+                              ? palette.textPrimary
+                              : palette.textPrimary.withValues(alpha: 0.88),
+                        ),
+                      ),
+                    ),
+                    if (thread.isMultiMessage) ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: toggleThread,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceElevated,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '${thread.messageCount}',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                              Icon(
+                                isThreadExpanded
+                                    ? Icons.expand_less_rounded
+                                    : Icons.expand_more_rounded,
+                                size: 13,
+                                color: palette.textSecondary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 6),
+                    Text(
+                      dateStr,
+                      style: TextStyle(fontSize: 10.8, color: palette.textMuted),
+                    ),
+                  ],
+                ),
+                if (prefs.listSnippetLines > 0 && latest.snippet.trim().isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 27),
+                    child: Text(
+                      latest.snippet,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.8, color: palette.textSecondary),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
+        if (thread.isMultiMessage && isThreadExpanded)
+          Container(
+            margin: const EdgeInsets.only(left: 18),
+            decoration: BoxDecoration(
+              color: palette.surface.withValues(alpha: 0.45),
+              border: Border(
+                left: BorderSide(color: palette.border, width: 1.5),
+                top: BorderSide(color: palette.border.withValues(alpha: 0.5)),
+              ),
+            ),
+            child: Column(
+              children: [
+                for (var mIdx = 0; mIdx < thread.messages.length; mIdx++) ...[
+                  if (mIdx > 0) Divider(height: 1, color: palette.border.withValues(alpha: 0.5)),
+                  _buildMessageRowCard(
+                    thread.messages[mIdx],
+                    openDetailPage: openDetailPage,
+                    prefs: prefs,
+                    palette: palette,
+                    compactNested: true,
+                  ),
+                ],
+              ],
+            ),
+          ),
       ],
     );
   }

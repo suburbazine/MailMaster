@@ -283,10 +283,42 @@ class SettingsView extends StatelessWidget {
                   palette: palette,
                   icon: Icons.view_agenda_outlined,
                   title: 'Message List & Density',
-                  subtitle: 'Control row spacing, snippet preview lines, and inline security badges.',
+                  subtitle: 'Choose flat, threaded, or sender-grouped views, row spacing, snippet lines, and badges.',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Text(
+                        'Message Grouping',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: palette.textSecondary),
+                      ),
+                      const SizedBox(height: 8),
+                      SegmentedButton<MessageListViewMode>(
+                        segments: const [
+                          ButtonSegment(
+                            value: MessageListViewMode.flat,
+                            icon: Icon(Icons.view_agenda_outlined, size: 15),
+                            label: Text('Messages'),
+                          ),
+                          ButtonSegment(
+                            value: MessageListViewMode.threaded,
+                            icon: Icon(Icons.forum_outlined, size: 15),
+                            label: Text('Threads'),
+                          ),
+                          ButtonSegment(
+                            value: MessageListViewMode.senderGrouped,
+                            icon: Icon(Icons.people_outline_rounded, size: 15),
+                            label: Text('By Sender'),
+                          ),
+                        ],
+                        selected: {prefs.viewMode},
+                        onSelectionChanged: (s) => apply(prefs.copyWith(viewMode: s.first)),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        prefs.viewMode.description,
+                        style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                      ),
+                      const SizedBox(height: 16),
                       Text(
                         'Row Density',
                         style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: palette.textSecondary),

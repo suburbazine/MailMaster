@@ -1792,6 +1792,7 @@ class MessageSummaryDto {
   final String threatLevel;
   final double? rspamdScore;
   final String e2EeStatus;
+  final String? threadId;
 
   const MessageSummaryDto({
     required this.id,
@@ -1809,6 +1810,7 @@ class MessageSummaryDto {
     required this.threatLevel,
     this.rspamdScore,
     required this.e2EeStatus,
+    this.threadId,
   });
 
   @override
@@ -1827,7 +1829,8 @@ class MessageSummaryDto {
       hasAttachments.hashCode ^
       threatLevel.hashCode ^
       rspamdScore.hashCode ^
-      e2EeStatus.hashCode;
+      e2EeStatus.hashCode ^
+      threadId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1848,7 +1851,8 @@ class MessageSummaryDto {
           hasAttachments == other.hasAttachments &&
           threatLevel == other.threatLevel &&
           rspamdScore == other.rspamdScore &&
-          e2EeStatus == other.e2EeStatus;
+          e2EeStatus == other.e2EeStatus &&
+          threadId == other.threadId;
 }
 
 class OAuthCompletedDto {

@@ -152,6 +152,7 @@ pub struct MessageSummaryDto {
     pub threat_level: String,
     pub rspamd_score: Option<f64>,
     pub e2ee_status: String,
+    pub thread_id: Option<String>,
 }
 
 impl From<MessageSummaryRow> for MessageSummaryDto {
@@ -172,6 +173,7 @@ impl From<MessageSummaryRow> for MessageSummaryDto {
             threat_level: r.threat_level,
             rspamd_score: r.rspamd_score,
             e2ee_status: r.e2ee_status,
+            thread_id: r.thread_id,
         }
     }
 }
@@ -961,6 +963,20 @@ fn ingest_raw_message_with_existing_blob(
         )
         .map_err(|e| e.to_string())?;
 
+    let computed_thread_id = parsed.compute_thread_key();
+    let resolved_thread_id = store
+        .set_message_thread_metadata(
+            &acc.id,
+            &msg_id,
+            parsed.message_id.as_deref(),
+            parsed.in_reply_to.as_deref(),
+            &parsed.references,
+            computed_thread_id.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .or(computed_thread_id);
+
     let summary = MessageSummaryDto {
         id: msg_id,
         account_id: acc.id.clone(),
@@ -981,6 +997,7 @@ fn ingest_raw_message_with_existing_blob(
         threat_level: report.overall_level.as_str().to_owned(),
         rspamd_score,
         e2ee_status: e2ee.protocol,
+        thread_id: resolved_thread_id,
     };
     Ok((summary, is_high_risk))
 }

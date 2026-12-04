@@ -2,6 +2,14 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.8] - 2026-12-03
+
+### Added
+- **Thread View & Sender Grouping with Nested Threads (`core-mime` + `core-storage` + `core-ffi` + `HomeShell` + `SettingsView`):**
+  - Added full RFC 5322 `Message-ID`, `In-Reply-To`, and `References` thread extraction and out-of-order parent/child thread unification in encrypted SQLCipher storage (`thread_id` exposed on `MessageSummaryDto`), with smart `Re:`/`Fwd:`/`[Secure]` normalized-subject bridging for legacy messages and broken clients while keeping distinct fresh digests separate.
+  - Added a 1-click **`List` | `Threads` | `By Sender`** view switcher bar at the top of the message list (persisted in encrypted `ui_preferences_v1` and mirrored under **Settings → Message List & Density**) with live thread/sender counts, Expand All / Collapse All, and bulk selection across whole threads and sender groups.
+  - In **`By Sender`** mode, each sender group highlights the sender's latest email across any thread right on top, with every conversation thread from that sender nested underneath ordered most-recent first (and expandable down to individual messages ordered most-recent first).
+
 ## [0.2.7] - 2026-12-03
 
 ### Fixed

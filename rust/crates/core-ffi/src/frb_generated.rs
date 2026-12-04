@@ -3898,6 +3898,7 @@ impl SseDecode for crate::api::MessageSummaryDto {
         let mut var_threatLevel = <String>::sse_decode(deserializer);
         let mut var_rspamdScore = <Option<f64>>::sse_decode(deserializer);
         let mut var_e2EeStatus = <String>::sse_decode(deserializer);
+        let mut var_threadId = <Option<String>>::sse_decode(deserializer);
         return crate::api::MessageSummaryDto {
             id: var_id,
             account_id: var_accountId,
@@ -3914,6 +3915,7 @@ impl SseDecode for crate::api::MessageSummaryDto {
             threat_level: var_threatLevel,
             rspamd_score: var_rspamdScore,
             e2ee_status: var_e2EeStatus,
+            thread_id: var_threadId,
         };
     }
 }
@@ -4822,6 +4824,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::MessageSummaryDto {
             self.threat_level.into_into_dart().into_dart(),
             self.rspamd_score.into_into_dart().into_dart(),
             self.e2ee_status.into_into_dart().into_dart(),
+            self.thread_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5476,6 +5479,7 @@ impl SseEncode for crate::api::MessageSummaryDto {
         <String>::sse_encode(self.threat_level, serializer);
         <Option<f64>>::sse_encode(self.rspamd_score, serializer);
         <String>::sse_encode(self.e2ee_status, serializer);
+        <Option<String>>::sse_encode(self.thread_id, serializer);
     }
 }
 

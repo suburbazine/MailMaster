@@ -3966,8 +3966,8 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
   MessageSummaryDto dco_decode_message_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 15)
-      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
+    if (arr.length != 16)
+      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
     return MessageSummaryDto(
       id: dco_decode_String(arr[0]),
       accountId: dco_decode_String(arr[1]),
@@ -3984,6 +3984,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       threatLevel: dco_decode_String(arr[12]),
       rspamdScore: dco_decode_opt_box_autoadd_f_64(arr[13]),
       e2EeStatus: dco_decode_String(arr[14]),
+      threadId: dco_decode_opt_String(arr[15]),
     );
   }
 
@@ -4980,6 +4981,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     var var_threatLevel = sse_decode_String(deserializer);
     var var_rspamdScore = sse_decode_opt_box_autoadd_f_64(deserializer);
     var var_e2EeStatus = sse_decode_String(deserializer);
+    var var_threadId = sse_decode_opt_String(deserializer);
     return MessageSummaryDto(
       id: var_id,
       accountId: var_accountId,
@@ -4996,6 +4998,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       threatLevel: var_threatLevel,
       rspamdScore: var_rspamdScore,
       e2EeStatus: var_e2EeStatus,
+      threadId: var_threadId,
     );
   }
 
@@ -5891,6 +5894,7 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     sse_encode_String(self.threatLevel, serializer);
     sse_encode_opt_box_autoadd_f_64(self.rspamdScore, serializer);
     sse_encode_String(self.e2EeStatus, serializer);
+    sse_encode_opt_String(self.threadId, serializer);
   }
 
   @protected
