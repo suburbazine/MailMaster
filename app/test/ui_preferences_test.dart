@@ -11,6 +11,8 @@ void main() {
     expect(desktop.readerSubjectSize, 20.0);
     expect(desktop.bodyFontSize, 14.5);
     expect(desktop.listSnippetLines, 1);
+    expect(desktop.livePushEnabled, isTrue);
+    expect(desktop.refreshInterval, SyncRefreshInterval.every5m);
 
     final mobile = UiPreferences.defaults(isDesktop: false);
     expect(mobile.listSubjectSize, 19.0);
@@ -30,6 +32,8 @@ void main() {
       listPaneWidth: 350.0,
       showListBadges: false,
       showHeaderSecurityBadge: false,
+      livePushEnabled: false,
+      refreshInterval: SyncRefreshInterval.every1m,
     );
     final restored = UiPreferences.fromJsonString(customized.toJsonString(), isDesktop: true);
     expect(restored.themePreset, MailThemePreset.daylight);
@@ -44,6 +48,8 @@ void main() {
     expect(restored.listPaneWidth, 350.0);
     expect(restored.showListBadges, isFalse);
     expect(restored.showHeaderSecurityBadge, isFalse);
+    expect(restored.livePushEnabled, isFalse);
+    expect(restored.refreshInterval, SyncRefreshInterval.every1m);
 
     // Extreme or malformed values clamp safely into valid ranges.
     final clamped = UiPreferences.fromJsonMap(
@@ -52,6 +58,7 @@ void main() {
         'listSubjectSize': 999,
         'readerSubjectSize': 2,
         'sidebarWidth': 50,
+        'refreshIntervalSeconds': 12345,
       },
       isDesktop: true,
     );
@@ -59,6 +66,7 @@ void main() {
     expect(clamped.listSubjectSize, 28.0);
     expect(clamped.readerSubjectSize, 15.0);
     expect(clamped.sidebarWidth, 190.0);
+    expect(clamped.refreshInterval, SyncRefreshInterval.every5m);
   });
 
   test('MailMasterTheme builds distinct dark and light palettes', () {
@@ -123,5 +131,17 @@ void main() {
     await tester.tap(find.text('By Sender'));
     await tester.pumpAndSettle();
     expect(UiPreferencesController.instance.value.viewMode, MessageListViewMode.senderGrouped);
+
+    await tester.scrollUntilVisible(find.text('Live Push Updates (IMAP IDLE)'), 250);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Live Push Updates (IMAP IDLE)'));
+    await tester.pumpAndSettle();
+    expect(UiPreferencesController.instance.value.livePushEnabled, isFalse);
+
+    await tester.scrollUntilVisible(find.text('Every 1 min'), 200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Every 1 min'));
+    await tester.pumpAndSettle();
+    expect(UiPreferencesController.instance.value.refreshInterval, SyncRefreshInterval.every1m);
   });
 }

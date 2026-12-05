@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1004889845;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 57659435;
 
 // Section: executor
 
@@ -2944,6 +2944,43 @@ fn wire__crate__api__set_ui_preferences_json_impl(
         },
     )
 }
+fn wire__crate__api__stop_account_idle_watch_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "stop_account_idle_watch",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <Option<String>>::sse_decode(&mut deserializer);
+            let api_folder_name = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>(crate::api::stop_account_idle_watch(
+                        api_account_id,
+                        api_folder_name,
+                    ))?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__stream_scan_account_threats_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3272,6 +3309,52 @@ fn wire__crate__api__update_account_impl(
         },
     )
 }
+fn wire__crate__api__watch_account_idle_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "watch_account_idle",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            let api_folder_name = <String>::sse_decode(&mut deserializer);
+            let api_sink = <StreamSink<
+                crate::api::IdlePushEventDto,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::watch_account_idle(
+                            api_account_id,
+                            api_folder_name,
+                            api_sink,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 
 // Section: dart2rust
 
@@ -3280,6 +3363,16 @@ impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <String>::sse_decode(deserializer);
         return flutter_rust_bridge::for_generated::anyhow::anyhow!("{}", inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::api::IdlePushEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
     }
 }
 
@@ -3719,6 +3812,22 @@ impl SseDecode for i64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_i64::<NativeEndian>().unwrap()
+    }
+}
+
+impl SseDecode for crate::api::IdlePushEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_accountId = <String>::sse_decode(deserializer);
+        let mut var_folderName = <String>::sse_decode(deserializer);
+        let mut var_eventKind = <String>::sse_decode(deserializer);
+        let mut var_detail = <Option<String>>::sse_decode(deserializer);
+        return crate::api::IdlePushEventDto {
+            account_id: var_accountId,
+            folder_name: var_folderName,
+            event_kind: var_eventKind,
+            detail: var_detail,
+        };
     }
 }
 
@@ -4413,15 +4522,17 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         74 => wire__crate__api__set_sync_window_days_impl(port, ptr, rust_vec_len, data_len),
         75 => wire__crate__api__set_ui_preferences_json_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__stream_scan_account_threats_impl(port, ptr, rust_vec_len, data_len),
-        77 => {
+        76 => wire__crate__api__stop_account_idle_watch_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__stream_scan_account_threats_impl(port, ptr, rust_vec_len, data_len),
+        78 => {
             wire__crate__api__stream_search_account_server_impl(port, ptr, rust_vec_len, data_len)
         }
-        78 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__update_account_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__stream_sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__sync_account_calendars_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__sync_account_contacts_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__sync_account_folder_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__update_account_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__watch_account_idle_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4812,6 +4923,26 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FolderDto> for crate::api::Fo
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::IdlePushEventDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.account_id.into_into_dart().into_dart(),
+            self.folder_name.into_into_dart().into_dart(),
+            self.event_kind.into_into_dart().into_dart(),
+            self.detail.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::IdlePushEventDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::IdlePushEventDto>
+    for crate::api::IdlePushEventDto
+{
+    fn into_into_dart(self) -> crate::api::IdlePushEventDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::MailRuleDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -5110,6 +5241,15 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
 }
 
 impl SseEncode
+    for StreamSink<crate::api::IdlePushEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
     for StreamSink<crate::api::SyncStreamEventDto, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -5375,6 +5515,16 @@ impl SseEncode for i64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_i64::<NativeEndian>(self).unwrap();
+    }
+}
+
+impl SseEncode for crate::api::IdlePushEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.account_id, serializer);
+        <String>::sse_encode(self.folder_name, serializer);
+        <String>::sse_encode(self.event_kind, serializer);
+        <Option<String>>::sse_encode(self.detail, serializer);
     }
 }
 

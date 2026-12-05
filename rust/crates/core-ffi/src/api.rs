@@ -10,7 +10,10 @@ use core_crypto::MasterKey;
 use core_mailcow::{discover_mailcow_endpoints, run_live_diagnostics, MailcowApiClient};
 use core_mime::{html_to_plain_fallback, parse_email_bounded, preview_safe_document, sanitize_outgoing_html};
 use core_protocols::dav::{self, DavAuth, ParsedCalendarEvent, ParsedVCard};
-use core_protocols::imap::{self, FetchedRawMessage, ImapAuth, ImapStreamChunk, ThreatScanChunk};
+use core_protocols::imap::{
+    self, FetchedRawMessage, IdleWatchEvent, ImapAuth, ImapStreamChunk, ThreatScanChunk,
+    DEFAULT_IDLE_KEEPALIVE_SECS,
+};
 use core_protocols::oauth2::{
     self, OAuthProviderConfig, OAuthTokenBundle,
 };
@@ -28,13 +31,18 @@ use core_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 static STORE: OnceLock<RwLock<Option<Arc<EncryptedStore>>>> = OnceLock::new();
 static OAUTH_SESSIONS: OnceLock<Mutex<HashMap<String, PendingAuthSession>>> = OnceLock::new();
 static OAUTH_COMPLETED: OnceLock<Mutex<HashMap<String, CompletedOAuthMemory>>> = OnceLock::new();
+static IDLE_WATCHERS: OnceLock<Mutex<HashMap<(String, String), (u64, watch::Sender<bool>)>>> =
+    OnceLock::new();
+static IDLE_GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct PendingAuthSession {
     cfg: OAuthProviderConfig,
@@ -58,6 +66,15 @@ fn sessions_map() -> &'static Mutex<HashMap<String, PendingAuthSession>> {
 
 fn completed_map() -> &'static Mutex<HashMap<String, CompletedOAuthMemory>> {
     OAUTH_COMPLETED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn idle_watchers_map() -> &'static Mutex<HashMap<(String, String), (u64, watch::Sender<bool>)>> {
+    IDLE_WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn idle_backoff_secs(attempt: u32) -> u64 {
+    let shift = attempt.min(5);
+    (3u64.saturating_mul(1u64 << shift)).min(60)
 }
 
 fn get_store() -> Result<Arc<EncryptedStore>, String> {
@@ -958,6 +975,7 @@ pub fn update_account(
 /// (cascades folders, messages, FTS indexes, rules, PIM data, and shreds encrypted blobs).
 /// Does NOT delete messages on the remote mail server.
 pub fn delete_account(account_id: String) -> Result<bool, String> {
+    let _ = stop_account_idle_watch(Some(account_id.clone()), None);
     let store = get_store()?;
     store.delete_account(&account_id).map_err(|e| e.to_string())
 }
@@ -1166,6 +1184,241 @@ pub fn set_ui_preferences_json(json: String) -> Result<String, String> {
         .set_setting("ui_preferences_v1", &canonical)
         .map_err(|e| e.to_string())?;
     Ok(canonical)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdlePushEventDto {
+    pub account_id: String,
+    pub folder_name: String,
+    /// `"connected"` | `"mailbox_changed"` | `"reconnecting"` | `"unsupported"` | `"stopped"`
+    pub event_kind: String,
+    pub detail: Option<String>,
+}
+
+/// Immediately signal any active RFC 2177 IMAP IDLE watchers to send `DONE` + `LOGOUT` and exit.
+/// - `account_id = None` stops all watchers across all accounts.
+/// - `folder_name = None` stops all watchers for `account_id`.
+pub fn stop_account_idle_watch(account_id: Option<String>, folder_name: Option<String>) -> u32 {
+    let mut stopped = 0u32;
+    if let Ok(mut map) = idle_watchers_map().lock() {
+        let keys: Vec<(String, String)> = map
+            .keys()
+            .filter(|(aid, fname)| {
+                let acc_match = account_id.as_deref().map(|a| a == aid).unwrap_or(true);
+                let folder_match = folder_name.as_deref().map(|f| f == fname).unwrap_or(true);
+                acc_match && folder_match
+            })
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some((_, tx)) = map.remove(&k) {
+                let _ = tx.send(true);
+                stopped += 1;
+            }
+        }
+    }
+    stopped
+}
+
+/// Maintain a reconnecting, encrypted RFC 2177 IMAP `IDLE` push stream for `(account_id, folder_name)`.
+/// Refreshes OAuth2 tokens automatically before reconnecting, replaces any prior watcher for the
+/// same `(account_id, folder_name)`, and shuts down cleanly on `stop_account_idle_watch` or sink close.
+pub async fn watch_account_idle(
+    account_id: String,
+    folder_name: String,
+    sink: StreamSink<IdlePushEventDto>,
+) -> Result<(), String> {
+    let key = (account_id.clone(), folder_name.clone());
+    let gen_id = IDLE_GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    if let Ok(mut map) = idle_watchers_map().lock() {
+        if let Some((_, old_tx)) = map.insert(key.clone(), (gen_id, cancel_tx)) {
+            let _ = old_tx.send(true);
+        }
+    }
+
+    struct IdleRegistryGuard {
+        key: (String, String),
+        gen_id: u64,
+    }
+    impl Drop for IdleRegistryGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = idle_watchers_map().lock() {
+                if let Some((cur_gen, _)) = map.get(&self.key) {
+                    if *cur_gen == self.gen_id {
+                        map.remove(&self.key);
+                    }
+                }
+            }
+        }
+    }
+    let _guard = IdleRegistryGuard { key, gen_id };
+
+    let mut attempt: u32 = 0;
+
+    loop {
+        if *cancel_rx.borrow() {
+            let _ = sink.add(IdlePushEventDto {
+                account_id: account_id.clone(),
+                folder_name: folder_name.clone(),
+                event_kind: "stopped".into(),
+                detail: None,
+            });
+            return Ok(());
+        }
+
+        let store = match get_store() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = sink.add(IdlePushEventDto {
+                    account_id,
+                    folder_name,
+                    event_kind: "stopped".into(),
+                    detail: Some(e),
+                });
+                return Ok(());
+            }
+        };
+
+        let acc = match store
+            .list_accounts()
+            .ok()
+            .and_then(|list| list.into_iter().find(|a| a.id == account_id))
+        {
+            Some(a) => a,
+            None => {
+                let _ = sink.add(IdlePushEventDto {
+                    account_id,
+                    folder_name,
+                    event_kind: "stopped".into(),
+                    detail: Some("Account removed".into()),
+                });
+                return Ok(());
+            }
+        };
+
+        let imap_auth = match resolve_imap_and_smtp_auth(&store, &acc).await {
+            Ok((auth, _)) => auth,
+            Err(err) => {
+                if sink
+                    .add(IdlePushEventDto {
+                        account_id: account_id.clone(),
+                        folder_name: folder_name.clone(),
+                        event_kind: "reconnecting".into(),
+                        detail: Some(err),
+                    })
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let delay = idle_backoff_secs(attempt);
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => continue,
+                    _ = cancel_rx.changed() => return Ok(()),
+                }
+            }
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<IdleWatchEvent>(16);
+        let host_s = acc.imap_host.clone();
+        let port = acc.imap_port;
+        let user_s = acc.username.clone();
+        let folder_s = folder_name.clone();
+        let pin = acc.pinned_spki_sha256.clone();
+        let watcher_cancel = cancel_rx.clone();
+
+        let worker = tokio::spawn(async move {
+            imap::watch_folder_idle(
+                &host_s,
+                port,
+                &user_s,
+                &imap_auth,
+                &folder_s,
+                pin,
+                DEFAULT_IDLE_KEEPALIVE_SECS,
+                tx,
+                watcher_cancel,
+            )
+            .await
+        });
+
+        let mut unsupported = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                IdleWatchEvent::Connected => {
+                    attempt = 0;
+                    if sink
+                        .add(IdlePushEventDto {
+                            account_id: account_id.clone(),
+                            folder_name: folder_name.clone(),
+                            event_kind: "connected".into(),
+                            detail: Some(format!("{}:{}", acc.imap_host, acc.imap_port)),
+                        })
+                        .is_err()
+                    {
+                        drop(rx);
+                        let _ = worker.await;
+                        return Ok(());
+                    }
+                }
+                IdleWatchEvent::MailboxChanged { reason } => {
+                    if sink
+                        .add(IdlePushEventDto {
+                            account_id: account_id.clone(),
+                            folder_name: folder_name.clone(),
+                            event_kind: "mailbox_changed".into(),
+                            detail: Some(reason),
+                        })
+                        .is_err()
+                    {
+                        drop(rx);
+                        let _ = worker.await;
+                        return Ok(());
+                    }
+                }
+                IdleWatchEvent::Unsupported => {
+                    unsupported = true;
+                    let _ = sink.add(IdlePushEventDto {
+                        account_id: account_id.clone(),
+                        folder_name: folder_name.clone(),
+                        event_kind: "unsupported".into(),
+                        detail: Some("Server does not advertise RFC 2177 IDLE".into()),
+                    });
+                }
+            }
+        }
+
+        let worker_res = worker.await;
+        if unsupported || *cancel_rx.borrow() {
+            return Ok(());
+        }
+
+        let detail = match worker_res {
+            Ok(Ok(())) => Some("Connection closed; reconnecting".to_owned()),
+            Ok(Err(e)) => Some(e),
+            Err(join_err) => Some(format!("IDLE task error: {join_err}")),
+        };
+        if sink
+            .add(IdlePushEventDto {
+                account_id: account_id.clone(),
+                folder_name: folder_name.clone(),
+                event_kind: "reconnecting".into(),
+                detail,
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let delay = idle_backoff_secs(attempt);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
+            _ = cancel_rx.changed() => return Ok(()),
+        }
+    }
 }
 
 /// Real-time 2-pass streaming IMAP sync pushing folders, sub-second headers (for either a time window
@@ -5376,4 +5629,48 @@ pub async fn respond_to_calendar_invite(
     }
 
     Ok(format!("Updated event status to {norm_stat}"))
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_backoff_scales_and_caps_at_60s() {
+        assert_eq!(idle_backoff_secs(0), 3);
+        assert_eq!(idle_backoff_secs(1), 6);
+        assert_eq!(idle_backoff_secs(2), 12);
+        assert_eq!(idle_backoff_secs(3), 24);
+        assert_eq!(idle_backoff_secs(4), 48);
+        assert_eq!(idle_backoff_secs(5), 60);
+        assert_eq!(idle_backoff_secs(20), 60);
+    }
+
+    #[test]
+    fn stop_account_idle_watch_cancels_matching_entries() {
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
+        let (tx3, rx3) = watch::channel(false);
+        {
+            let mut map = idle_watchers_map().lock().unwrap();
+            map.insert(("acc-test-1".into(), "INBOX".into()), (9001, tx1));
+            map.insert(("acc-test-1".into(), "Alerts".into()), (9002, tx2));
+            map.insert(("acc-test-2".into(), "INBOX".into()), (9003, tx3));
+        }
+
+        assert_eq!(
+            stop_account_idle_watch(Some("acc-test-1".into()), Some("Alerts".into())),
+            1
+        );
+        assert!(!*rx1.borrow());
+        assert!(*rx2.borrow());
+        assert!(!*rx3.borrow());
+
+        assert_eq!(stop_account_idle_watch(Some("acc-test-1".into()), None), 1);
+        assert!(*rx1.borrow());
+        assert!(!*rx3.borrow());
+
+        assert_eq!(stop_account_idle_watch(Some("acc-test-2".into()), None), 1);
+        assert!(*rx3.borrow());
+    }
 }

@@ -106,6 +106,45 @@ enum MessageListViewMode {
   }
 }
 
+/// User-controllable periodic mailbox refresh interval (seconds).
+/// Works as a safety fallback alongside Live Push (IMAP IDLE) or as standalone polling.
+enum SyncRefreshInterval {
+  manual(0, 'Manual Only', 'Manual', 'Only refresh on demand (unless Live Push is enabled)'),
+  every30s(30, 'Every 30 sec', '30s', 'High-frequency refresh for time-sensitive inboxes'),
+  every1m(60, 'Every 1 min', '1m', 'Frequent periodic check'),
+  every3m(180, 'Every 3 min', '3m', 'Responsive background check'),
+  every5m(300, 'Every 5 min', '5m', 'Balanced default & Live Push fallback'),
+  every10m(600, 'Every 10 min', '10m', 'Low-traffic periodic check'),
+  every15m(900, 'Every 15 min', '15m', 'Battery-friendly interval'),
+  every30m(1800, 'Every 30 min', '30m', 'Minimal background polling');
+
+  const SyncRefreshInterval(
+    this.seconds,
+    this.label,
+    this.shortLabel,
+    this.description,
+  );
+  final int seconds;
+  final String label;
+  final String shortLabel;
+  final String description;
+
+  static SyncRefreshInterval fromName(String? raw) {
+    for (final v in values) {
+      if (v.name == raw) return v;
+    }
+    return SyncRefreshInterval.every5m;
+  }
+
+  static SyncRefreshInterval fromSeconds(int? secs) {
+    if (secs == null) return SyncRefreshInterval.every5m;
+    for (final v in values) {
+      if (v.seconds == secs) return v;
+    }
+    return SyncRefreshInterval.every5m;
+  }
+}
+
 /// Immutable thematic, typography, and layout preferences persisted in encrypted SQLCipher.
 class UiPreferences {
   const UiPreferences({
@@ -123,6 +162,8 @@ class UiPreferences {
     required this.listPaneWidth,
     required this.showListBadges,
     required this.showHeaderSecurityBadge,
+    required this.livePushEnabled,
+    required this.refreshInterval,
   });
 
   final MailThemePreset themePreset;
@@ -139,6 +180,8 @@ class UiPreferences {
   final double listPaneWidth;
   final bool showListBadges;
   final bool showHeaderSecurityBadge;
+  final bool livePushEnabled;
+  final SyncRefreshInterval refreshInterval;
 
   static bool detectIsDesktop() {
     try {
@@ -167,6 +210,8 @@ class UiPreferences {
       listPaneWidth: 390.0,
       showListBadges: true,
       showHeaderSecurityBadge: true,
+      livePushEnabled: true,
+      refreshInterval: SyncRefreshInterval.every5m,
     );
   }
 
@@ -211,6 +256,10 @@ class UiPreferences {
       listPaneWidth: readDouble('listPaneWidth', base.listPaneWidth, 300.0, 560.0),
       showListBadges: readBool('showListBadges', base.showListBadges),
       showHeaderSecurityBadge: readBool('showHeaderSecurityBadge', base.showHeaderSecurityBadge),
+      livePushEnabled: readBool('livePushEnabled', base.livePushEnabled),
+      refreshInterval: map['refreshIntervalSeconds'] is num
+          ? SyncRefreshInterval.fromSeconds((map['refreshIntervalSeconds'] as num).toInt())
+          : SyncRefreshInterval.fromName(map['refreshInterval'] as String?),
     );
   }
 
@@ -239,6 +288,9 @@ class UiPreferences {
         'listPaneWidth': listPaneWidth,
         'showListBadges': showListBadges,
         'showHeaderSecurityBadge': showHeaderSecurityBadge,
+        'livePushEnabled': livePushEnabled,
+        'refreshInterval': refreshInterval.name,
+        'refreshIntervalSeconds': refreshInterval.seconds,
       };
 
   String toJsonString() => jsonEncode(toJsonMap());
@@ -258,6 +310,8 @@ class UiPreferences {
     double? listPaneWidth,
     bool? showListBadges,
     bool? showHeaderSecurityBadge,
+    bool? livePushEnabled,
+    SyncRefreshInterval? refreshInterval,
   }) {
     return UiPreferences(
       themePreset: themePreset ?? this.themePreset,
@@ -274,6 +328,8 @@ class UiPreferences {
       listPaneWidth: (listPaneWidth ?? this.listPaneWidth).clamp(300.0, 560.0),
       showListBadges: showListBadges ?? this.showListBadges,
       showHeaderSecurityBadge: showHeaderSecurityBadge ?? this.showHeaderSecurityBadge,
+      livePushEnabled: livePushEnabled ?? this.livePushEnabled,
+      refreshInterval: refreshInterval ?? this.refreshInterval,
     );
   }
 }

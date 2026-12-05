@@ -31,7 +31,7 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   rust_api.EngineHealthDto? _health;
   List<rust_api.AccountDto> _accounts = [];
   rust_api.AccountDto? _activeAccount;
@@ -86,6 +86,272 @@ class _HomeShellState extends State<HomeShell> {
   Timer? _uiFlushTimer;
   final _searchCtrl = TextEditingController();
 
+  // Live Push (RFC 2177 IMAP IDLE) + Controllable Auto-Refresh state
+  final Map<String, StreamSubscription<rust_api.IdlePushEventDto>> _idleSubs = {};
+  final Map<String, String> _idleStates = {};
+  final Map<String, Timer> _idleDebounceTimers = {};
+  final Set<String> _bgSyncInFlight = {};
+  final Set<String> _accountsWithNewMail = {};
+  Timer? _autoRefreshTimer;
+  bool _resyncActivePending = false;
+  DateTime? _lastSyncedAt;
+  bool _appliedLivePushPref = true;
+  SyncRefreshInterval _appliedRefreshPref = SyncRefreshInterval.every5m;
+
+  bool _isRealAccount(rust_api.AccountDto acc) =>
+      acc.hasOauthTokens || acc.imapHost != 'mail.example.com';
+
+  String _idleKey(String accountId, String folderName) => '$accountId::$folderName';
+
+  bool get _activeAccountIdleConnected {
+    final acc = _activeAccount;
+    if (acc == null) return false;
+    final activeKey = _idleKey(acc.id, _activeFolderImapName);
+    final inboxKey = _idleKey(acc.id, 'INBOX');
+    return _idleStates[activeKey] == 'connected' || _idleStates[inboxKey] == 'connected';
+  }
+
+  int get _connectedIdleAccountCount {
+    final connectedAccounts = <String>{};
+    _idleStates.forEach((key, state) {
+      if (state == 'connected') {
+        final sep = key.indexOf('::');
+        if (sep > 0) connectedAccounts.add(key.substring(0, sep));
+      }
+    });
+    return connectedAccounts.length;
+  }
+
+  bool get _anyIdleConnecting =>
+      _idleStates.values.any((s) => s == 'connecting' || s == 'reconnecting');
+
+  bool get _allIdleUnsupported =>
+      _idleStates.isNotEmpty && _idleStates.values.every((s) => s == 'unsupported');
+
+  String _livePushSettingsBadge(UiPreferences prefs) {
+    if (!prefs.livePushEnabled) return 'Off';
+    final n = _connectedIdleAccountCount;
+    if (n > 0) {
+      return n == 1 ? 'Live Push Active' : 'Live Push Active ($n accounts)';
+    }
+    if (_allIdleUnsupported) {
+      return 'Server lacks IDLE (polling ${prefs.refreshInterval.shortLabel})';
+    }
+    if (_anyIdleConnecting) return 'Connecting…';
+    return 'Idle';
+  }
+
+  void _onUiPrefsChanged() {
+    final prefs = UiPreferencesController.instance.value;
+    if (prefs.livePushEnabled != _appliedLivePushPref ||
+        prefs.refreshInterval != _appliedRefreshPref) {
+      _reconcileSyncEngine();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _reconcileSyncEngine();
+      final acc = _activeAccount;
+      final stale = _lastSyncedAt == null ||
+          DateTime.now().difference(_lastSyncedAt!) > const Duration(seconds: 20);
+      if (acc != null && _isRealAccount(acc) && stale && !_syncing) {
+        _streamSyncActiveFolder(silent: true);
+      }
+    } else if (state == AppLifecycleState.paused) {
+      _autoRefreshTimer?.cancel();
+      _autoRefreshTimer = null;
+    }
+  }
+
+  void _reconcileSyncEngine() {
+    if (!mounted || _booting) return;
+    final prefs = UiPreferencesController.instance.value;
+    _appliedLivePushPref = prefs.livePushEnabled;
+    _appliedRefreshPref = prefs.refreshInterval;
+
+    // 1. Controllable periodic auto-refresh timer
+    _autoRefreshTimer?.cancel();
+    _autoRefreshTimer = null;
+    if (prefs.refreshInterval.seconds > 0 && _accounts.any(_isRealAccount)) {
+      _autoRefreshTimer = Timer.periodic(
+        Duration(seconds: prefs.refreshInterval.seconds),
+        (_) => _runScheduledRefresh(),
+      );
+    }
+
+    // 2. Per-account RFC 2177 IMAP IDLE live push watchers
+    final desiredKeys = <String>{};
+    if (prefs.livePushEnabled) {
+      for (final acc in _accounts) {
+        if (!_isRealAccount(acc)) continue;
+        desiredKeys.add(_idleKey(acc.id, 'INBOX'));
+      }
+      final active = _activeAccount;
+      if (active != null &&
+          _isRealAccount(active) &&
+          _activeFolderImapName.toUpperCase() != 'INBOX') {
+        desiredKeys.add(_idleKey(active.id, _activeFolderImapName));
+      }
+    }
+
+    final toRemove = _idleSubs.keys.where((k) => !desiredKeys.contains(k)).toList();
+    for (final key in toRemove) {
+      _idleSubs.remove(key)?.cancel();
+      _idleStates.remove(key);
+      _idleDebounceTimers.remove(key)?.cancel();
+      final sep = key.indexOf('::');
+      if (sep > 0) {
+        final aid = key.substring(0, sep);
+        final fname = key.substring(sep + 2);
+        rust_api.stopAccountIdleWatch(accountId: aid, folderName: fname).ignore();
+      }
+    }
+
+    for (final key in desiredKeys) {
+      if (_idleSubs.containsKey(key)) continue;
+      final sep = key.indexOf('::');
+      if (sep <= 0) continue;
+      final aid = key.substring(0, sep);
+      final fname = key.substring(sep + 2);
+      _idleStates[key] = 'connecting';
+      final stream = rust_api.watchAccountIdle(accountId: aid, folderName: fname);
+      _idleSubs[key] = stream.listen(
+        (ev) {
+          if (!mounted) return;
+          switch (ev.eventKind) {
+            case 'connected':
+              if (_idleStates[key] != 'connected') {
+                setState(() => _idleStates[key] = 'connected');
+              }
+              break;
+            case 'reconnecting':
+              if (_idleStates[key] != 'reconnecting') {
+                setState(() => _idleStates[key] = 'reconnecting');
+              }
+              break;
+            case 'unsupported':
+              if (_idleStates[key] != 'unsupported') {
+                setState(() => _idleStates[key] = 'unsupported');
+              }
+              break;
+            case 'mailbox_changed':
+              _schedulePushSync(aid, fname);
+              break;
+            case 'stopped':
+              _idleStates.remove(key);
+              break;
+          }
+        },
+        onError: (_) {
+          if (!mounted) return;
+          if (_idleStates.containsKey(key)) {
+            setState(() => _idleStates[key] = 'reconnecting');
+          }
+        },
+        onDone: () {
+          _idleSubs.remove(key);
+        },
+      );
+    }
+
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _stopAllIdleWatchers({required bool notifyRust}) {
+    for (final sub in _idleSubs.values) {
+      sub.cancel();
+    }
+    _idleSubs.clear();
+    _idleStates.clear();
+    for (final t in _idleDebounceTimers.values) {
+      t.cancel();
+    }
+    _idleDebounceTimers.clear();
+    if (notifyRust) {
+      rust_api.stopAccountIdleWatch().ignore();
+    }
+  }
+
+  void _schedulePushSync(String accountId, String folderName) {
+    final key = _idleKey(accountId, folderName);
+    _idleDebounceTimers[key]?.cancel();
+    _idleDebounceTimers[key] = Timer(const Duration(milliseconds: 450), () {
+      _idleDebounceTimers.remove(key);
+      if (!mounted) return;
+      _handlePushMailboxChanged(accountId, folderName);
+    });
+  }
+
+  Future<void> _handlePushMailboxChanged(String accountId, String folderName) async {
+    final active = _activeAccount;
+    if (active != null &&
+        active.id == accountId &&
+        folderName.toUpperCase() == _activeFolderImapName.toUpperCase()) {
+      if (_syncing) {
+        _resyncActivePending = true;
+      } else {
+        await _streamSyncActiveFolder(silent: true);
+      }
+      return;
+    }
+    await _syncBackgroundFolder(accountId, folderName, markNewMailBadge: true);
+  }
+
+  Future<void> _syncBackgroundFolder(
+    String accountId,
+    String folderName, {
+    required bool markNewMailBadge,
+  }) async {
+    final key = _idleKey(accountId, folderName);
+    if (_bgSyncInFlight.contains(key)) return;
+    _bgSyncInFlight.add(key);
+    try {
+      final outcome = await rust_api.syncAccountFolder(
+        accountId: accountId,
+        folderName: folderName,
+        limit: 25,
+      );
+      if (!mounted) return;
+      if (_activeAccount?.id == accountId) {
+        final updatedFolders = await rust_api.listAccountFolders(accountId: accountId);
+        if (!mounted || _activeAccount?.id != accountId) return;
+        setState(() => _folders = updatedFolders);
+      } else if (markNewMailBadge && outcome.messagesSynced > 0) {
+        setState(() => _accountsWithNewMail.add(accountId));
+      }
+    } catch (_) {
+      // Quiet background sync — retry on next push or interval tick.
+    } finally {
+      _bgSyncInFlight.remove(key);
+    }
+  }
+
+  Future<void> _runScheduledRefresh() async {
+    if (!mounted || _booting) return;
+    await _syncAllAccountsNow(silent: true);
+  }
+
+  Future<void> _syncAllAccountsNow({required bool silent}) async {
+    final active = _activeAccount;
+    if (active != null && _isRealAccount(active) && !_syncing) {
+      unawaited(_streamSyncActiveFolder(silent: silent));
+    }
+    for (final acc in _accounts) {
+      if (!_isRealAccount(acc)) continue;
+      if (active != null && acc.id == active.id) {
+        if (_activeFolderImapName.toUpperCase() != 'INBOX') {
+          unawaited(_syncBackgroundFolder(acc.id, 'INBOX', markNewMailBadge: false));
+        }
+        continue;
+      }
+      unawaited(_syncBackgroundFolder(acc.id, 'INBOX', markNewMailBadge: false));
+    }
+  }
+
   void _resetMessageBuffer(List<rust_api.MessageSummaryDto> initial) {
     _uiFlushTimer?.cancel();
     _uiFlushTimer = null;
@@ -136,11 +402,17 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    UiPreferencesController.instance.addListener(_onUiPrefsChanged);
     _bootstrap();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    UiPreferencesController.instance.removeListener(_onUiPrefsChanged);
+    _stopAllIdleWatchers(notifyRust: true);
+    _autoRefreshTimer?.cancel();
     _syncSub?.cancel();
     _searchSub?.cancel();
     _uiFlushTimer?.cancel();
@@ -180,11 +452,13 @@ class _HomeShellState extends State<HomeShell> {
         _booting = false;
       });
       // Automatically stream fresh mail in background if an active real account is configured
-      if (active != null && (active.hasOauthTokens || active.imapHost != 'mail.example.com')) {
-        _streamSyncActiveFolder();
+      if (active != null && _isRealAccount(active)) {
+        _streamSyncActiveFolder(silent: true);
         // Warm Outlook-style remembered contacts from Sent folder + CardDAV silently in background
         rust_api.syncAccountContacts(accountId: active.id).ignore();
       }
+      // Start RFC 2177 IMAP IDLE live push watchers & periodic auto-refresh timer
+      _reconcileSyncEngine();
       // Silently check GitHub Releases for a newer signed MailMaster build
       _checkForUpdates(silent: true);
     } catch (e) {
@@ -285,6 +559,7 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {
       _activeAccount = acc;
       _activeFolderImapName = folder;
+      _accountsWithNewMail.remove(acc.id);
       _folders = folders;
       _resetMessageBuffer(msgs);
       _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
@@ -297,8 +572,9 @@ class _HomeShellState extends State<HomeShell> {
         _navIndex = 0;
       }
     });
-    if (autoSync && (acc.hasOauthTokens || acc.imapHost != 'mail.example.com')) {
-      _streamSyncActiveFolder();
+    _reconcileSyncEngine();
+    if (autoSync && _isRealAccount(acc)) {
+      _streamSyncActiveFolder(silent: true);
       rust_api.syncAccountContacts(accountId: acc.id).ignore();
     }
   }
@@ -332,6 +608,7 @@ class _HomeShellState extends State<HomeShell> {
         _activeAccount = updated;
       }
     });
+    _reconcileSyncEngine();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Updated account settings for ${updated.email}')),
     );
@@ -363,7 +640,11 @@ class _HomeShellState extends State<HomeShell> {
 
     final remaining = await rust_api.listAccounts();
     if (!mounted) return true;
-    setState(() => _accounts = remaining);
+    setState(() {
+      _accounts = remaining;
+      _accountsWithNewMail.remove(account.id);
+    });
+    _reconcileSyncEngine();
 
     if (wasActive) {
       if (remaining.isNotEmpty) {
@@ -432,18 +713,21 @@ class _HomeShellState extends State<HomeShell> {
   /// Real-time 2-pass streaming IMAP sync:
   /// Pass 1 streams headers for the configured time window (e.g. 90d) or Entire Mailbox (0)
   /// newest-first in <1s; Pass 2 streams full bodies & threat reports for uncached messages.
-  Future<void> _streamSyncActiveFolder() async {
+  Future<void> _streamSyncActiveFolder({bool silent = false}) async {
     final acc = _activeAccount;
     if (acc == null) {
-      await _openAddAccount();
+      if (!silent) {
+        await _openAddAccount();
+      }
       return;
     }
     await _syncSub?.cancel();
     if (!mounted) return;
     setState(() {
       _syncing = true;
-      _syncStatusText =
-          'Connecting to ${acc.imapHost}:${acc.imapPort} (${_syncWindowLabel(_syncWindowDays)})…';
+      _syncStatusText = silent
+          ? 'Refreshing $_activeFolderImapName…'
+          : 'Connecting to ${acc.imapHost}:${acc.imapPort} (${_syncWindowLabel(_syncWindowDays)})…';
     });
 
     final stream = rust_api.streamSyncAccountFolder(
@@ -490,14 +774,19 @@ class _HomeShellState extends State<HomeShell> {
               _flushMessageBuffer();
               await _reloadActiveFolderFromVault();
             }
+            _lastSyncedAt = DateTime.now();
             setState(() {
               _syncing = false;
               _syncStatusText = null;
             });
-            if (event.statusText != null && mounted) {
+            if (!silent && event.statusText != null && mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(content: Text(event.statusText!)),
               );
+            }
+            if (_resyncActivePending && mounted) {
+              _resyncActivePending = false;
+              unawaited(_streamSyncActiveFolder(silent: true));
             }
             break;
           case 'error':
@@ -505,7 +794,7 @@ class _HomeShellState extends State<HomeShell> {
               _syncing = false;
               _syncStatusText = null;
             });
-            if (event.statusText != null && mounted) {
+            if (!silent && event.statusText != null && mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   backgroundColor: MailMasterTheme.criticalRed,
@@ -522,12 +811,14 @@ class _HomeShellState extends State<HomeShell> {
           _syncing = false;
           _syncStatusText = null;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            backgroundColor: MailMasterTheme.criticalRed,
-            content: Text('IMAP Sync error: $err'),
-          ),
-        );
+        if (!silent) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: MailMasterTheme.criticalRed,
+              content: Text('IMAP Sync error: $err'),
+            ),
+          );
+        }
       },
       onDone: () {
         if (!mounted) return;
@@ -1188,9 +1479,12 @@ class _HomeShellState extends State<HomeShell> {
                 color: (_searchExpanded || _activeSearchQuery.isNotEmpty) ? palette.accent : null,
               ),
             ),
+          _buildRefreshControlPill(prefs, palette),
           IconButton(
-            tooltip: 'Sync Live IMAP',
-            onPressed: _syncing ? null : _streamSyncActiveFolder,
+            tooltip: _lastSyncedAt != null
+                ? 'Sync Live IMAP (last checked ${DateFormat.jm().format(_lastSyncedAt!)})'
+                : 'Sync Live IMAP',
+            onPressed: _syncing ? null : () => _streamSyncActiveFolder(silent: false),
             icon: _syncing
                 ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.sync_rounded, size: 21),
@@ -1438,10 +1732,43 @@ class _HomeShellState extends State<HomeShell> {
                       visualDensity: VisualDensity.compact,
                       contentPadding: const EdgeInsets.only(left: 14, right: 4),
                       selected: _activeAccount?.id == a.id,
-                      leading: Icon(
-                        a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
-                        size: 18,
-                        color: palette.accent,
+                      leading: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(
+                            a.accountKind == 'mailcow' ? Icons.verified_user : Icons.mail_outline,
+                            size: 18,
+                            color: palette.accent,
+                          ),
+                          if (_accountsWithNewMail.contains(a.id))
+                            Positioned(
+                              right: -3,
+                              top: -3,
+                              child: Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: palette.accent,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: palette.surface, width: 1.2),
+                                ),
+                              ),
+                            )
+                          else if (_idleStates[_idleKey(a.id, 'INBOX')] == 'connected')
+                            Positioned(
+                              right: -2,
+                              bottom: -2,
+                              child: Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: MailMasterTheme.safeGreen,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: palette.surface, width: 1.0),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                       title: Text(a.email, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
                       subtitle: Text(
@@ -1636,7 +1963,132 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  Widget _buildRefreshControlPill(UiPreferences prefs, MailMasterPalette palette) {
+    final pushLive = prefs.livePushEnabled && _activeAccountIdleConnected;
+    final pushConnecting = prefs.livePushEnabled && !pushLive && _anyIdleConnecting;
+    final dotColor = pushLive
+        ? MailMasterTheme.safeGreen
+        : (pushConnecting
+            ? MailMasterTheme.warnAmber
+            : (prefs.refreshInterval.seconds > 0 ? palette.accent : palette.textMuted));
+    final pillText = pushLive
+        ? 'Live'
+        : (pushConnecting
+            ? 'Live…'
+            : (prefs.refreshInterval.seconds > 0 ? prefs.refreshInterval.shortLabel : 'Manual'));
+
+    return PopupMenuButton<String>(
+      tooltip: prefs.livePushEnabled
+          ? 'Live Push (IMAP IDLE) • Fallback: ${prefs.refreshInterval.label}'
+          : 'Auto-Refresh: ${prefs.refreshInterval.label}',
+      onSelected: (value) {
+        final ctrl = UiPreferencesController.instance;
+        if (value == 'toggle_push') {
+          ctrl.update(prefs.copyWith(livePushEnabled: !prefs.livePushEnabled));
+        } else if (value == 'sync_all') {
+          _syncAllAccountsNow(silent: false);
+        } else if (value.startsWith('interval:')) {
+          final name = value.substring('interval:'.length);
+          ctrl.update(prefs.copyWith(refreshInterval: SyncRefreshInterval.fromName(name)));
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          value: 'toggle_push',
+          child: Row(
+            children: [
+              Icon(
+                prefs.livePushEnabled ? Icons.bolt_rounded : Icons.bolt_outlined,
+                size: 17,
+                color: prefs.livePushEnabled ? MailMasterTheme.safeGreen : palette.textMuted,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      prefs.livePushEnabled ? 'Live Push (IMAP IDLE): ON' : 'Live Push (IMAP IDLE): OFF',
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                    Text(
+                      _livePushSettingsBadge(prefs),
+                      style: TextStyle(fontSize: 11, color: palette.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 8),
+        ...SyncRefreshInterval.values.map(
+          (interval) => PopupMenuItem<String>(
+            value: 'interval:${interval.name}',
+            child: Row(
+              children: [
+                Icon(
+                  interval == prefs.refreshInterval
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                  size: 16,
+                  color: interval == prefs.refreshInterval ? palette.accent : palette.textMuted,
+                ),
+                const SizedBox(width: 8),
+                Text(interval.label, style: const TextStyle(fontSize: 13)),
+              ],
+            ),
+          ),
+        ),
+        const PopupMenuDivider(height: 8),
+        const PopupMenuItem<String>(
+          value: 'sync_all',
+          child: Row(
+            children: [
+              Icon(Icons.sync_rounded, size: 16),
+              SizedBox(width: 8),
+              Text('Sync All Accounts Now', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+      ],
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 11, horizontal: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: palette.surfaceElevated,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: pushLive ? MailMasterTheme.safeGreen.withValues(alpha: 0.55) : palette.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              pillText,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            Icon(Icons.arrow_drop_down_rounded, size: 15, color: palette.textSecondary),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildSettingsPane() {
+    final prefs = UiPreferencesController.instance.value;
     return SettingsView(
       accounts: _accounts,
       activeAccountId: _activeAccount?.id,
@@ -1645,6 +2097,9 @@ class _HomeShellState extends State<HomeShell> {
       onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
       syncWindowDays: _syncWindowDays,
       onChangeSyncWindow: _changeSyncWindow,
+      livePushStatusText: _livePushSettingsBadge(prefs),
+      livePushConnected: prefs.livePushEnabled && _connectedIdleAccountCount > 0,
+      onSyncAllNow: () => _syncAllAccountsNow(silent: false),
       onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
       currentVersion: _health?.engineVersion,
       updateInfo: _updateInfo,
@@ -1927,6 +2382,70 @@ class _HomeShellState extends State<HomeShell> {
                                   const SizedBox(width: 4),
                                   Text(
                                     'Window: ${_syncWindowLabel(_syncWindowDays)}',
+                                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                                  ),
+                                  const Icon(Icons.arrow_drop_down, size: 15),
+                                ],
+                              ),
+                            ),
+                          ),
+                          PopupMenuButton<SyncRefreshInterval>(
+                            tooltip: 'Choose how often MailMaster auto-refreshes mailboxes',
+                            onSelected: (interval) {
+                              final cur = UiPreferencesController.instance.value;
+                              UiPreferencesController.instance.update(
+                                cur.copyWith(refreshInterval: interval),
+                              );
+                            },
+                            itemBuilder: (_) {
+                              final curInterval = UiPreferencesController.instance.value.refreshInterval;
+                              return SyncRefreshInterval.values
+                                  .map(
+                                    (interval) => PopupMenuItem<SyncRefreshInterval>(
+                                      value: interval,
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            interval == curInterval
+                                                ? Icons.radio_button_checked
+                                                : Icons.radio_button_off,
+                                            size: 16,
+                                            color: interval == curInterval
+                                                ? MailMasterTheme.accentCyan
+                                                : Colors.white54,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(interval.label),
+                                        ],
+                                      ),
+                                    ),
+                                  )
+                                  .toList();
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: MailMasterTheme.surfaceDark,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: MailMasterTheme.borderDark),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    UiPreferencesController.instance.value.livePushEnabled
+                                        ? Icons.bolt_rounded
+                                        : Icons.schedule_rounded,
+                                    size: 14,
+                                    color: UiPreferencesController.instance.value.livePushEnabled
+                                        ? MailMasterTheme.safeGreen
+                                        : MailMasterTheme.accentCyan,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    UiPreferencesController.instance.value.livePushEnabled
+                                        ? 'Push + ${UiPreferencesController.instance.value.refreshInterval.shortLabel}'
+                                        : 'Refresh: ${UiPreferencesController.instance.value.refreshInterval.shortLabel}',
                                     style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
                                   ),
                                   const Icon(Icons.arrow_drop_down, size: 15),

@@ -16,6 +16,9 @@ class SettingsView extends StatelessWidget {
     this.onDeleteAccount,
     this.syncWindowDays,
     this.onChangeSyncWindow,
+    this.livePushStatusText,
+    this.livePushConnected = false,
+    this.onSyncAllNow,
     this.onOpenSpamSettings,
     this.currentVersion,
     this.updateInfo,
@@ -32,6 +35,9 @@ class SettingsView extends StatelessWidget {
   final ValueChanged<rust_api.AccountDto>? onDeleteAccount;
   final int? syncWindowDays;
   final ValueChanged<int>? onChangeSyncWindow;
+  final String? livePushStatusText;
+  final bool livePushConnected;
+  final VoidCallback? onSyncAllNow;
   final VoidCallback? onOpenSpamSettings;
   final String? currentVersion;
   final rust_api.AppUpdateInfoDto? updateInfo;
@@ -580,55 +586,143 @@ class SettingsView extends StatelessWidget {
                   ),
                 ),
 
-                // Section 5: Sync & Security Shortcuts (when callbacks provided)
-                if (onChangeSyncWindow != null || onOpenSpamSettings != null) ...[
-                  const SizedBox(height: 16),
-                  _buildSectionCard(
-                    palette: palette,
-                    icon: Icons.security_rounded,
-                    title: 'Mailbox Sync & Spam Feedback',
-                    subtitle: 'Quick access to rolling IMAP history window and external spam reporting.',
-                    child: Wrap(
-                      spacing: 12,
-                      runSpacing: 10,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (onChangeSyncWindow != null && syncWindowDays != null)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'Default IMAP Sync Window:',
-                                style: TextStyle(fontSize: 13, color: palette.textSecondary),
-                              ),
+                // Section 5: Live Push, Auto-Refresh & Sync Controls
+                const SizedBox(height: 16),
+                _buildSectionCard(
+                  palette: palette,
+                  icon: Icons.sync_rounded,
+                  title: 'Live Push & Mailbox Refresh',
+                  subtitle:
+                      'Receive instant server-pushed updates (RFC 2177 IMAP IDLE) and control how often MailMaster refreshes all accounts.',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Row(
+                          children: [
+                            const Flexible(
+                              child: Text('Live Push Updates (IMAP IDLE)'),
+                            ),
+                            if (livePushStatusText != null && livePushStatusText!.isNotEmpty) ...[
                               const SizedBox(width: 8),
-                              DropdownButton<int>(
-                                value: const [30, 90, 180, 365, 0].contains(syncWindowDays)
-                                    ? syncWindowDays
-                                    : 90,
-                                items: const [
-                                  DropdownMenuItem(value: 30, child: Text('Last 30 Days')),
-                                  DropdownMenuItem(value: 90, child: Text('Last 3 Months')),
-                                  DropdownMenuItem(value: 180, child: Text('Last 6 Months')),
-                                  DropdownMenuItem(value: 365, child: Text('Last 1 Year')),
-                                  DropdownMenuItem(value: 0, child: Text('Entire Mailbox')),
-                                ],
-                                onChanged: (v) {
-                                  if (v != null) onChangeSyncWindow!(v);
-                                },
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: (livePushConnected
+                                          ? MailMasterTheme.safeGreen
+                                          : palette.textMuted)
+                                      .withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: (livePushConnected
+                                            ? MailMasterTheme.safeGreen
+                                            : palette.border)
+                                        .withValues(alpha: 0.55),
+                                  ),
+                                ),
+                                child: Text(
+                                  livePushStatusText!,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: livePushConnected
+                                        ? MailMasterTheme.safeGreen
+                                        : palette.textSecondary,
+                                  ),
+                                ),
                               ),
                             ],
-                          ),
-                        if (onOpenSpamSettings != null)
-                          OutlinedButton.icon(
-                            onPressed: onOpenSpamSettings,
-                            icon: const Icon(Icons.report_gmailerrorred_outlined, size: 17),
-                            label: const Text('Configure Spam Feedback (SpamCop / ARF / AbuseIPDB)'),
-                          ),
+                          ],
+                        ),
+                        subtitle: const Text(
+                          'Keeps an encrypted IDLE connection open per account so every client updates within seconds when the server receives mail.',
+                        ),
+                        value: prefs.livePushEnabled,
+                        onChanged: (v) => apply(prefs.copyWith(livePushEnabled: v)),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'Auto-Refresh Interval',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: SyncRefreshInterval.values.map((interval) {
+                          final selected = prefs.refreshInterval == interval;
+                          return ChoiceChip(
+                            selected: selected,
+                            onSelected: (_) => apply(prefs.copyWith(refreshInterval: interval)),
+                            label: Text(interval.label),
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        prefs.livePushEnabled && prefs.refreshInterval != SyncRefreshInterval.manual
+                            ? '${prefs.refreshInterval.description} — runs as a periodic safety net alongside Live Push.'
+                            : prefs.refreshInterval.description,
+                        style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                      ),
+                      if (onChangeSyncWindow != null || onOpenSpamSettings != null || onSyncAllNow != null) ...[
+                        const SizedBox(height: 14),
+                        Divider(height: 1, color: palette.border),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 10,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (onChangeSyncWindow != null && syncWindowDays != null)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'IMAP History Window:',
+                                    style: TextStyle(fontSize: 13, color: palette.textSecondary),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  DropdownButton<int>(
+                                    value: const [30, 90, 180, 365, 0].contains(syncWindowDays)
+                                        ? syncWindowDays
+                                        : 90,
+                                    items: const [
+                                      DropdownMenuItem(value: 30, child: Text('Last 30 Days')),
+                                      DropdownMenuItem(value: 90, child: Text('Last 3 Months')),
+                                      DropdownMenuItem(value: 180, child: Text('Last 6 Months')),
+                                      DropdownMenuItem(value: 365, child: Text('Last 1 Year')),
+                                      DropdownMenuItem(value: 0, child: Text('Entire Mailbox')),
+                                    ],
+                                    onChanged: (v) {
+                                      if (v != null) onChangeSyncWindow!(v);
+                                    },
+                                  ),
+                                ],
+                              ),
+                            if (onSyncAllNow != null)
+                              FilledButton.tonalIcon(
+                                onPressed: onSyncAllNow,
+                                icon: const Icon(Icons.sync_rounded, size: 16),
+                                label: const Text('Sync All Accounts Now'),
+                              ),
+                            if (onOpenSpamSettings != null)
+                              OutlinedButton.icon(
+                                onPressed: onOpenSpamSettings,
+                                icon: const Icon(Icons.report_gmailerrorred_outlined, size: 17),
+                                label: const Text('Configure Spam Feedback (SpamCop / ARF / AbuseIPDB)'),
+                              ),
+                          ],
+                        ),
                       ],
-                    ),
+                    ],
                   ),
-                ],
+                ),
 
                 // Section 6: Application Updates (GitHub Releases)
                 if (onCheckForUpdates != null || currentVersion != null || updateInfo != null) ...[

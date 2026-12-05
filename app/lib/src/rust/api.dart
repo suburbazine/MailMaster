@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -233,6 +233,26 @@ Future<String> getUiPreferencesJson() =>
 /// Validate and persist the user's theme, typography, and layout preferences JSON in encrypted `app_settings`.
 Future<String> setUiPreferencesJson({required String json}) =>
     MailMasterBridge.instance.api.crateApiSetUiPreferencesJson(json: json);
+
+/// Immediately signal any active RFC 2177 IMAP IDLE watchers to send `DONE` + `LOGOUT` and exit.
+/// - `account_id = None` stops all watchers across all accounts.
+/// - `folder_name = None` stops all watchers for `account_id`.
+Future<int> stopAccountIdleWatch({String? accountId, String? folderName}) =>
+    MailMasterBridge.instance.api.crateApiStopAccountIdleWatch(
+      accountId: accountId,
+      folderName: folderName,
+    );
+
+/// Maintain a reconnecting, encrypted RFC 2177 IMAP `IDLE` push stream for `(account_id, folder_name)`.
+/// Refreshes OAuth2 tokens automatically before reconnecting, replaces any prior watcher for the
+/// same `(account_id, folder_name)`, and shuts down cleanly on `stop_account_idle_watch` or sink close.
+Stream<IdlePushEventDto> watchAccountIdle({
+  required String accountId,
+  required String folderName,
+}) => MailMasterBridge.instance.api.crateApiWatchAccountIdle(
+  accountId: accountId,
+  folderName: folderName,
+);
 
 /// Real-time 2-pass streaming IMAP sync pushing folders, sub-second headers (for either a time window
 /// like 90 days or `0` = Entire Mailbox), and newest-first threat-scanned bodies via `StreamSink`.
@@ -1599,6 +1619,39 @@ class FolderDto {
           role == other.role &&
           unreadCount == other.unreadCount &&
           totalCount == other.totalCount;
+}
+
+class IdlePushEventDto {
+  final String accountId;
+  final String folderName;
+
+  /// `"connected"` | `"mailbox_changed"` | `"reconnecting"` | `"unsupported"` | `"stopped"`
+  final String eventKind;
+  final String? detail;
+
+  const IdlePushEventDto({
+    required this.accountId,
+    required this.folderName,
+    required this.eventKind,
+    this.detail,
+  });
+
+  @override
+  int get hashCode =>
+      accountId.hashCode ^
+      folderName.hashCode ^
+      eventKind.hashCode ^
+      detail.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IdlePushEventDto &&
+          runtimeType == other.runtimeType &&
+          accountId == other.accountId &&
+          folderName == other.folderName &&
+          eventKind == other.eventKind &&
+          detail == other.detail;
 }
 
 class MailRuleDto {

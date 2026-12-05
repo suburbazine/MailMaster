@@ -26,6 +26,10 @@ abstract class MailMasterBridgeApiImplPlatform
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
+  RustStreamSink<IdlePushEventDto>
+  dco_decode_StreamSink_idle_push_event_dto_Sse(dynamic raw);
+
+  @protected
   RustStreamSink<SyncStreamEventDto>
   dco_decode_StreamSink_sync_stream_event_dto_Sse(dynamic raw);
 
@@ -122,6 +126,9 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  IdlePushEventDto dco_decode_idle_push_event_dto(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -242,6 +249,10 @@ abstract class MailMasterBridgeApiImplPlatform
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<IdlePushEventDto>
+  sse_decode_StreamSink_idle_push_event_dto_Sse(SseDeserializer deserializer);
+
+  @protected
   RustStreamSink<SyncStreamEventDto>
   sse_decode_StreamSink_sync_stream_event_dto_Sse(SseDeserializer deserializer);
 
@@ -356,6 +367,9 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  IdlePushEventDto sse_decode_idle_push_event_dto(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -506,6 +520,12 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_StreamSink_idle_push_event_dto_Sse(
+    RustStreamSink<IdlePushEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_sync_stream_event_dto_Sse(
     RustStreamSink<SyncStreamEventDto> self,
     SseSerializer serializer,
@@ -651,6 +671,12 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_idle_push_event_dto(
+    IdlePushEventDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);

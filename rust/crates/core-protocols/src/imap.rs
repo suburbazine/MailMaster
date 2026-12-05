@@ -10,12 +10,14 @@
 
 use crate::oauth2::{build_oauthbearer_payload, build_xoauth2_payload};
 use crate::tls::{connect_implicit_tls, TlsHandshakeInfo};
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::imap_proto::{MailboxDatum, Response};
 use chrono::{Datelike, Duration, Utc};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::client::TlsStream;
 
 #[derive(Debug, Clone)]
@@ -1457,9 +1459,220 @@ pub async fn fetch_full_messages_by_uids(
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleWatchEvent {
+    /// Persistent RFC 2177 IMAP IDLE connection is live on the selected folder.
+    Connected,
+    /// Server pushed a mailbox change (`new_mail`, `recent`, `expunge`, `flags_changed`).
+    MailboxChanged { reason: String },
+    /// Server does not advertise RFC 2177 `IDLE`; caller should rely on periodic polling.
+    Unsupported,
+}
+
+/// Default RFC 2177 IDLE renewal interval (14 minutes — well under the 29-minute RFC limit
+/// and typical 15-minute NAT/firewall idle socket timeouts).
+pub const DEFAULT_IDLE_KEEPALIVE_SECS: u64 = 14 * 60;
+
+/// Classify an unsolicited IMAP `Response` received during `IDLE` into a push reason.
+/// Returns `None` for benign keepalives/status notices (`* OK Still here`, continuations, etc.).
+pub fn classify_idle_response(resp: &Response<'_>) -> Option<&'static str> {
+    match resp {
+        Response::MailboxData(MailboxDatum::Exists(_)) => Some("new_mail"),
+        Response::MailboxData(MailboxDatum::Recent(_)) => Some("recent"),
+        Response::Expunge(_) | Response::Vanished { .. } => Some("expunge"),
+        Response::Fetch(_, _) | Response::MailboxData(MailboxDatum::GmailLabels(_)) => {
+            Some("flags_changed")
+        }
+        _ => None,
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow_and_update() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Maintain an encrypted RFC 2177 IMAP `IDLE` session on `folder_name`, forwarding server-pushed
+/// mailbox updates immediately over `tx`. Renews `IDLE` with `DONE` + `NOOP` every
+/// `keepalive_secs` and shuts down politely when `cancel_rx` signals `true` or `tx` closes.
+#[allow(clippy::too_many_arguments)]
+pub async fn watch_folder_idle(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    pinned_cert_sha256: Option<String>,
+    keepalive_secs: u64,
+    tx: mpsc::Sender<IdleWatchEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    if *cancel_rx.borrow() || tx.is_closed() {
+        return Ok(());
+    }
+
+    let (mut session, _) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+
+    let caps = tokio::time::timeout(std::time::Duration::from_secs(15), session.capabilities())
+        .await
+        .map_err(|_| format!("IMAP CAPABILITY timed out on {host}:{port}"))?
+        .map_err(|e| format!("IMAP CAPABILITY failed: {e}"))?;
+    if !caps.has_str("IDLE") {
+        let _ = tx.send(IdleWatchEvent::Unsupported).await;
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.select(folder_name),
+    )
+    .await
+    .map_err(|_| format!("IMAP SELECT {folder_name} timed out"))?
+    .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+
+    if tx.send(IdleWatchEvent::Connected).await.is_err() {
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    let effective_keepalive = keepalive_secs.clamp(60, 28 * 60);
+
+    loop {
+        if *cancel_rx.borrow() || tx.is_closed() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.logout()).await;
+            return Ok(());
+        }
+
+        let mut idle = session.idle();
+        tokio::time::timeout(std::time::Duration::from_secs(20), idle.init())
+            .await
+            .map_err(|_| format!("IMAP IDLE init timed out on {host}:{port}"))?
+            .map_err(|e| format!("IMAP IDLE init failed: {e}"))?;
+
+        enum IdleStep {
+            Event(Result<IdleResponse, async_imap::error::Error>),
+            Cancelled,
+        }
+
+        let step = {
+            let (wait_fut, stop_src) =
+                idle.wait_with_timeout(std::time::Duration::from_secs(effective_keepalive));
+            let mut stop_opt = Some(stop_src);
+            tokio::select! {
+                res = wait_fut => IdleStep::Event(res),
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    drop(stop_opt.take());
+                    IdleStep::Cancelled
+                }
+                _ = tx.closed() => {
+                    drop(stop_opt.take());
+                    IdleStep::Cancelled
+                }
+            }
+        };
+
+        match step {
+            IdleStep::Cancelled | IdleStep::Event(Ok(IdleResponse::ManualInterrupt)) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    if let Ok(mut s) = idle.done().await {
+                        let _ = s.logout().await;
+                    }
+                })
+                .await;
+                return Ok(());
+            }
+            IdleStep::Event(Ok(IdleResponse::NewData(resp))) => {
+                let reason = classify_idle_response(resp.parsed());
+                session = tokio::time::timeout(std::time::Duration::from_secs(15), idle.done())
+                    .await
+                    .map_err(|_| "IMAP IDLE DONE timed out".to_owned())?
+                    .map_err(|e| format!("IMAP IDLE DONE failed: {e}"))?;
+                if let Some(reason_str) = reason {
+                    if tx
+                        .send(IdleWatchEvent::MailboxChanged {
+                            reason: reason_str.to_owned(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            session.logout(),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+            IdleStep::Event(Ok(IdleResponse::Timeout)) => {
+                // Keepalive renewal: exit IDLE, verify TCP socket with NOOP, then re-enter IDLE.
+                session = tokio::time::timeout(std::time::Duration::from_secs(15), idle.done())
+                    .await
+                    .map_err(|_| "IMAP IDLE keepalive DONE timed out".to_owned())?
+                    .map_err(|e| format!("IMAP IDLE keepalive DONE failed: {e}"))?;
+                tokio::time::timeout(std::time::Duration::from_secs(15), session.noop())
+                    .await
+                    .map_err(|_| "IMAP IDLE keepalive NOOP timed out".to_owned())?
+                    .map_err(|e| format!("IMAP IDLE keepalive NOOP failed: {e}"))?;
+            }
+            IdleStep::Event(Err(e)) => {
+                return Err(format!("IMAP IDLE connection lost: {e}"));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_imap::imap_proto::Status;
+
+    #[test]
+    fn classifies_imap_idle_responses_accurately() {
+        assert_eq!(
+            classify_idle_response(&Response::MailboxData(MailboxDatum::Exists(42))),
+            Some("new_mail")
+        );
+        assert_eq!(
+            classify_idle_response(&Response::MailboxData(MailboxDatum::Recent(1))),
+            Some("recent")
+        );
+        assert_eq!(
+            classify_idle_response(&Response::Expunge(7)),
+            Some("expunge")
+        );
+        assert_eq!(
+            classify_idle_response(&Response::Vanished {
+                earlier: false,
+                uids: vec![10..=12],
+            }),
+            Some("expunge")
+        );
+        assert_eq!(
+            classify_idle_response(&Response::Fetch(9, vec![])),
+            Some("flags_changed")
+        );
+        assert_eq!(
+            classify_idle_response(&Response::Data {
+                status: Status::Ok,
+                code: None,
+                information: Some("Still here".into()),
+            }),
+            None
+        );
+        assert_eq!(
+            classify_idle_response(&Response::Capabilities(vec![])),
+            None
+        );
+    }
 
     #[test]
     fn compresses_uid_ranges_and_escapes_search_queries() {
