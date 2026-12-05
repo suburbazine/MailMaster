@@ -2,6 +2,20 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.10] - 2026-12-05
+
+### Added
+- **Real-Time IMAP IDLE Live Push & Controllable Auto-Refresh (`core-protocols/imap.rs` + `core-ffi` + `UiPreferences` + `HomeShell` + `SettingsView`):**
+  - Added native RFC 2177 IMAP `IDLE` server-push watchers per connected account (watching `INBOX` on every real account plus the active non-INBOX folder) over rustls TLS 1.3/1.2 with 14-minute `DONE` + `NOOP` + `IDLE` keepalive renewal, automatic OAuth2 token refresh on reconnect, exponential backoff (`3s → 60s`), automatic fallback when a server lacks `IDLE`, and clean `DONE` + `LOGOUT` socket shutdown on disable or account removal.
+  - Added user-controllable **Live Push Updates (IMAP IDLE)** toggle and **Auto-Refresh Interval** selector (`Manual Only`, `Every 30 sec`, `Every 1 min`, `Every 3 min`, `Every 5 min`, `Every 10 min`, `Every 15 min`, `Every 30 min`), persisted in encrypted SQLCipher `ui_preferences_v1` and accessible both from a live status pill in the top toolbar / options tray and under **Settings → Live Push & Mailbox Refresh**.
+  - Added quiet multi-account background sync (no snackbar spam on automatic checks), 450ms burst coalescing, live green IDLE status dots and new-mail indicator badges on sidebar accounts, and app lifecycle-aware timer pause/resume.
+
+### Fixed & Improved
+- **Full RFC 5322 / 2045 / 5321 Outbound Message Spec Alignment (`core-protocols/smtp.rs` + `core-ffi` + `ComposeDialog`):**
+  - Always generates an explicit RFC 5322 `Message-ID` (`<uuid@sender-domain>`), `Date`, and `User-Agent` header on every outgoing email so strict receiving filters (such as SpamAssassin `MISSING_MID` / `DOS_BODY_HIGH_NO_MID`) never penalize MailMaster mail.
+  - Added full RFC 5322 `In-Reply-To` and `References` reply-chain header reconstruction so replies thread cleanly across every mail client.
+  - Switched outgoing text/HTML body encoding to RFC 2045 `quoted-printable` (`≤998`-octet line guarantee), added smart plain-vs-HTML encoding, switched SMTP client greeting to RFC 5321-compliant `EHLO [127.0.0.1]`, and added an empty-subject send confirmation guardrail.
+
 ## [0.2.9] - 2026-12-04
 
 ### Added
