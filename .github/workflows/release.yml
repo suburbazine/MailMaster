@@ -120,7 +120,7 @@ jobs:
         run: |
           if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster.exe)) { throw "mailmaster.exe missing" }
           if (-not (Test-Path app\build\windows\x64\runner\Release\mailmaster_core.dll)) { throw "mailmaster_core.dll missing" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: unsigned-windows-x64
           path: app/build/windows/x64/runner/Release
@@ -143,7 +143,7 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: unsigned-windows-x64
           path: bundle
@@ -251,7 +251,7 @@ jobs:
           Copy-Item -Force $setup "out\MailMaster-v${env:VER}-windows-x64-Setup.exe"
           Get-ChildItem out | Select-Object Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: signed-windows-x64
           path: out/*
@@ -270,10 +270,12 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: app/android/**/*.gradle*
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -378,7 +380,7 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/mailmaster-release.jks" app/android/key.properties
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: signed-android
           path: out/*
@@ -421,7 +423,7 @@ jobs:
           test -f "staging/MailMaster-v${VER}-linux-x64/lib/libmailmaster_core.so"
           tar -C staging -czf "out/MailMaster-v${VER}-linux-x64.tar.gz" "MailMaster-v${VER}-linux-x64"
           ls -lh out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x64
           path: out/*
@@ -460,7 +462,7 @@ jobs:
           codesign --force --deep --sign - "${APP_BUNDLE}"
           ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "out/MailMaster-v${VER}-macos-arm64.zip"
           ls -lh out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-arm64
           path: out/*
@@ -479,7 +481,7 @@ jobs:
           ref: ${{ needs.changelog.outputs.tag }}
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: staging
 
@@ -511,7 +513,7 @@ jobs:
           cat dist/RELEASE_NOTES.md
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.changelog.outputs.tag }}
           name: MailMaster ${{ needs.changelog.outputs.tag }}
