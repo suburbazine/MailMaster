@@ -2,6 +2,18 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.11] - 2026-12-05
+
+### Fixed & Improved
+- **Non-Blocking Mail Sync & Responsive UI on Windows and Android (`core-storage` + `core-protocols` + `core-ffi` + `HomeShell`):**
+  - Added a dedicated concurrent read-only SQLCipher 4 WAL connection (`read_db`) in `EncryptedStore` so foreground UI reads (opening messages, listing folders/messages, FTS5 search, contacts autocomplete, and calendar views) never block behind background IMAP sync writes.
+  - Offloaded synchronous MIME parsing, threat scanning, contact backfill, and SQLCipher ingestion onto `tokio::task::spawn_blocking` across streaming sync, background account refresh, server search, and on-demand body fetches, and throttled status stream emissions to ≤1 per 250ms.
+  - Eliminated redundant full header/body re-downloads on periodic checks and IMAP IDLE push wakes: cached recent UIDs now use lightweight `UID FETCH (UID FLAGS)` + batched `sync_folder_flags_diff` instead of re-fetching and re-parsing `BODY.PEEK[HEADER]`, and background account refreshes skip already-cached headers and bodies.
+  - Isolated Flutter sync spinners, status lines, last-checked timestamps, and IMAP IDLE indicators into scoped `ValueNotifier` / `ListenableBuilder` widgets so mail checks trigger zero full-screen `HomeShell` rebuilds.
+  - Memoized `_visibleMessages`, `buildThreadGroups`, and `buildSenderGroups` by `(_messagesVersion, _activeFilter)` and removed the redundant 50,000-row FFI vault reload on every sync completion.
+- **CI & Release Pipeline Modernization:**
+  - Upgraded GitHub Actions workflow actions (`setup-java@v6` with Gradle dependency caching, `upload-artifact@v7`, `download-artifact@v8`, `action-gh-release@v3`) to native Node 24 runtimes.
+
 ## [0.2.10] - 2026-12-05
 
 ### Added
