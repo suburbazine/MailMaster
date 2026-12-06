@@ -282,6 +282,10 @@ impl MailRuleRow {
 
 pub struct EncryptedStore {
     db: Mutex<SqlCipherConn>,
+    /// Dedicated WAL-mode read-only SQLCipher handle so UI reads (`list_folder_messages`,
+    /// `get_message_full_detail`, `list_folders`, `search_messages`) execute concurrently
+    /// with zero lock contention while background sync writes incoming mail to `db`.
+    read_db: Mutex<SqlCipherConn>,
     vault: EncryptedBlobVault,
     master_key: MasterKey,
     data_dir: PathBuf,
@@ -296,9 +300,11 @@ impl EncryptedStore {
         conn.exec_batch(schema::SCHEMA_V1)?;
         Self::ensure_oauth_columns(&conn);
         Self::heal_outbound_folder_threat_levels(&conn);
+        let read_conn = SqlCipherConn::open_read_only(&db_path, &master_key)?;
         let vault = EncryptedBlobVault::open(data_dir.join("vault"))?;
         Ok(Self {
             db: Mutex::new(conn),
+            read_db: Mutex::new(read_conn),
             vault,
             master_key,
             data_dir,
@@ -447,7 +453,7 @@ impl EncryptedStore {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1",
             &[key.into()],
@@ -485,7 +491,7 @@ impl EncryptedStore {
 
     /// Unseal a secret from `app_settings` inside Rust memory (never pass back to Dart!).
     pub fn get_sealed_setting(&self, key: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1",
             &[key.into()],
@@ -506,7 +512,7 @@ impl EncryptedStore {
         &self,
         folder_id: &str,
     ) -> Result<std::collections::HashSet<u32>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT imap_uid FROM messages WHERE folder_id = ?1 AND length(trim(body_text)) > 0",
             &[folder_id.into()],
@@ -523,7 +529,7 @@ impl EncryptedStore {
         &self,
         folder_id: &str,
     ) -> Result<std::collections::HashSet<u32>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT imap_uid FROM messages WHERE folder_id = ?1",
             &[folder_id.into()],
@@ -542,7 +548,7 @@ impl EncryptedStore {
     /// Look up an existing account ID by case-insensitive email address so re-authenticating
     /// or upgrading an existing account to OAuth2 updates it cleanly instead of failing UNIQUE(email).
     pub fn find_account_id_by_email(&self, email: &str) -> Result<Option<String>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT id FROM accounts WHERE lower(email) = lower(?1) LIMIT 1",
             &[email.trim().into()],
@@ -836,7 +842,7 @@ impl EncryptedStore {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, display_name, email, account_kind, auth_method,
                       imap_host, imap_port, imap_tls_mode,
@@ -890,7 +896,7 @@ impl EncryptedStore {
     }
 
     pub fn get_account_password(&self, account_id: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT sealed_password FROM accounts WHERE id = ?1",
             &[account_id.into()],
@@ -908,7 +914,7 @@ impl EncryptedStore {
     }
 
     pub fn get_oauth_credentials(&self, account_id: &str) -> Result<StoredOAuthCredentials, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT sealed_oauth_access, sealed_oauth_refresh, sealed_oauth_client_secret, oauth_expires_at FROM accounts WHERE id = ?1",
             &[account_id.into()],
@@ -940,7 +946,7 @@ impl EncryptedStore {
     }
 
     pub fn get_mailcow_api_key(&self, account_id: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT sealed_mailcow_api_key FROM accounts WHERE id = ?1",
             &[account_id.into()],
@@ -990,7 +996,7 @@ impl EncryptedStore {
     }
 
     pub fn list_folders(&self, account_id: &str) -> Result<Vec<FolderRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, imap_name, display_name, role, unread_count, total_count
                FROM folders
@@ -1022,7 +1028,7 @@ impl EncryptedStore {
     }
 
     pub fn get_folder_role(&self, folder_id: &str) -> Result<Option<String>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT role FROM folders WHERE id = ?1 LIMIT 1",
             &[folder_id.into()],
@@ -1136,7 +1142,7 @@ impl EncryptedStore {
         &self,
         message_id: &str,
     ) -> Result<Option<(String, String, u32)>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT m.account_id, f.imap_name, m.imap_uid
                FROM messages m
@@ -1330,7 +1336,7 @@ impl EncryptedStore {
             return Ok(Vec::new());
         }
         let fts_query = tokens.join(" ");
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.subject,
                       m.from_display, m.from_address, m.date_unix, m.snippet,
@@ -1351,7 +1357,7 @@ impl EncryptedStore {
         folder_id: &str,
         limit: usize,
     ) -> Result<Vec<MessageSummaryRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, folder_id, imap_uid, subject,
                       from_display, from_address, date_unix, snippet,
@@ -1374,7 +1380,7 @@ impl EncryptedStore {
         include_junk_and_trash: bool,
         limit: usize,
     ) -> Result<Vec<AccountThreatRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let sql = if include_junk_and_trash {
             r#"SELECT m.id, m.account_id, m.folder_id, f.imap_name, f.display_name, f.role,
                       m.imap_uid, m.subject, m.from_display, m.from_address, m.date_unix,
@@ -1447,7 +1453,7 @@ impl EncryptedStore {
         include_junk_and_trash: bool,
         since_unix: Option<i64>,
     ) -> Result<Vec<CachedRawBlobRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT m.id, m.folder_id, f.imap_name, f.display_name, f.role,
                       m.imap_uid, m.is_read, m.is_starred, m.date_unix, m.raw_eml_blob_id
@@ -1547,7 +1553,7 @@ impl EncryptedStore {
     }
 
     pub fn is_known_contact(&self, email: &str) -> Result<bool, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1)
                UNION
@@ -1576,7 +1582,7 @@ impl EncryptedStore {
     }
 
     pub fn get_message_detail(&self, message_id: &str) -> Result<Option<(String, String, String, String, String)>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT subject, from_address, body_text, safe_ast_json, security_report_json FROM messages WHERE id = ?1",
             &[SqlValue::Text(message_id.to_owned())],
@@ -1597,7 +1603,7 @@ impl EncryptedStore {
         &self,
         message_id: &str,
     ) -> Result<Option<MessageFullDetailRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, folder_id, imap_uid, subject, from_display, from_address,
                       reply_to, to_json, cc_json, body_text, safe_ast_json, security_report_json,
@@ -1634,7 +1640,7 @@ impl EncryptedStore {
         &self,
         message_id: &str,
     ) -> Result<Option<(Option<String>, Option<String>)>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT message_id_header, raw_eml_blob_id FROM messages WHERE id = ?1 LIMIT 1",
             &[message_id.into()],
@@ -1646,7 +1652,7 @@ impl EncryptedStore {
     }
 
     pub fn is_sender_remote_images_allowed(&self, email: &str) -> Result<bool, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT 1 FROM trusted_contacts WHERE lower(email) = lower(?1) AND trust_level = 'allow_remote_images' LIMIT 1",
             &[email.into()],
@@ -1719,6 +1725,80 @@ impl EncryptedStore {
         }
     }
 
+    /// Apply server-reported `(imap_uid, is_read, is_starred)` updates to cached messages in
+    /// `folder_id`, writing ONLY rows whose flags actually changed and returning ONLY the changed
+    /// `MessageSummaryRow`s. Performs zero SQLite writes when no flags changed.
+    pub fn sync_folder_flags_diff(
+        &self,
+        folder_id: &str,
+        uid_flags: &[(u32, bool, bool)],
+    ) -> Result<Vec<MessageSummaryRow>, StorageError> {
+        if uid_flags.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut changed: Vec<(u32, bool, bool)> = Vec::new();
+        {
+            let rdb = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            for &(uid, is_read, is_starred) in uid_flags {
+                let rows = rdb.query(
+                    "SELECT is_read, is_starred FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 LIMIT 1",
+                    &[folder_id.into(), (uid as i64).into()],
+                )?;
+                if let Some(r) = rows.first() {
+                    let cur_read = r.get_bool(0)?;
+                    let cur_star = r.get_bool(1)?;
+                    if cur_read != is_read || cur_star != is_starred {
+                        changed.push((uid, is_read, is_starred));
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            db.exec_batch("BEGIN IMMEDIATE;")?;
+            let res: Result<(), StorageError> = (|| {
+                for &(uid, is_read, is_starred) in &changed {
+                    db.execute(
+                        "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE folder_id = ?3 AND imap_uid = ?4",
+                        &[
+                            (if is_read { 1i64 } else { 0i64 }).into(),
+                            (if is_starred { 1i64 } else { 0i64 }).into(),
+                            folder_id.into(),
+                            (uid as i64).into(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => db.exec_batch("COMMIT;")?,
+                Err(e) => {
+                    let _ = db.exec_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
+        let rdb = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(changed.len());
+        for &(uid, _, _) in &changed {
+            let rows = rdb.query(
+                r#"SELECT id, account_id, folder_id, imap_uid, subject,
+                          from_display, from_address, date_unix, snippet,
+                          is_read, is_starred, has_attachments, threat_level,
+                          rspamd_score, e2ee_status, thread_id
+                   FROM messages
+                   WHERE folder_id = ?1 AND imap_uid = ?2
+                   LIMIT 1"#,
+                &[folder_id.into(), (uid as i64).into()],
+            )?;
+            out.extend(Self::rows_to_summaries(rows)?);
+        }
+        Ok(out)
+    }
+
     pub fn update_local_message_flags(
         &self,
         message_ids: &[String],
@@ -1753,7 +1833,7 @@ impl EncryptedStore {
     }
 
     pub fn list_mail_rules(&self, account_id: &str) -> Result<Vec<MailRuleRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, name, enabled, match_from, match_to, match_subject,
                       match_body, only_with_attachments, action_move_folder, action_mark_read,
@@ -1841,7 +1921,7 @@ impl EncryptedStore {
         &self,
         folder_id: &str,
     ) -> Result<Vec<RuleCandidateRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, imap_uid, from_display, from_address, to_json, cc_json,
                       subject, body_text, snippet, has_attachments
@@ -2481,6 +2561,20 @@ mod tests {
         assert_eq!(acc_after.email, "renamed@example.com");
         assert_eq!(acc_after.imap_host, "imap.example.com");
         assert!(acc_after.has_oauth_tokens);
+
+        // Verify concurrent WAL reads via read_db never block while writer mutex is held,
+        // and sync_folder_flags_diff updates ONLY changed rows.
+        {
+            let _write_lock = healed.db.lock().expect("hold writer mutex");
+            let concurrent = healed
+                .list_folder_messages("f-inbox", 10)
+                .expect("read_db must succeed concurrently while writer lock is held");
+            assert!(!concurrent.is_empty());
+        }
+        let no_diff = healed
+            .sync_folder_flags_diff("f-inbox", &[(999, false, false)])
+            .expect("flag diff before upsert");
+        assert!(no_diff.is_empty());
 
         // Verify deleting an account cascades folders/messages/FTS and shreds encrypted blobs
         let raw_blob_meta = healed

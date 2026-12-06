@@ -52,37 +52,100 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   final Set<String> _expandedSenderKeys = {};
   String? _lastSelectionAnchorId;
   bool _booting = true;
-  bool _syncing = false;
+  final ValueNotifier<bool> _syncingNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<String?> _syncStatusNotifier = ValueNotifier<String?>(null);
+  final ValueNotifier<DateTime?> _lastSyncedAtNotifier = ValueNotifier<DateTime?>(null);
+  final ValueNotifier<int> _idleStatusVersion = ValueNotifier<int>(0);
   bool _searchingServer = false;
   bool _includeServerSearch = true;
   String _activeSearchQuery = '';
-  String? _syncStatusText;
   String? _searchStatusText;
   String? _bootError;
   rust_api.AppUpdateInfoDto? _updateInfo;
   bool _checkingUpdate = false;
   String? _updateError;
 
-  List<rust_api.MessageSummaryDto> get _visibleMessages {
-    switch (_activeFilter) {
-      case _InboxFilter.all:
-        return _messages;
-      case _InboxFilter.unread:
-        return _messages.where((m) => !m.isRead).toList();
-      case _InboxFilter.starred:
-        return _messages.where((m) => m.isStarred).toList();
-      case _InboxFilter.attachments:
-        return _messages.where((m) => m.hasAttachments).toList();
-      case _InboxFilter.highRisk:
-        return _messages
-            .where((m) => m.threatLevel == 'high' || m.threatLevel == 'critical')
-            .toList();
+  bool get _syncing => _syncingNotifier.value;
+  DateTime? get _lastSyncedAt => _lastSyncedAtNotifier.value;
+
+  void _setSyncIndicator({
+    bool? syncing,
+    String? statusText,
+    bool clearStatus = false,
+  }) {
+    if (syncing != null && _syncingNotifier.value != syncing) {
+      _syncingNotifier.value = syncing;
     }
+    if (clearStatus) {
+      if (_syncStatusNotifier.value != null) {
+        _syncStatusNotifier.value = null;
+      }
+    } else if (statusText != null && _syncStatusNotifier.value != statusText) {
+      _syncStatusNotifier.value = statusText;
+    }
+  }
+
+  int _messagesVersion = 0;
+  int _cachedVisibleVersion = -1;
+  _InboxFilter? _cachedVisibleFilter;
+  List<rust_api.MessageSummaryDto> _cachedVisible = const [];
+
+  int _cachedThreadsVersion = -1;
+  _InboxFilter? _cachedThreadsFilter;
+  List<MessageThreadGroup> _cachedThreads = const [];
+
+  int _cachedSendersVersion = -1;
+  _InboxFilter? _cachedSendersFilter;
+  List<SenderThreadGroup> _cachedSenders = const [];
+
+  List<rust_api.MessageSummaryDto> get _visibleMessages {
+    if (_cachedVisibleVersion == _messagesVersion &&
+        _cachedVisibleFilter == _activeFilter) {
+      return _cachedVisible;
+    }
+    final computed = switch (_activeFilter) {
+      _InboxFilter.all => _messages,
+      _InboxFilter.unread => _messages.where((m) => !m.isRead).toList(),
+      _InboxFilter.starred => _messages.where((m) => m.isStarred).toList(),
+      _InboxFilter.attachments => _messages.where((m) => m.hasAttachments).toList(),
+      _InboxFilter.highRisk => _messages
+          .where((m) => m.threatLevel == 'high' || m.threatLevel == 'critical')
+          .toList(),
+    };
+    _cachedVisibleVersion = _messagesVersion;
+    _cachedVisibleFilter = _activeFilter;
+    _cachedVisible = computed;
+    return computed;
+  }
+
+  List<MessageThreadGroup> _getThreadGroups() {
+    if (_cachedThreadsVersion == _messagesVersion &&
+        _cachedThreadsFilter == _activeFilter) {
+      return _cachedThreads;
+    }
+    final computed = buildThreadGroups(_visibleMessages);
+    _cachedThreadsVersion = _messagesVersion;
+    _cachedThreadsFilter = _activeFilter;
+    _cachedThreads = computed;
+    return computed;
+  }
+
+  List<SenderThreadGroup> _getSenderGroups() {
+    if (_cachedSendersVersion == _messagesVersion &&
+        _cachedSendersFilter == _activeFilter) {
+      return _cachedSenders;
+    }
+    final computed = buildSenderGroups(_visibleMessages);
+    _cachedSendersVersion = _messagesVersion;
+    _cachedSendersFilter = _activeFilter;
+    _cachedSenders = computed;
+    return computed;
   }
 
   StreamSubscription<rust_api.SyncStreamEventDto>? _syncSub;
   StreamSubscription<rust_api.SyncStreamEventDto>? _searchSub;
   final Map<String, rust_api.MessageSummaryDto> _messageMap = {};
+  bool _messageBufferDirty = false;
   Timer? _uiFlushTimer;
   final _searchCtrl = TextEditingController();
 
@@ -94,7 +157,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   final Set<String> _accountsWithNewMail = {};
   Timer? _autoRefreshTimer;
   bool _resyncActivePending = false;
-  DateTime? _lastSyncedAt;
   bool _appliedLivePushPref = true;
   SyncRefreshInterval _appliedRefreshPref = SyncRefreshInterval.every5m;
 
@@ -223,31 +285,37 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           switch (ev.eventKind) {
             case 'connected':
               if (_idleStates[key] != 'connected') {
-                setState(() => _idleStates[key] = 'connected');
+                _idleStates[key] = 'connected';
+                _idleStatusVersion.value++;
               }
               break;
             case 'reconnecting':
               if (_idleStates[key] != 'reconnecting') {
-                setState(() => _idleStates[key] = 'reconnecting');
+                _idleStates[key] = 'reconnecting';
+                _idleStatusVersion.value++;
               }
               break;
             case 'unsupported':
               if (_idleStates[key] != 'unsupported') {
-                setState(() => _idleStates[key] = 'unsupported');
+                _idleStates[key] = 'unsupported';
+                _idleStatusVersion.value++;
               }
               break;
             case 'mailbox_changed':
               _schedulePushSync(aid, fname);
               break;
             case 'stopped':
-              _idleStates.remove(key);
+              if (_idleStates.remove(key) != null) {
+                _idleStatusVersion.value++;
+              }
               break;
           }
         },
         onError: (_) {
           if (!mounted) return;
-          if (_idleStates.containsKey(key)) {
-            setState(() => _idleStates[key] = 'reconnecting');
+          if (_idleStates.containsKey(key) && _idleStates[key] != 'reconnecting') {
+            _idleStates[key] = 'reconnecting';
+            _idleStatusVersion.value++;
           }
         },
         onDone: () {
@@ -257,7 +325,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
 
     if (mounted) {
-      setState(() {});
+      _idleStatusVersion.value++;
     }
   }
 
@@ -319,8 +387,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (_activeAccount?.id == accountId) {
         final updatedFolders = await rust_api.listAccountFolders(accountId: accountId);
         if (!mounted || _activeAccount?.id != accountId) return;
-        setState(() => _folders = updatedFolders);
-      } else if (markNewMailBadge && outcome.messagesSynced > 0) {
+        if (!_sameFolderList(_folders, updatedFolders)) {
+          setState(() => _folders = updatedFolders);
+        }
+      } else if (markNewMailBadge &&
+          outcome.messagesSynced > 0 &&
+          !_accountsWithNewMail.contains(accountId)) {
         setState(() => _accountsWithNewMail.add(accountId));
       }
     } catch (_) {
@@ -352,34 +424,82 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  static bool _sameFolderList(
+    List<rust_api.FolderDto> a,
+    List<rust_api.FolderDto> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final fa = a[i];
+      final fb = b[i];
+      if (fa.id != fb.id ||
+          fa.imapName != fb.imapName ||
+          fa.displayName != fb.displayName ||
+          fa.role != fb.role ||
+          fa.unreadCount != fb.unreadCount ||
+          fa.totalCount != fb.totalCount) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameMessageSummary(
+    rust_api.MessageSummaryDto a,
+    rust_api.MessageSummaryDto b,
+  ) {
+    return a.id == b.id &&
+        a.subject == b.subject &&
+        a.fromDisplay == b.fromDisplay &&
+        a.fromAddress == b.fromAddress &&
+        a.dateUnix == b.dateUnix &&
+        a.snippet == b.snippet &&
+        a.isRead == b.isRead &&
+        a.isStarred == b.isStarred &&
+        a.hasAttachments == b.hasAttachments &&
+        a.threatLevel == b.threatLevel &&
+        a.rspamdScore == b.rspamdScore &&
+        a.e2EeStatus == b.e2EeStatus &&
+        a.threadId == b.threadId;
+  }
+
   void _resetMessageBuffer(List<rust_api.MessageSummaryDto> initial) {
     _uiFlushTimer?.cancel();
     _uiFlushTimer = null;
+    _messageBufferDirty = false;
     _messageMap
       ..clear()
       ..addEntries(initial.map((m) => MapEntry(m.id, m)));
     _messages = List<rust_api.MessageSummaryDto>.from(initial);
+    _messagesVersion++;
   }
 
-  /// O(1) live merge into `_messageMap` with immediate paint for the first 30 visible
-  /// messages and 180ms batched re-sorting beyond that so 5,000–30,000+ message syncs stay 60 FPS.
+  /// O(1) live merge into `_messageMap` with no-op deduplication and 350ms batched
+  /// re-sorting so background mail checks and multi-thousand-message syncs never stall UI frames.
   void _mergeStreamMessage(rust_api.MessageSummaryDto msg) {
+    final existing = _messageMap[msg.id];
+    if (existing != null && _sameMessageSummary(existing, msg)) {
+      return;
+    }
     _messageMap[msg.id] = msg;
+    _messageBufferDirty = true;
     if (_messages.length < 30) {
       _flushMessageBuffer();
       return;
     }
-    _uiFlushTimer ??= Timer(const Duration(milliseconds: 180), _flushMessageBuffer);
+    _uiFlushTimer ??= Timer(const Duration(milliseconds: 350), _flushMessageBuffer);
   }
 
   void _flushMessageBuffer() {
     _uiFlushTimer?.cancel();
     _uiFlushTimer = null;
-    if (!mounted) return;
+    if (!_messageBufferDirty || !mounted) return;
+    _messageBufferDirty = false;
     final sorted = _messageMap.values.toList()
       ..sort((a, b) => b.dateUnix.compareTo(a.dateUnix));
     setState(() {
       _messages = sorted;
+      _messagesVersion++;
       _selectedMessageId ??= sorted.isNotEmpty ? sorted.first.id : null;
     });
   }
@@ -416,6 +536,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _syncSub?.cancel();
     _searchSub?.cancel();
     _uiFlushTimer?.cancel();
+    _syncingNotifier.dispose();
+    _syncStatusNotifier.dispose();
+    _lastSyncedAtNotifier.dispose();
+    _idleStatusVersion.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -563,15 +687,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _folders = folders;
       _resetMessageBuffer(msgs);
       _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
-      _syncing = false;
       _searchingServer = false;
       _activeSearchQuery = '';
-      _syncStatusText = null;
       _searchStatusText = null;
       if (switchToMail) {
         _navIndex = 0;
       }
     });
+    _setSyncIndicator(syncing: false, clearStatus: true);
     _reconcileSyncEngine();
     if (autoSync && _isRealAccount(acc)) {
       _streamSyncActiveFolder(silent: true);
@@ -654,17 +777,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           _activeAccount = null;
           _folders = [];
           _activeFolderImapName = 'INBOX';
-          _messages = [];
+          _resetMessageBuffer(const []);
           _selectedMessageId = null;
           _selectionMode = false;
           _selectedIds.clear();
           _expandedThreadKeys.clear();
           _expandedSenderKeys.clear();
-          _syncing = false;
-          _syncStatusText = null;
           _searchingServer = false;
           _searchStatusText = null;
         });
+        _setSyncIndicator(syncing: false, clearStatus: true);
       }
     }
     if (mounted) {
@@ -723,12 +845,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
     await _syncSub?.cancel();
     if (!mounted) return;
-    setState(() {
-      _syncing = true;
-      _syncStatusText = silent
+    _setSyncIndicator(
+      syncing: true,
+      statusText: silent
           ? 'Refreshing $_activeFolderImapName…'
-          : 'Connecting to ${acc.imapHost}:${acc.imapPort} (${_syncWindowLabel(_syncWindowDays)})…';
-    });
+          : 'Connecting to ${acc.imapHost}:${acc.imapPort} (${_syncWindowLabel(_syncWindowDays)})…',
+    );
 
     final stream = rust_api.streamSyncAccountFolder(
       accountId: acc.id,
@@ -742,18 +864,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         if (!mounted) return;
         switch (event.eventKind) {
           case 'status':
-            setState(() => _syncStatusText = event.statusText);
+            _setSyncIndicator(statusText: event.statusText);
             break;
           case 'folders':
+            _setSyncIndicator(statusText: event.statusText);
             final updatedFolders = await rust_api.listAccountFolders(accountId: acc.id);
             if (!mounted || _activeAccount?.id != acc.id) return;
             final activeStillExists = updatedFolders.any(
               (f) => f.imapName == _activeFolderImapName,
             );
-            setState(() {
-              _folders = updatedFolders;
-              _syncStatusText = event.statusText;
-            });
+            if (!_sameFolderList(_folders, updatedFolders)) {
+              setState(() => _folders = updatedFolders);
+            }
             if (!activeStillExists && updatedFolders.isNotEmpty) {
               final fallback = updatedFolders.firstWhere(
                 (f) => f.imapName.toUpperCase() == 'INBOX',
@@ -770,15 +892,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             }
             break;
           case 'done':
-            if (_activeSearchQuery.isEmpty) {
+            if (_activeSearchQuery.isEmpty && _messageBufferDirty) {
               _flushMessageBuffer();
-              await _reloadActiveFolderFromVault();
             }
-            _lastSyncedAt = DateTime.now();
-            setState(() {
-              _syncing = false;
-              _syncStatusText = null;
-            });
+            // Refresh only lightweight folder unread/total counts when new mail arrived;
+            // never re-read up to 50,000 messages across FFI on every sync completion.
+            if ((event.headersSynced > 0 || event.bodiesSynced > 0) &&
+                mounted &&
+                _activeAccount?.id == acc.id) {
+              final updatedFolders = await rust_api.listAccountFolders(accountId: acc.id);
+              if (mounted &&
+                  _activeAccount?.id == acc.id &&
+                  !_sameFolderList(_folders, updatedFolders)) {
+                setState(() => _folders = updatedFolders);
+              }
+            }
+            _lastSyncedAtNotifier.value = DateTime.now();
+            _setSyncIndicator(syncing: false, clearStatus: true);
             if (!silent && event.statusText != null && mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(content: Text(event.statusText!)),
@@ -790,10 +920,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             }
             break;
           case 'error':
-            setState(() {
-              _syncing = false;
-              _syncStatusText = null;
-            });
+            _setSyncIndicator(syncing: false, clearStatus: true);
             if (!silent && event.statusText != null && mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
@@ -807,10 +934,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       },
       onError: (Object err) {
         if (!mounted) return;
-        setState(() {
-          _syncing = false;
-          _syncStatusText = null;
-        });
+        _setSyncIndicator(syncing: false, clearStatus: true);
         if (!silent) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -823,10 +947,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       onDone: () {
         if (!mounted) return;
         if (_syncing) {
-          setState(() {
-            _syncing = false;
-            _syncStatusText = null;
-          });
+          _setSyncIndicator(syncing: false, clearStatus: true);
         }
       },
     );
@@ -1479,15 +1600,29 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 color: (_searchExpanded || _activeSearchQuery.isNotEmpty) ? palette.accent : null,
               ),
             ),
-          _buildRefreshControlPill(prefs, palette),
-          IconButton(
-            tooltip: _lastSyncedAt != null
-                ? 'Sync Live IMAP (last checked ${DateFormat.jm().format(_lastSyncedAt!)})'
-                : 'Sync Live IMAP',
-            onPressed: _syncing ? null : () => _streamSyncActiveFolder(silent: false),
-            icon: _syncing
-                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.sync_rounded, size: 21),
+          ValueListenableBuilder<int>(
+            valueListenable: _idleStatusVersion,
+            builder: (_, _, _) => _buildRefreshControlPill(prefs, palette),
+          ),
+          ListenableBuilder(
+            listenable: Listenable.merge([_syncingNotifier, _lastSyncedAtNotifier]),
+            builder: (_, _) {
+              final syncing = _syncingNotifier.value;
+              final lastSyncedAt = _lastSyncedAtNotifier.value;
+              return IconButton(
+                tooltip: lastSyncedAt != null
+                    ? 'Sync Live IMAP (last checked ${DateFormat.jm().format(lastSyncedAt)})'
+                    : 'Sync Live IMAP',
+                onPressed: syncing ? null : () => _streamSyncActiveFolder(silent: false),
+                icon: syncing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.sync_rounded, size: 21),
+              );
+            },
           ),
           IconButton(
             tooltip: 'Account Threat Scanner',
@@ -1754,18 +1889,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                 ),
                               ),
                             )
-                          else if (_idleStates[_idleKey(a.id, 'INBOX')] == 'connected')
+                          else
                             Positioned(
                               right: -2,
                               bottom: -2,
-                              child: Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: MailMasterTheme.safeGreen,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: palette.surface, width: 1.0),
-                                ),
+                              child: ValueListenableBuilder<int>(
+                                valueListenable: _idleStatusVersion,
+                                builder: (_, _, _) {
+                                  if (_idleStates[_idleKey(a.id, 'INBOX')] != 'connected') {
+                                    return const SizedBox.shrink();
+                                  }
+                                  return Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: MailMasterTheme.safeGreen,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: palette.surface, width: 1.0),
+                                    ),
+                                  );
+                                },
                               ),
                             ),
                         ],
@@ -2089,23 +2232,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildSettingsPane() {
     final prefs = UiPreferencesController.instance.value;
-    return SettingsView(
-      accounts: _accounts,
-      activeAccountId: _activeAccount?.id,
-      onAddAccount: _openAddAccount,
-      onEditAccount: _openEditAccount,
-      onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
-      syncWindowDays: _syncWindowDays,
-      onChangeSyncWindow: _changeSyncWindow,
-      livePushStatusText: _livePushSettingsBadge(prefs),
-      livePushConnected: prefs.livePushEnabled && _connectedIdleAccountCount > 0,
-      onSyncAllNow: () => _syncAllAccountsNow(silent: false),
-      onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
-      currentVersion: _health?.engineVersion,
-      updateInfo: _updateInfo,
-      checkingUpdate: _checkingUpdate,
-      updateError: _updateError,
-      onCheckForUpdates: () => _checkForUpdates(silent: false),
+    return ValueListenableBuilder<int>(
+      valueListenable: _idleStatusVersion,
+      builder: (_, _, _) => SettingsView(
+        accounts: _accounts,
+        activeAccountId: _activeAccount?.id,
+        onAddAccount: _openAddAccount,
+        onEditAccount: _openEditAccount,
+        onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
+        syncWindowDays: _syncWindowDays,
+        onChangeSyncWindow: _changeSyncWindow,
+        livePushStatusText: _livePushSettingsBadge(prefs),
+        livePushConnected: prefs.livePushEnabled && _connectedIdleAccountCount > 0,
+        onSyncAllNow: () => _syncAllAccountsNow(silent: false),
+        onOpenSpamSettings: () => SpamReportingSettingsDialog.show(context),
+        currentVersion: _health?.engineVersion,
+        updateInfo: _updateInfo,
+        checkingUpdate: _checkingUpdate,
+        updateError: _updateError,
+        onCheckForUpdates: () => _checkForUpdates(silent: false),
+      ),
     );
   }
 
@@ -2217,13 +2363,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     required MailMasterPalette palette,
   }) {
     final visible = _visibleMessages;
+    final threads = prefs.viewMode == MessageListViewMode.threaded
+        ? _getThreadGroups()
+        : const <MessageThreadGroup>[];
+    final senders = prefs.viewMode == MessageListViewMode.senderGrouped
+        ? _getSenderGroups()
+        : const <SenderThreadGroup>[];
     final showSearch = _searchExpanded || _activeSearchQuery.isNotEmpty;
     final showStatusLine = _searchingServer || (_searchStatusText != null && showSearch);
 
     return Column(
       children: [
-        // Ultra-thin 2px progress bar when syncing/searching (zero vertical bloat!)
-        if (_syncing || _searchingServer) const LinearProgressIndicator(minHeight: 2),
+        // Ultra-thin 2px progress bar when syncing/searching (isolated via ValueListenableBuilder!)
+        ValueListenableBuilder<bool>(
+          valueListenable: _syncingNotifier,
+          builder: (_, syncing, _) =>
+              (syncing || _searchingServer) ? const LinearProgressIndicator(minHeight: 2) : const SizedBox.shrink(),
+        ),
         if (showStatusLine && _searchStatusText != null)
           Container(
             width: double.infinity,
@@ -2244,6 +2400,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         // Compact View Mode Switcher Bar (List | Threads | By Sender)
         _buildViewModeBar(
           visible: visible,
+          threads: threads,
+          senders: senders,
           prefs: prefs,
           palette: palette,
         ),
@@ -2510,15 +2668,29 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                           ),
                         ],
                       ),
-                      if (_syncing && _syncStatusText != null) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          _syncStatusText!,
-                          style: const TextStyle(fontSize: 11, color: MailMasterTheme.accentCyan, fontFamily: 'monospace'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
+                      ListenableBuilder(
+                        listenable: Listenable.merge([_syncingNotifier, _syncStatusNotifier]),
+                        builder: (_, _) {
+                          final syncing = _syncingNotifier.value;
+                          final statusText = _syncStatusNotifier.value;
+                          if (!syncing || statusText == null) {
+                            return const SizedBox.shrink();
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              statusText,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: MailMasterTheme.accentCyan,
+                                fontFamily: 'monospace',
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        },
+                      ),
                     ],
                   ),
                 )
@@ -2664,78 +2836,85 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
         Expanded(
           child: visible.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          (_syncing || _searchingServer)
-                              ? Icons.cloud_download_outlined
-                              : Icons.shield_moon_outlined,
-                          size: 48,
-                          color: (_syncing || _searchingServer)
-                              ? MailMasterTheme.accentCyan
-                              : Colors.white38,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          _searchingServer
-                              ? 'Searching Live IMAP Server…'
-                              : _syncing
-                                  ? 'Streaming Encrypted Mail…'
-                                  : _activeFilter != _InboxFilter.all
-                                      ? 'No Messages Match Filter'
-                                      : _activeSearchQuery.isNotEmpty
-                                          ? 'No Matches Found'
-                                          : 'Vault Unlocked & Ready',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          _searchingServer
-                              ? (_searchStatusText ?? 'Querying older messages on the fly…')
-                              : _syncing
-                                  ? (_syncStatusText ?? 'Fetching headers over TLS 1.3…')
-                                  : _activeFilter != _InboxFilter.all
-                                      ? 'Switch back to All to view every message in $_activeFolderImapName.'
-                                      : _activeSearchQuery.isNotEmpty
-                                          ? 'Try another search term or enable Server Search to query older mail.'
-                                          : 'Connect an email account via OAuth2 (Google / Xtremission / custom portal) or IMAP/SMTP to sync your encrypted mailbox.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: palette.textSecondary, fontSize: 13),
-                        ),
-                        if (_activeFilter != _InboxFilter.all) ...[
-                          const SizedBox(height: 12),
-                          OutlinedButton(
-                            onPressed: () => setState(() => _activeFilter = _InboxFilter.all),
-                            child: const Text('Clear Filter'),
-                          ),
-                        ] else if (!_syncing && !_searchingServer && _activeSearchQuery.isEmpty) ...[
-                          const SizedBox(height: 14),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              FilledButton.icon(
-                                onPressed: _openAddAccount,
-                                icon: const Icon(Icons.dns_rounded, size: 17),
-                                label: const Text('Add Account'),
+              ? ListenableBuilder(
+                  listenable: Listenable.merge([_syncingNotifier, _syncStatusNotifier]),
+                  builder: (_, _) {
+                    final syncing = _syncingNotifier.value;
+                    final statusText = _syncStatusNotifier.value;
+                    return Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              (syncing || _searchingServer)
+                                  ? Icons.cloud_download_outlined
+                                  : Icons.shield_moon_outlined,
+                              size: 48,
+                              color: (syncing || _searchingServer)
+                                  ? MailMasterTheme.accentCyan
+                                  : Colors.white38,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _searchingServer
+                                  ? 'Searching Live IMAP Server…'
+                                  : syncing
+                                      ? 'Streaming Encrypted Mail…'
+                                      : _activeFilter != _InboxFilter.all
+                                          ? 'No Messages Match Filter'
+                                          : _activeSearchQuery.isNotEmpty
+                                              ? 'No Matches Found'
+                                              : 'Vault Unlocked & Ready',
+                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              _searchingServer
+                                  ? (_searchStatusText ?? 'Querying older messages on the fly…')
+                                  : syncing
+                                      ? (statusText ?? 'Fetching headers over TLS 1.3…')
+                                      : _activeFilter != _InboxFilter.all
+                                          ? 'Switch back to All to view every message in $_activeFolderImapName.'
+                                          : _activeSearchQuery.isNotEmpty
+                                              ? 'Try another search term or enable Server Search to query older mail.'
+                                              : 'Connect an email account via OAuth2 (Google / Xtremission / custom portal) or IMAP/SMTP to sync your encrypted mailbox.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: palette.textSecondary, fontSize: 13),
+                            ),
+                            if (_activeFilter != _InboxFilter.all) ...[
+                              const SizedBox(height: 12),
+                              OutlinedButton(
+                                onPressed: () => setState(() => _activeFilter = _InboxFilter.all),
+                                child: const Text('Clear Filter'),
                               ),
-                              if (_activeAccount != null)
-                                OutlinedButton.icon(
-                                  onPressed: () => setState(() => _navIndex = 5),
-                                  icon: const Icon(Icons.radar_rounded, size: 17),
-                                  label: const Text('Run Threat Scan'),
-                                ),
+                            ] else if (!syncing && !_searchingServer && _activeSearchQuery.isEmpty) ...[
+                              const SizedBox(height: 14),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
+                                children: [
+                                  FilledButton.icon(
+                                    onPressed: _openAddAccount,
+                                    icon: const Icon(Icons.dns_rounded, size: 17),
+                                    label: const Text('Add Account'),
+                                  ),
+                                  if (_activeAccount != null)
+                                    OutlinedButton.icon(
+                                      onPressed: () => setState(() => _navIndex = 5),
+                                      icon: const Icon(Icons.radar_rounded, size: 17),
+                                      label: const Text('Run Threat Scan'),
+                                    ),
+                                ],
+                              ),
                             ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
                 )
               : RefreshIndicator(
                   onRefresh: _streamSyncActiveFolder,
@@ -2748,12 +2927,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       ),
                     MessageListViewMode.threaded => _buildThreadedListView(
                         visible: visible,
+                        threads: threads,
                         openDetailPage: openDetailPage,
                         prefs: prefs,
                         palette: palette,
                       ),
                     MessageListViewMode.senderGrouped => _buildSenderGroupedListView(
                         visible: visible,
+                        senderGroups: senders,
                         openDetailPage: openDetailPage,
                         prefs: prefs,
                         palette: palette,
@@ -3166,12 +3347,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildViewModeBar({
     required List<rust_api.MessageSummaryDto> visible,
+    required List<MessageThreadGroup> threads,
+    required List<SenderThreadGroup> senders,
     required UiPreferences prefs,
     required MailMasterPalette palette,
   }) {
     final mode = prefs.viewMode;
-    final threads = mode == MessageListViewMode.threaded ? buildThreadGroups(visible) : const <MessageThreadGroup>[];
-    final senders = mode == MessageListViewMode.senderGrouped ? buildSenderGroups(visible) : const <SenderThreadGroup>[];
 
     final anyExpanded = mode == MessageListViewMode.threaded
         ? threads.any((t) => t.isMultiMessage && _expandedThreadKeys.contains(t.threadKey))
@@ -3513,11 +3694,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildThreadedListView({
     required List<rust_api.MessageSummaryDto> visible,
+    required List<MessageThreadGroup> threads,
     required bool openDetailPage,
     required UiPreferences prefs,
     required MailMasterPalette palette,
   }) {
-    final threads = buildThreadGroups(visible);
     return ListView.separated(
       itemCount: threads.length,
       separatorBuilder: (_, _) => const Divider(height: 1),
@@ -3771,11 +3952,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Widget _buildSenderGroupedListView({
     required List<rust_api.MessageSummaryDto> visible,
+    required List<SenderThreadGroup> senderGroups,
     required bool openDetailPage,
     required UiPreferences prefs,
     required MailMasterPalette palette,
   }) {
-    final senderGroups = buildSenderGroups(visible);
     return ListView.separated(
       itemCount: senderGroups.length,
       separatorBuilder: (_, _) => const Divider(height: 1),

@@ -192,7 +192,7 @@ impl EncryptedStore {
     }
 
     pub fn list_calendars(&self, account_id: &str) -> Result<Vec<CalendarRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, href, display_name, color_hex, is_read_only, is_default, ctag
                  FROM calendars
@@ -271,7 +271,7 @@ impl EncryptedStore {
         &self,
         account_id: &str,
     ) -> Result<Vec<CalendarEventRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, calendar_href, calendar_name, event_uid, resource_href, etag,
                       summary, description, COALESCE(location, ''), start_unix, end_unix, all_day,
@@ -308,7 +308,7 @@ impl EncryptedStore {
     }
 
     pub fn get_calendar_event(&self, event_id: &str) -> Result<Option<CalendarEventRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, calendar_href, calendar_name, event_uid, resource_href, etag,
                       summary, description, COALESCE(location, ''), start_unix, end_unix, all_day,
@@ -353,7 +353,7 @@ impl EncryptedStore {
         account_id: &str,
         calendar_href: &str,
     ) -> Result<HashMap<String, Option<String>>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT resource_href, etag FROM caldav_events WHERE account_id = ?1 AND calendar_href = ?2 AND resource_href IS NOT NULL",
             &[account_id.into(), calendar_href.into()],
@@ -412,7 +412,7 @@ impl EncryptedStore {
     }
 
     pub fn list_address_books(&self, account_id: &str) -> Result<Vec<AddressBookRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, href, display_name, kind, is_read_only, ctag
                  FROM address_books
@@ -520,7 +520,7 @@ impl EncryptedStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ContactRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let q = query.map(str::trim).unwrap_or("");
         let tier = tier_filter.map(str::trim).filter(|t| !t.is_empty() && *t != "all");
         let lim = (limit.clamp(1, 500)) as i64;
@@ -593,7 +593,7 @@ impl EncryptedStore {
     }
 
     pub fn get_contact(&self, contact_id: &str) -> Result<Option<ContactRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, address_book_href, contact_uid, resource_href, etag,
                       tier, display_name, email, additional_emails_json, phones_json,
@@ -643,7 +643,7 @@ impl EncryptedStore {
         account_id: &str,
         address_book_href: &str,
     ) -> Result<HashMap<String, Option<String>>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             "SELECT resource_href, etag FROM contacts WHERE account_id = ?1 AND address_book_href = ?2 AND resource_href IS NOT NULL",
             &[account_id.into(), address_book_href.into()],
@@ -833,7 +833,7 @@ impl EncryptedStore {
         collected_book_href: &str,
     ) -> Result<Vec<ContactRow>, StorageError> {
         let sent_rows = {
-            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
             db.query(
                 r#"SELECT m.to_json, m.cc_json, m.date_unix
                      FROM messages m
@@ -964,7 +964,7 @@ impl EncryptedStore {
     ) -> Result<Vec<ContactSuggestionRow>, StorageError> {
         let q = query.trim().to_ascii_lowercase();
         let lim = (limit.clamp(1, 30)) as i64;
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
 
         let rows = if q.is_empty() {
             db.query(
@@ -1029,7 +1029,7 @@ impl EncryptedStore {
         &self,
         account_id: &str,
     ) -> Result<Vec<ContactRow>, StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
             r#"SELECT id, account_id, address_book_href, contact_uid, resource_href, etag,
                       tier, display_name, email, additional_emails_json, phones_json,

@@ -66,6 +66,8 @@ pub enum ImapStreamChunk {
     HeaderMessage(FetchedRawMessage),
     /// Full RFC 5322 message including HTML/plain body & attachments (arrives newest-first in Pass 2).
     FullMessage(FetchedRawMessage),
+    /// Lightweight `(uid, is_read, is_flagged)` updates for already-cached messages (zero header re-parse).
+    FlagUpdates(Vec<(u32, bool, bool)>),
     Status(String),
 }
 
@@ -374,14 +376,42 @@ pub async fn stream_folder_sync(
         return Ok(());
     }
 
-    // Incremental sync: always refresh newest 25 UIDs (read/flag updates) + fetch all uncached UIDs!
+    // Incremental sync: fetch full headers ONLY for uncached UIDs; for already-cached newest 25 UIDs
+    // fetch only lightweight `(UID FLAGS)` (~200 bytes) so idle/periodic checks never re-parse cached mail!
     let mut uids_to_fetch_headers: Vec<u32> = Vec::new();
+    let mut cached_flag_refresh_uids: Vec<u32> = Vec::new();
     for (idx, &uid) in all_target_uids.iter().enumerate() {
-        if idx < ALWAYS_REFRESH_NEWEST || !skip_header_uids.contains(&uid) {
+        if !skip_header_uids.contains(&uid) {
             uids_to_fetch_headers.push(uid);
         } else {
+            if idx < ALWAYS_REFRESH_NEWEST {
+                cached_flag_refresh_uids.push(uid);
+            }
             // Already cached header; keep in list so Pass 2 can still scan body if missing
             uids_newest_first.push((uid, 0));
+        }
+    }
+
+    if !cached_flag_refresh_uids.is_empty() && !tx.is_closed() {
+        let uid_set = compress_uid_ranges(&cached_flag_refresh_uids);
+        let mut flag_updates: Vec<(u32, bool, bool)> = Vec::with_capacity(cached_flag_refresh_uids.len());
+        {
+            let mut stream = session
+                .uid_fetch(&uid_set, "(UID FLAGS)")
+                .await
+                .map_err(|e| format!("IMAP UID FLAGS refresh failed: {e}"))?;
+            while let Some(item) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("IMAP flag stream error: {e}"))?
+            {
+                let uid = item.uid.unwrap_or(item.message);
+                let (is_read, is_flagged) = extract_flags(&item);
+                flag_updates.push((uid, is_read, is_flagged));
+            }
+        }
+        if !flag_updates.is_empty() {
+            let _ = tx.send(ImapStreamChunk::FlagUpdates(flag_updates)).await;
         }
     }
 
@@ -914,6 +944,35 @@ pub async fn sync_folder_messages(
     limit: u32,
     pinned_cert_sha256: Option<String>,
 ) -> Result<(Vec<ImapFolderInfo>, Vec<FetchedRawMessage>), String> {
+    let (folders, full_msgs, _flags) = sync_folder_messages_incremental(
+        host,
+        port,
+        username,
+        auth,
+        folder_name,
+        limit,
+        HashSet::new(),
+        HashSet::new(),
+        pinned_cert_sha256,
+    )
+    .await?;
+    Ok((folders, full_msgs))
+}
+
+/// Incremental non-streaming folder sync used for background account refreshes: skips already-cached
+/// headers and bodies and only fetches brand-new messages + lightweight flag diffs for recent UIDs.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_folder_messages_incremental(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    folder_name: &str,
+    limit: u32,
+    skip_header_uids: HashSet<u32>,
+    skip_body_uids: HashSet<u32>,
+    pinned_cert_sha256: Option<String>,
+) -> Result<(Vec<ImapFolderInfo>, Vec<FetchedRawMessage>, Vec<(u32, bool, bool)>), String> {
     let (tx, mut rx) = mpsc::channel(64);
     let host_s = host.to_owned();
     let user_s = username.to_owned();
@@ -929,8 +988,8 @@ pub async fn sync_folder_messages(
             &folder_s,
             90,
             limit,
-            HashSet::new(),
-            HashSet::new(),
+            skip_header_uids,
+            skip_body_uids,
             pinned_cert_sha256,
             tx,
         )
@@ -939,17 +998,19 @@ pub async fn sync_folder_messages(
 
     let mut folders = Vec::new();
     let mut full_msgs = Vec::new();
+    let mut flag_updates = Vec::new();
     while let Some(chunk) = rx.recv().await {
         match chunk {
             ImapStreamChunk::Folders(f) => folders = f,
             ImapStreamChunk::FullMessage(m) => full_msgs.push(m),
+            ImapStreamChunk::FlagUpdates(u) => flag_updates.extend(u),
             _ => {}
         }
     }
     producer
         .await
         .map_err(|e| format!("Sync task join error: {e}"))??;
-    Ok((folders, full_msgs))
+    Ok((folders, full_msgs, flag_updates))
 }
 
 fn extract_flags(item: &async_imap::types::Fetch) -> (bool, bool) {
@@ -1743,7 +1804,7 @@ mod tests {
                     }
                 }
                 ImapStreamChunk::FullMessage(_) => bodies += 1,
-                ImapStreamChunk::Status(_) => {}
+                ImapStreamChunk::FlagUpdates(_) | ImapStreamChunk::Status(_) => {}
             }
         }
         handle.await.expect("join").expect("stream_folder_sync succeeded");

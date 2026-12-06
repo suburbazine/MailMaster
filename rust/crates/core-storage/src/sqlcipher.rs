@@ -26,6 +26,7 @@ struct sqlite3_stmt {
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
@@ -268,6 +269,50 @@ impl SqlCipherConn {
         .map_err(|_| SqlError::WrongKeyOrCorrupt)?;
 
         // Force page 1 decryption now to verify key validity immediately.
+        conn.query("SELECT count(*) FROM sqlite_master;", &[])
+            .map_err(|_| SqlError::WrongKeyOrCorrupt)?;
+
+        Ok(conn)
+    }
+
+    /// Open a concurrent read-only WAL connection to an existing SQLCipher 4 database so UI reads
+    /// (`list_folder_messages`, `get_message_full_detail`, `search_messages`, `list_folders`) never
+    /// block on background IMAP sync writes.
+    pub fn open_read_only(path: &Path, master_key: &MasterKey) -> Result<Self, SqlError> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| SqlError::InvalidString)?;
+        let mut raw: *mut sqlite3 = std::ptr::null_mut();
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX;
+
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, std::ptr::null()) };
+        if rc != SQLITE_OK || raw.is_null() {
+            let msg = if !raw.is_null() {
+                let err = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sqlite3_close_v2(raw) };
+                err
+            } else {
+                "failed to allocate read-only sqlite3 handle".into()
+            };
+            return Err(SqlError::Sqlite { code: rc, message: msg });
+        }
+
+        let conn = Self { raw };
+        unsafe { sqlite3_busy_timeout(conn.raw, 5_000) };
+
+        let hex_key = master_key.derive_sqlcipher_hex_key()?;
+        let pragma_key = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", &*hex_key));
+        conn.exec_batch(&pragma_key)?;
+
+        conn.exec_batch(
+            "PRAGMA cipher_compatibility = 4;\
+             PRAGMA cipher_memory_security = ON;\
+             PRAGMA temp_store = MEMORY;\
+             PRAGMA query_only = ON;",
+        )
+        .map_err(|_| SqlError::WrongKeyOrCorrupt)?;
+
         conn.query("SELECT count(*) FROM sqlite_master;", &[])
             .map_err(|_| SqlError::WrongKeyOrCorrupt)?;
 

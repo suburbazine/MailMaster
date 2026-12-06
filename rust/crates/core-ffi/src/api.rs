@@ -1470,8 +1470,14 @@ pub async fn stream_sync_account_folder(
         )
         .await
         {
-            let _ = store.repair_folder_dates_from_internal_dates(&folder_id, &uid_dates);
-            let _ = store.set_setting(&repair_key, "1");
+            let store_c = Arc::clone(&store);
+            let folder_id_c = folder_id.clone();
+            let repair_key_c = repair_key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_c.repair_folder_dates_from_internal_dates(&folder_id_c, &uid_dates);
+                let _ = store_c.set_setting(&repair_key_c, "1");
+            })
+            .await;
         }
     }
 
@@ -1517,31 +1523,52 @@ pub async fn stream_sync_account_folder(
     let mut headers_synced = 0u32;
     let mut bodies_synced = 0u32;
     let mut high_risk_flagged = 0u32;
+    let mut last_status_sent = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
 
     while let Some(chunk) = rx.recv().await {
         match chunk {
             ImapStreamChunk::Status(text) => {
-                let _ = sink.add(SyncStreamEventDto {
-                    event_kind: "status".into(),
-                    status_text: Some(text),
-                    message: None,
-                    folders_count,
-                    headers_synced,
-                    bodies_synced,
-                    high_risk_flagged,
-                });
+                // Throttle progress text to ≤4 updates/sec so Flutter never churns on status ticks.
+                if last_status_sent.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_status_sent = std::time::Instant::now();
+                    let _ = sink.add(SyncStreamEventDto {
+                        event_kind: "status".into(),
+                        status_text: Some(text),
+                        message: None,
+                        folders_count,
+                        headers_synced,
+                        bodies_synced,
+                        high_risk_flagged,
+                    });
+                }
             }
             ImapStreamChunk::Folders(folders) => {
                 folders_count = folders.len() as u32;
-                let mut live_names = Vec::with_capacity(folders.len());
-                for f in &folders {
-                    let fid = format!("{}:{}", acc.id, f.imap_name);
-                    let _ = store.upsert_folder(&fid, &acc.id, &f.imap_name, &f.display_name, &f.role, 0, 0);
-                    live_names.push(f.imap_name.clone());
-                }
-                let pruned = store
-                    .prune_missing_folders(&acc.id, &live_names)
-                    .unwrap_or(0);
+                let store_c = Arc::clone(&store);
+                let acc_id_c = acc.id.clone();
+                let pruned = tokio::task::spawn_blocking(move || {
+                    let mut live_names = Vec::with_capacity(folders.len());
+                    for f in &folders {
+                        let fid = format!("{}:{}", acc_id_c, f.imap_name);
+                        let _ = store_c.upsert_folder(
+                            &fid,
+                            &acc_id_c,
+                            &f.imap_name,
+                            &f.display_name,
+                            &f.role,
+                            0,
+                            0,
+                        );
+                        live_names.push(f.imap_name.clone());
+                    }
+                    store_c
+                        .prune_missing_folders(&acc_id_c, &live_names)
+                        .unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
                 let status_text = if pruned > 0 {
                     format!("Synced {folders_count} folders (removed {pruned} deleted)")
                 } else {
@@ -1557,16 +1584,48 @@ pub async fn stream_sync_account_folder(
                     high_risk_flagged,
                 });
             }
+            ImapStreamChunk::FlagUpdates(updates) => {
+                let store_c = Arc::clone(&store);
+                let folder_id_c = folder_id.clone();
+                let changed_rows = tokio::task::spawn_blocking(move || {
+                    store_c
+                        .sync_folder_flags_diff(&folder_id_c, &updates)
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                for row in changed_rows {
+                    let summary: MessageSummaryDto = row.into();
+                    let _ = sink.add(SyncStreamEventDto {
+                        event_kind: "message".into(),
+                        status_text: None,
+                        message: Some(summary),
+                        folders_count,
+                        headers_synced,
+                        bodies_synced,
+                        high_risk_flagged,
+                    });
+                }
+            }
             ImapStreamChunk::HeaderMessage(raw) => {
-                if let Ok((summary, _)) = ingest_raw_message(
-                    &store,
-                    &acc,
-                    &folder_name,
-                    &folder_id,
-                    &protected_domains,
-                    &raw,
-                    false,
-                ) {
+                let store_c = Arc::clone(&store);
+                let acc_c = acc.clone();
+                let folder_name_c = folder_name.clone();
+                let folder_id_c = folder_id.clone();
+                let prot_c = protected_domains.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    ingest_raw_message(
+                        &store_c,
+                        &acc_c,
+                        &folder_name_c,
+                        &folder_id_c,
+                        &prot_c,
+                        &raw,
+                        false,
+                    )
+                })
+                .await;
+                if let Ok(Ok((summary, _))) = res {
                     headers_synced += 1;
                     let _ = sink.add(SyncStreamEventDto {
                         event_kind: "message".into(),
@@ -1580,15 +1639,24 @@ pub async fn stream_sync_account_folder(
                 }
             }
             ImapStreamChunk::FullMessage(raw) => {
-                if let Ok((summary, high)) = ingest_raw_message(
-                    &store,
-                    &acc,
-                    &folder_name,
-                    &folder_id,
-                    &protected_domains,
-                    &raw,
-                    true,
-                ) {
+                let store_c = Arc::clone(&store);
+                let acc_c = acc.clone();
+                let folder_name_c = folder_name.clone();
+                let folder_id_c = folder_id.clone();
+                let prot_c = protected_domains.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    ingest_raw_message(
+                        &store_c,
+                        &acc_c,
+                        &folder_name_c,
+                        &folder_id_c,
+                        &prot_c,
+                        &raw,
+                        true,
+                    )
+                })
+                .await;
+                if let Ok(Ok((summary, high))) = res {
                     bodies_synced += 1;
                     if high {
                         high_risk_flagged += 1;
@@ -1717,15 +1785,26 @@ pub async fn stream_search_account_server(
                 });
             }
             ImapStreamChunk::HeaderMessage(raw) => {
-                if let Ok((summary, _)) = ingest_raw_message(
-                    &store,
-                    &acc,
-                    &folder_name,
-                    &folder_id,
-                    &protected_domains,
-                    &raw,
-                    false,
-                ) {
+                let store_c = Arc::clone(&store);
+                let acc_c = acc.clone();
+                let folder_name_c = folder_name.clone();
+                let folder_id_c = folder_id.clone();
+                let protected_c = protected_domains.clone();
+                let ingested = tokio::task::spawn_blocking(move || {
+                    ingest_raw_message(
+                        &store_c,
+                        &acc_c,
+                        &folder_name_c,
+                        &folder_id_c,
+                        &protected_c,
+                        &raw,
+                        false,
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                if let Some((summary, _)) = ingested {
                     headers_synced += 1;
                     let _ = sink.add(SyncStreamEventDto {
                         event_kind: "message".into(),
@@ -1812,17 +1891,26 @@ pub async fn fetch_message_body_on_demand(message_id: String) -> Result<MessageD
     } else {
         vec![own_domain]
     };
-    let _ = ingest_raw_message(
-        &store,
-        &acc,
-        &folder_name,
-        &folder_id,
-        &protected_domains,
-        &raw,
-        true,
-    )?;
-
-    get_message_detail(message_id)
+    let store_c = Arc::clone(&store);
+    let acc_c = acc.clone();
+    let folder_name_c = folder_name.clone();
+    let folder_id_c = folder_id.clone();
+    let protected_c = protected_domains.clone();
+    let msg_id_c = message_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<MessageDetailDto, String> {
+        let _ = ingest_raw_message(
+            &store_c,
+            &acc_c,
+            &folder_name_c,
+            &folder_id_c,
+            &protected_c,
+            &raw,
+            true,
+        )?;
+        get_message_detail(msg_id_c)
+    })
+    .await
+    .map_err(|e| format!("Body ingest task crashed: {e}"))?
 }
 
 /// Resolve fresh IMAP/SMTP authentication for an account:
@@ -1912,28 +2000,27 @@ pub async fn sync_account_folder(
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
     let (imap_auth, _) = resolve_imap_and_smtp_auth(&store, &acc).await?;
 
-    let (folders, raw_msgs) = imap::sync_folder_messages(
+    let folder_id = format!("{}:{}", acc.id, folder_name);
+    let skip_header_uids = store
+        .list_folder_all_uids(&folder_id)
+        .unwrap_or_default();
+    let skip_body_uids = store
+        .list_folder_uids_with_body(&folder_id)
+        .unwrap_or_default();
+
+    let (folders, raw_msgs, flag_updates) = imap::sync_folder_messages_incremental(
         &acc.imap_host,
         acc.imap_port,
         &acc.username,
         &imap_auth,
         &folder_name,
         limit,
+        skip_header_uids,
+        skip_body_uids,
         acc.pinned_spki_sha256.clone(),
     )
     .await?;
 
-    let mut live_names = Vec::with_capacity(folders.len());
-    for f in &folders {
-        let fid = format!("{}:{}", acc.id, f.imap_name);
-        store
-            .upsert_folder(&fid, &acc.id, &f.imap_name, &f.display_name, &f.role, 0, 0)
-            .map_err(|e| e.to_string())?;
-        live_names.push(f.imap_name.clone());
-    }
-    let _ = store.prune_missing_folders(&acc.id, &live_names);
-
-    let folder_id = format!("{}:{}", acc.id, folder_name);
     let own_domain = acc
         .email
         .rsplit_once('@')
@@ -1945,30 +2032,49 @@ pub async fn sync_account_folder(
         vec![own_domain]
     };
 
-    let mut high_risk_flagged = 0u32;
-    let mut synced = 0u32;
-    for raw in &raw_msgs {
-        if let Ok((_summary, is_high)) = ingest_raw_message(
-            &store,
-            &acc,
-            &folder_name,
-            &folder_id,
-            &protected_domains,
-            raw,
-            true,
-        ) {
-            if is_high {
-                high_risk_flagged += 1;
-            }
-            synced += 1;
+    let folders_len = folders.len() as u32;
+    let store_c = Arc::clone(&store);
+    let folder_id_out = folder_id.clone();
+    let (synced, high_risk_flagged) = tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+        let mut live_names = Vec::with_capacity(folders.len());
+        for f in &folders {
+            let fid = format!("{}:{}", acc.id, f.imap_name);
+            store_c
+                .upsert_folder(&fid, &acc.id, &f.imap_name, &f.display_name, &f.role, 0, 0)
+                .map_err(|e| e.to_string())?;
+            live_names.push(f.imap_name.clone());
         }
-    }
+        let _ = store_c.prune_missing_folders(&acc.id, &live_names);
+        let _ = store_c.sync_folder_flags_diff(&folder_id, &flag_updates);
+
+        let mut high_risk_flagged = 0u32;
+        let mut synced = 0u32;
+        for raw in &raw_msgs {
+            if let Ok((_summary, is_high)) = ingest_raw_message(
+                &store_c,
+                &acc,
+                &folder_name,
+                &folder_id,
+                &protected_domains,
+                raw,
+                true,
+            ) {
+                if is_high {
+                    high_risk_flagged += 1;
+                }
+                synced += 1;
+            }
+        }
+        Ok((synced, high_risk_flagged))
+    })
+    .await
+    .map_err(|e| format!("Background sync task crashed: {e}"))??;
 
     Ok(SyncOutcomeDto {
-        folders_synced: folders.len() as u32,
+        folders_synced: folders_len,
         messages_synced: synced,
         high_risk_flagged,
-        inbox_folder_id: folder_id,
+        inbox_folder_id: folder_id_out,
     })
 }
 
@@ -4735,16 +4841,23 @@ pub async fn sync_account_contacts(account_id: String) -> Result<ContactsSyncOut
     let acc = find_account_record(&store, &account_id)?;
     let (_, carddav_home_opt) = effective_dav_home_urls(&acc);
 
-    // Always run encrypted Sent-folder backfill locally so Day-1 autocomplete works even offline.
-    let existing_books = store.list_address_books(&acc.id).unwrap_or_default();
-    let initial_collected_href = existing_books
-        .iter()
-        .find(|b| b.kind == "collected")
-        .map(|b| b.href.clone())
-        .unwrap_or_else(|| "collected".to_owned());
-    let sent_backfilled_rows = store
-        .backfill_remembered_contacts_from_sent(&acc.id, &acc.email, &initial_collected_href)
-        .map_err(|e| e.to_string())?;
+    // Always run encrypted Sent-folder backfill on a blocking thread so it never stalls Tokio I/O.
+    let store_c = Arc::clone(&store);
+    let acc_id_c = acc.id.clone();
+    let acc_email_c = acc.email.clone();
+    let sent_backfilled_rows = tokio::task::spawn_blocking(move || {
+        let existing_books = store_c.list_address_books(&acc_id_c).unwrap_or_default();
+        let initial_collected_href = existing_books
+            .iter()
+            .find(|b| b.kind == "collected")
+            .map(|b| b.href.clone())
+            .unwrap_or_else(|| "collected".to_owned());
+        store_c
+            .backfill_remembered_contacts_from_sent(&acc_id_c, &acc_email_c, &initial_collected_href)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Contact backfill task crashed: {e}"))??;
     let sent_backfilled = sent_backfilled_rows.len() as u32;
 
     let Some(carddav_home) = carddav_home_opt else {
