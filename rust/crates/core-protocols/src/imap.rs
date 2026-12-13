@@ -750,8 +750,22 @@ pub async fn fetch_uid_internal_dates(
     Ok(out)
 }
 
+/// Choose a safe per-command IMAP UID chunk size for `UID MOVE`.
+/// Junk/Spam moves trigger synchronous server-side Bayesian/fuzzy training (`imapsieve` -> Rspamd),
+/// so we use smaller chunks (50) to keep latency predictable and avoid exhausting server Rspamd FDs.
+pub fn bulk_move_chunk_size(dst_folder: &str) -> usize {
+    let lower = dst_folder.to_ascii_lowercase();
+    if lower.contains("junk") || lower.contains("spam") {
+        50
+    } else {
+        200
+    }
+}
+
 /// Move one or more messages by UID from `src_folder` to `dst_folder` on the live IMAP server.
 /// Prefers RFC 6851 `UID MOVE`, with automatic fallback to `UID COPY` + `\Deleted` + `EXPUNGE`.
+/// Processes large selections in bounded UID chunks with per-chunk timeouts so bulk moves
+/// never exceed IMAP command limits, hang indefinitely, or overwhelm server `imapsieve` workers.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_messages_by_uid(
     host: &str,
@@ -766,38 +780,106 @@ pub async fn move_messages_by_uid(
     if uids.is_empty() || src_folder == dst_folder {
         return Ok(0);
     }
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
     let (mut session, _) =
         connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
-    session
-        .select(src_folder)
-        .await
-        .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.select(src_folder),
+    )
+    .await
+    .map_err(|_| format!("IMAP SELECT {src_folder} timed out after 20s"))?
+    .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
 
-    let uid_set = compress_uid_ranges(uids);
-    if session.uid_mv(&uid_set, dst_folder).await.is_err() {
-        // Fallback for IMAP servers without MOVE capability (RFC 3501 COPY + STORE \Deleted + EXPUNGE)
-        session
-            .uid_copy(&uid_set, dst_folder)
-            .await
-            .map_err(|e| format!("IMAP UID COPY to {dst_folder} failed: {e}"))?;
-        {
-            let mut store_stream = session
-                .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
-                .await
-                .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
-            while store_stream.try_next().await.ok().flatten().is_some() {}
+    let chunk_size = bulk_move_chunk_size(dst_folder);
+    let is_spam_move = chunk_size <= 50;
+    let total_chunks = sorted.len().div_ceil(chunk_size);
+    let mut use_copy_fallback = false;
+    let mut moved_total = 0usize;
+
+    for (idx, chunk) in sorted.chunks(chunk_size).enumerate() {
+        let uid_set = compress_uid_ranges(chunk);
+        if !use_copy_fallback {
+            let mv_res = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                session.uid_mv(&uid_set, dst_folder),
+            )
+            .await;
+            match mv_res {
+                Ok(Ok(())) => {
+                    moved_total += chunk.len();
+                }
+                Ok(Err(_)) => {
+                    // Server likely lacks RFC 6851 MOVE capability — switch to COPY+STORE+EXPUNGE.
+                    use_copy_fallback = true;
+                }
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        session.logout(),
+                    )
+                    .await;
+                    return Err(format!(
+                        "IMAP UID MOVE chunk {}/{} to {dst_folder} timed out after 60s ({moved_total}/{} moved)",
+                        idx + 1,
+                        total_chunks,
+                        sorted.len()
+                    ));
+                }
+            }
         }
-        if let Ok(exp) = session.uid_expunge(&uid_set).await {
-            tokio::pin!(exp);
-            while exp.try_next().await.ok().flatten().is_some() {}
-        } else if let Ok(exp) = session.expunge().await {
-            tokio::pin!(exp);
-            while exp.try_next().await.ok().flatten().is_some() {}
+
+        if use_copy_fallback {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                session.uid_copy(&uid_set, dst_folder),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "IMAP UID COPY chunk {}/{} to {dst_folder} timed out after 60s",
+                    idx + 1,
+                    total_chunks
+                )
+            })?
+            .map_err(|e| format!("IMAP UID COPY to {dst_folder} failed: {e}"))?;
+
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                let mut store_stream = session
+                    .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+                    .await
+                    .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
+                while store_stream.try_next().await.ok().flatten().is_some() {}
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|_| format!("IMAP UID STORE \\Deleted timed out on chunk {}/{}", idx + 1, total_chunks))??;
+
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                if let Ok(exp) = session.uid_expunge(&uid_set).await {
+                    tokio::pin!(exp);
+                    while exp.try_next().await.ok().flatten().is_some() {}
+                } else if let Ok(exp) = session.expunge().await {
+                    tokio::pin!(exp);
+                    while exp.try_next().await.ok().flatten().is_some() {}
+                }
+            })
+            .await;
+            moved_total += chunk.len();
+        }
+
+        // Gentle pacing between spam-training chunks so Dovecot imapsieve / Rspamd fuzzy workers
+        // drain smoothly without spiking file descriptors on large bulk selections.
+        if is_spam_move && idx + 1 < total_chunks {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     }
 
-    let _ = session.logout().await;
-    Ok(uids.len())
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
+    Ok(moved_total)
 }
 
 /// Update `\Seen` (read/unread) and/or `\Flagged` (starred) flags on the live IMAP server.
@@ -816,41 +898,60 @@ pub async fn set_message_flags_by_uid(
     if uids.is_empty() || (seen.is_none() && flagged.is_none()) {
         return Ok(0);
     }
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
     let (mut session, _) =
         connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
-    session
-        .select(folder_name)
-        .await
-        .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.select(folder_name),
+    )
+    .await
+    .map_err(|_| format!("IMAP SELECT {folder_name} timed out after 20s"))?
+    .map_err(|e| format!("IMAP SELECT {folder_name} failed: {e}"))?;
 
-    let uid_set = compress_uid_ranges(uids);
-    if let Some(is_seen) = seen {
-        let cmd = if is_seen {
-            "+FLAGS.SILENT (\\Seen)"
-        } else {
-            "-FLAGS.SILENT (\\Seen)"
-        };
-        let mut st = session
-            .uid_store(&uid_set, cmd)
+    for chunk in sorted.chunks(250) {
+        let uid_set = compress_uid_ranges(chunk);
+        if let Some(is_seen) = seen {
+            let cmd = if is_seen {
+                "+FLAGS.SILENT (\\Seen)"
+            } else {
+                "-FLAGS.SILENT (\\Seen)"
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                let mut st = session
+                    .uid_store(&uid_set, cmd)
+                    .await
+                    .map_err(|e| format!("IMAP UID STORE Seen failed: {e}"))?;
+                while st.try_next().await.ok().flatten().is_some() {}
+                Ok::<(), String>(())
+            })
             .await
-            .map_err(|e| format!("IMAP UID STORE Seen failed: {e}"))?;
-        while st.try_next().await.ok().flatten().is_some() {}
-    }
-    if let Some(is_flagged) = flagged {
-        let cmd = if is_flagged {
-            "+FLAGS.SILENT (\\Flagged)"
-        } else {
-            "-FLAGS.SILENT (\\Flagged)"
-        };
-        let mut st = session
-            .uid_store(&uid_set, cmd)
+            .map_err(|_| "IMAP UID STORE Seen timed out after 45s".to_owned())??;
+        }
+        if let Some(is_flagged) = flagged {
+            let cmd = if is_flagged {
+                "+FLAGS.SILENT (\\Flagged)"
+            } else {
+                "-FLAGS.SILENT (\\Flagged)"
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                let mut st = session
+                    .uid_store(&uid_set, cmd)
+                    .await
+                    .map_err(|e| format!("IMAP UID STORE Flagged failed: {e}"))?;
+                while st.try_next().await.ok().flatten().is_some() {}
+                Ok::<(), String>(())
+            })
             .await
-            .map_err(|e| format!("IMAP UID STORE Flagged failed: {e}"))?;
-        while st.try_next().await.ok().flatten().is_some() {}
+            .map_err(|_| "IMAP UID STORE Flagged timed out after 45s".to_owned())??;
+        }
     }
 
-    let _ = session.logout().await;
-    Ok(uids.len())
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
+    Ok(sorted.len())
 }
 
 /// Delete messages by moving to `trash_folder` (if provided and not already in Trash),
@@ -885,29 +986,47 @@ pub async fn delete_messages_by_uid(
         }
     }
 
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
     let (mut session, _) =
         connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
-    session
-        .select(src_folder)
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.select(src_folder),
+    )
+    .await
+    .map_err(|_| format!("IMAP SELECT {src_folder} timed out after 20s"))?
+    .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
+
+    for chunk in sorted.chunks(200) {
+        let uid_set = compress_uid_ranges(chunk);
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let mut st = session
+                .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
+            while st.try_next().await.ok().flatten().is_some() {}
+            Ok::<(), String>(())
+        })
         .await
-        .map_err(|e| format!("IMAP SELECT {src_folder} failed: {e}"))?;
-    let uid_set = compress_uid_ranges(uids);
-    {
-        let mut st = session
-            .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
-            .await
-            .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
-        while st.try_next().await.ok().flatten().is_some() {}
+        .map_err(|_| "IMAP UID STORE \\Deleted timed out after 45s".to_owned())??;
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            if let Ok(exp) = session.uid_expunge(&uid_set).await {
+                tokio::pin!(exp);
+                while exp.try_next().await.ok().flatten().is_some() {}
+            } else if let Ok(exp) = session.expunge().await {
+                tokio::pin!(exp);
+                while exp.try_next().await.ok().flatten().is_some() {}
+            }
+        })
+        .await;
     }
-    if let Ok(exp) = session.uid_expunge(&uid_set).await {
-        tokio::pin!(exp);
-        while exp.try_next().await.ok().flatten().is_some() {}
-    } else if let Ok(exp) = session.expunge().await {
-        tokio::pin!(exp);
-        while exp.try_next().await.ok().flatten().is_some() {}
-    }
-    let _ = session.logout().await;
-    Ok(uids.len())
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
+    Ok(sorted.len())
 }
 
 /// Create a new folder/mailbox on the IMAP server (`CREATE`).
@@ -1838,5 +1957,15 @@ mod tests {
         assert!(folders >= 1);
         assert!(headers >= 1);
         assert!(bodies >= 1);
+    }
+
+    #[test]
+    fn bulk_move_chunk_size_paces_spam_folders() {
+        assert_eq!(bulk_move_chunk_size("Junk"), 50);
+        assert_eq!(bulk_move_chunk_size("[Gmail]/Spam"), 50);
+        assert_eq!(bulk_move_chunk_size("INBOX.Junk"), 50);
+        assert_eq!(bulk_move_chunk_size("INBOX"), 200);
+        assert_eq!(bulk_move_chunk_size("Archive"), 200);
+        assert_eq!(bulk_move_chunk_size("Trash"), 200);
     }
 }

@@ -144,6 +144,16 @@ pub struct MessageSummaryRow {
     pub thread_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MessageSpamMetadataRow {
+    pub id: String,
+    pub from_address: String,
+    pub subject: String,
+    pub raw_eml_blob_id: Option<String>,
+    pub security_report_json: String,
+    pub date_unix: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountThreatRow {
     pub message_id: String,
@@ -299,6 +309,7 @@ impl EncryptedStore {
         let conn = SqlCipherConn::open(&db_path, &master_key)?;
         conn.exec_batch(schema::SCHEMA_V1)?;
         Self::ensure_oauth_columns(&conn);
+        Self::ensure_messages_fts_map(&conn)?;
         Self::heal_outbound_folder_threat_levels(&conn);
         let read_conn = SqlCipherConn::open_read_only(&db_path, &master_key)?;
         let vault = EncryptedBlobVault::open(data_dir.join("vault"))?;
@@ -309,6 +320,86 @@ impl EncryptedStore {
             master_key,
             data_dir,
         })
+    }
+
+    /// One-time idempotent migration populating `messages_fts_map(fts_rowid, message_id)` so
+    /// FTS5 row deletions resolve via indexed `rowid` lookups instead of scanning `UNINDEXED`
+    /// `message_id` across every email body in SQLCipher.
+    fn ensure_messages_fts_map(conn: &SqlCipherConn) -> Result<(), StorageError> {
+        let already = conn
+            .query(
+                "SELECT value FROM schema_meta WHERE key = 'messages_fts_map_v1' LIMIT 1",
+                &[],
+            )
+            .ok()
+            .and_then(|rows| rows.first().and_then(|r| r.get_text(0).ok()));
+        if already.as_deref() == Some("1") {
+            return Ok(());
+        }
+        conn.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), StorageError> {
+            conn.execute("DELETE FROM messages_fts_map", &[])?;
+            conn.execute(
+                "INSERT INTO messages_fts_map (fts_rowid, message_id) SELECT rowid, message_id FROM messages_fts",
+                &[],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('messages_fts_map_v1', '1')",
+                &[],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.exec_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    fn sql_placeholders(start_idx: usize, count: usize) -> String {
+        let mut s = String::with_capacity(count * 4);
+        for i in 0..count {
+            if i > 0 {
+                s.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "?{}", start_idx + i);
+        }
+        s
+    }
+
+    fn delete_fts_for_message_ids_in_tx(
+        db: &SqlCipherConn,
+        message_ids: &[&str],
+    ) -> Result<(), StorageError> {
+        const CHUNK: usize = 400;
+        for chunk in message_ids.chunks(CHUNK) {
+            let ph = Self::sql_placeholders(1, chunk.len());
+            let params: Vec<SqlValue> = chunk.iter().map(|&id| id.into()).collect();
+            let select_sql =
+                format!("SELECT fts_rowid FROM messages_fts_map WHERE message_id IN ({ph})");
+            let rows = db.query(&select_sql, &params)?;
+            let mut rowids: Vec<i64> = Vec::with_capacity(rows.len());
+            for r in rows {
+                if let Ok(rid) = r.get_i64(0) {
+                    rowids.push(rid);
+                }
+            }
+            for rid_chunk in rowids.chunks(CHUNK) {
+                let rph = Self::sql_placeholders(1, rid_chunk.len());
+                let rparams: Vec<SqlValue> = rid_chunk.iter().map(|&rid| rid.into()).collect();
+                let del_fts = format!("DELETE FROM messages_fts WHERE rowid IN ({rph})");
+                db.execute(&del_fts, &rparams)?;
+            }
+            let del_map = format!("DELETE FROM messages_fts_map WHERE message_id IN ({ph})");
+            db.execute(&del_map, &params)?;
+        }
+        Ok(())
     }
 
     /// Idempotent self-heal for vaults containing Sent/Drafts messages previously flagged
@@ -821,9 +912,13 @@ impl EncryptedStore {
                 }
             }
 
-            // Virtual FTS5 tables do not support FK cascades — prune them explicitly first.
+            // Virtual FTS5 tables do not support FK cascades — prune via indexed rowid map first.
             let _ = db.execute(
-                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages_fts_map WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1))",
+                &[account_id.into()],
+            );
+            let _ = db.execute(
+                "DELETE FROM messages_fts_map WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
                 &[account_id.into()],
             );
             let _ = db.execute(
@@ -1111,7 +1206,11 @@ impl EncryptedStore {
                         }
                     }
                     db.execute(
-                        "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                        "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages_fts_map WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1))",
+                        &[fid.as_str().into()],
+                    )?;
+                    db.execute(
+                        "DELETE FROM messages_fts_map WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
                         &[fid.as_str().into()],
                     )?;
                     db.execute("DELETE FROM folders WHERE id = ?1", &[fid.as_str().into()])?;
@@ -1160,6 +1259,68 @@ impl EncryptedStore {
         Ok(None)
     }
 
+    /// Batch lookup of `(message_id, imap_folder_name, imap_uid)` on the concurrent read handle.
+    pub fn get_messages_imap_locators(
+        &self,
+        message_ids: &[String],
+    ) -> Result<Vec<(String, String, u32)>, StorageError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for chunk in message_ids.chunks(400) {
+            let ph = Self::sql_placeholders(1, chunk.len());
+            let params: Vec<SqlValue> = chunk.iter().map(|id| id.as_str().into()).collect();
+            let sql = format!(
+                r#"SELECT m.id, f.imap_name, m.imap_uid
+                   FROM messages m
+                   JOIN folders f ON f.id = m.folder_id
+                   WHERE m.id IN ({ph})"#
+            );
+            let rows = db.query(&sql, &params)?;
+            for r in rows {
+                out.push((r.get_text(0)?, r.get_text(1)?, r.get_i64(2)? as u32));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lightweight batch metadata read for spam reporting / bulk blocking (omits heavy `body_text`
+    /// and `safe_ast_json`), sorted newest-first so capped external reporting picks the newest emails.
+    pub fn list_messages_spam_metadata(
+        &self,
+        message_ids: &[String],
+    ) -> Result<Vec<MessageSpamMetadataRow>, StorageError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for chunk in message_ids.chunks(400) {
+            let ph = Self::sql_placeholders(1, chunk.len());
+            let params: Vec<SqlValue> = chunk.iter().map(|id| id.as_str().into()).collect();
+            let sql = format!(
+                r#"SELECT id, from_address, subject, raw_eml_blob_id, security_report_json, date_unix
+                   FROM messages
+                   WHERE id IN ({ph})"#
+            );
+            let rows = db.query(&sql, &params)?;
+            for r in rows {
+                out.push(MessageSpamMetadataRow {
+                    id: r.get_text(0)?,
+                    from_address: r.get_text(1)?,
+                    subject: r.get_text(2)?,
+                    raw_eml_blob_id: r.get_opt_text(3)?,
+                    security_report_json: r.get_text(4)?,
+                    date_unix: r.get_i64(5)?,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_message(
         &self,
@@ -1187,65 +1348,83 @@ impl EncryptedStore {
         rspamd_score: Option<f64>,
     ) -> Result<(), StorageError> {
         let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
-        db.execute(
-            r#"INSERT INTO messages (
-                id, account_id, folder_id, imap_uid, subject,
-                from_display, from_address, reply_to, to_json, cc_json,
-                date_unix, snippet, body_text, safe_ast_json, raw_eml_blob_id,
-                is_read, has_attachments, has_blocked_remote, tracker_count,
-                threat_level, security_report_json, rspamd_score
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-            ON CONFLICT(folder_id, imap_uid) DO UPDATE SET
-                subject=excluded.subject,
-                date_unix=CASE WHEN excluded.date_unix > 0 THEN excluded.date_unix ELSE messages.date_unix END,
-                snippet=CASE WHEN length(excluded.snippet) > 0 THEN excluded.snippet ELSE messages.snippet END,
-                body_text=CASE WHEN length(excluded.body_text) > 0 THEN excluded.body_text ELSE messages.body_text END,
-                safe_ast_json=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.safe_ast_json ELSE messages.safe_ast_json END,
-                raw_eml_blob_id=COALESCE(excluded.raw_eml_blob_id, messages.raw_eml_blob_id),
-                is_read=excluded.is_read,
-                has_attachments=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.has_attachments ELSE messages.has_attachments END,
-                has_blocked_remote=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.has_blocked_remote ELSE messages.has_blocked_remote END,
-                tracker_count=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.tracker_count ELSE messages.tracker_count END,
-                threat_level=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.threat_level ELSE messages.threat_level END,
-                security_report_json=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.security_report_json ELSE messages.security_report_json END,
-                rspamd_score=COALESCE(excluded.rspamd_score, messages.rspamd_score)"#,
-            &[
-                id.into(),
-                account_id.into(),
-                folder_id.into(),
-                (imap_uid as i64).into(),
-                subject.into(),
-                from_display.into(),
-                from_address.into(),
-                reply_to.map(|s| s.to_owned()).into(),
-                to_json.into(),
-                cc_json.into(),
-                date_unix.into(),
-                snippet.into(),
-                body_text.into(),
-                safe_ast_json.into(),
-                raw_eml_blob_id.map(|s| s.to_owned()).into(),
-                is_read.into(),
-                has_attachments.into(),
-                has_blocked_remote.into(),
-                tracker_count.into(),
-                threat_level.into(),
-                security_report_json.into(),
-                rspamd_score.into(),
-            ],
-        )?;
-        db.execute("DELETE FROM messages_fts WHERE message_id = ?1", &[id.into()])?;
-        db.execute(
-            "INSERT INTO messages_fts (message_id, subject, from_display, from_address, body_text) VALUES (?1,?2,?3,?4,?5)",
-            &[
-                id.into(),
-                subject.into(),
-                from_display.into(),
-                from_address.into(),
-                body_text.into(),
-            ],
-        )?;
-        Ok(())
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), StorageError> {
+            db.execute(
+                r#"INSERT INTO messages (
+                    id, account_id, folder_id, imap_uid, subject,
+                    from_display, from_address, reply_to, to_json, cc_json,
+                    date_unix, snippet, body_text, safe_ast_json, raw_eml_blob_id,
+                    is_read, has_attachments, has_blocked_remote, tracker_count,
+                    threat_level, security_report_json, rspamd_score
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                ON CONFLICT(folder_id, imap_uid) DO UPDATE SET
+                    subject=excluded.subject,
+                    date_unix=CASE WHEN excluded.date_unix > 0 THEN excluded.date_unix ELSE messages.date_unix END,
+                    snippet=CASE WHEN length(excluded.snippet) > 0 THEN excluded.snippet ELSE messages.snippet END,
+                    body_text=CASE WHEN length(excluded.body_text) > 0 THEN excluded.body_text ELSE messages.body_text END,
+                    safe_ast_json=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.safe_ast_json ELSE messages.safe_ast_json END,
+                    raw_eml_blob_id=COALESCE(excluded.raw_eml_blob_id, messages.raw_eml_blob_id),
+                    is_read=excluded.is_read,
+                    has_attachments=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.has_attachments ELSE messages.has_attachments END,
+                    has_blocked_remote=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.has_blocked_remote ELSE messages.has_blocked_remote END,
+                    tracker_count=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.tracker_count ELSE messages.tracker_count END,
+                    threat_level=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.threat_level ELSE messages.threat_level END,
+                    security_report_json=CASE WHEN excluded.raw_eml_blob_id IS NOT NULL OR length(excluded.body_text) > 0 THEN excluded.security_report_json ELSE messages.security_report_json END,
+                    rspamd_score=COALESCE(excluded.rspamd_score, messages.rspamd_score)"#,
+                &[
+                    id.into(),
+                    account_id.into(),
+                    folder_id.into(),
+                    (imap_uid as i64).into(),
+                    subject.into(),
+                    from_display.into(),
+                    from_address.into(),
+                    reply_to.map(|s| s.to_owned()).into(),
+                    to_json.into(),
+                    cc_json.into(),
+                    date_unix.into(),
+                    snippet.into(),
+                    body_text.into(),
+                    safe_ast_json.into(),
+                    raw_eml_blob_id.map(|s| s.to_owned()).into(),
+                    is_read.into(),
+                    has_attachments.into(),
+                    has_blocked_remote.into(),
+                    tracker_count.into(),
+                    threat_level.into(),
+                    security_report_json.into(),
+                    rspamd_score.into(),
+                ],
+            )?;
+            Self::delete_fts_for_message_ids_in_tx(&db, &[id])?;
+            db.execute(
+                "INSERT INTO messages_fts (message_id, subject, from_display, from_address, body_text) VALUES (?1,?2,?3,?4,?5)",
+                &[
+                    id.into(),
+                    subject.into(),
+                    from_display.into(),
+                    from_address.into(),
+                    body_text.into(),
+                ],
+            )?;
+            let fts_rowid = db.last_insert_rowid();
+            db.execute(
+                "INSERT OR REPLACE INTO messages_fts_map (fts_rowid, message_id) VALUES (?1, ?2)",
+                &[fts_rowid.into(), id.into()],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 
     /// Persist RFC 5322 `message_id_header` and resolve a unified `thread_id` across replies
@@ -1581,6 +1760,39 @@ impl EncryptedStore {
         Ok(())
     }
 
+    pub fn add_trusted_contacts_batch(
+        &self,
+        emails: &[String],
+        source: &str,
+    ) -> Result<(), StorageError> {
+        if emails.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), StorageError> {
+            for email in emails {
+                db.execute(
+                    r#"INSERT OR IGNORE INTO trusted_contacts (email, display_name, trust_level, first_seen_at, source)
+                       VALUES (lower(?1), NULL, 'known', ?2, ?3)"#,
+                    &[email.as_str().into(), now.into(), source.into()],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
     pub fn get_message_detail(&self, message_id: &str) -> Result<Option<(String, String, String, String, String)>, StorageError> {
         let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
         let rows = db.query(
@@ -1805,31 +2017,88 @@ impl EncryptedStore {
         is_read: Option<bool>,
         is_starred: Option<bool>,
     ) -> Result<(), StorageError> {
+        if message_ids.is_empty() || (is_read.is_none() && is_starred.is_none()) {
+            return Ok(());
+        }
         let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
-        for id in message_ids {
-            if let Some(r) = is_read {
-                db.execute(
-                    "UPDATE messages SET is_read = ?1 WHERE id = ?2",
-                    &[(if r { 1i64 } else { 0i64 }).into(), id.as_str().into()],
-                )?;
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), StorageError> {
+            for chunk in message_ids.chunks(400) {
+                match (is_read, is_starred) {
+                    (Some(r), Some(s)) => {
+                        let ph = Self::sql_placeholders(3, chunk.len());
+                        let mut params: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 2);
+                        params.push((if r { 1i64 } else { 0i64 }).into());
+                        params.push((if s { 1i64 } else { 0i64 }).into());
+                        params.extend(chunk.iter().map(|id| id.as_str().into()));
+                        db.execute(
+                            &format!("UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id IN ({ph})"),
+                            &params,
+                        )?;
+                    }
+                    (Some(r), None) => {
+                        let ph = Self::sql_placeholders(2, chunk.len());
+                        let mut params: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                        params.push((if r { 1i64 } else { 0i64 }).into());
+                        params.extend(chunk.iter().map(|id| id.as_str().into()));
+                        db.execute(
+                            &format!("UPDATE messages SET is_read = ?1 WHERE id IN ({ph})"),
+                            &params,
+                        )?;
+                    }
+                    (None, Some(s)) => {
+                        let ph = Self::sql_placeholders(2, chunk.len());
+                        let mut params: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                        params.push((if s { 1i64 } else { 0i64 }).into());
+                        params.extend(chunk.iter().map(|id| id.as_str().into()));
+                        db.execute(
+                            &format!("UPDATE messages SET is_starred = ?1 WHERE id IN ({ph})"),
+                            &params,
+                        )?;
+                    }
+                    (None, None) => {}
+                }
             }
-            if let Some(s) = is_starred {
-                db.execute(
-                    "UPDATE messages SET is_starred = ?1 WHERE id = ?2",
-                    &[(if s { 1i64 } else { 0i64 }).into(), id.as_str().into()],
-                )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
             }
         }
-        Ok(())
     }
 
     pub fn delete_local_messages(&self, message_ids: &[String]) -> Result<(), StorageError> {
-        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
-        for id in message_ids {
-            db.execute("DELETE FROM messages_fts WHERE message_id = ?1", &[id.as_str().into()])?;
-            db.execute("DELETE FROM messages WHERE id = ?1", &[id.as_str().into()])?;
+        if message_ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), StorageError> {
+            let id_refs: Vec<&str> = message_ids.iter().map(String::as_str).collect();
+            Self::delete_fts_for_message_ids_in_tx(&db, &id_refs)?;
+            for chunk in message_ids.chunks(400) {
+                let ph = Self::sql_placeholders(1, chunk.len());
+                let params: Vec<SqlValue> = chunk.iter().map(|id| id.as_str().into()).collect();
+                db.execute(&format!("DELETE FROM messages WHERE id IN ({ph})"), &params)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 
     pub fn list_mail_rules(&self, account_id: &str) -> Result<Vec<MailRuleRow>, StorageError> {
@@ -1909,6 +2178,72 @@ impl EncryptedStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically upsert multiple mail rules in a single SQLCipher transaction.
+    pub fn upsert_mail_rules_batch(&self, rules: &[MailRuleRow]) -> Result<usize, StorageError> {
+        if rules.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<usize, StorageError> {
+            let mut count = 0usize;
+            for rule in rules {
+                db.execute(
+                    r#"INSERT INTO mail_rules (
+                        id, account_id, name, enabled, match_from, match_to, match_subject,
+                        match_body, only_with_attachments, action_move_folder, action_mark_read,
+                        action_star, action_mark_spam, action_delete, priority, created_at
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name,
+                        enabled=excluded.enabled,
+                        match_from=excluded.match_from,
+                        match_to=excluded.match_to,
+                        match_subject=excluded.match_subject,
+                        match_body=excluded.match_body,
+                        only_with_attachments=excluded.only_with_attachments,
+                        action_move_folder=excluded.action_move_folder,
+                        action_mark_read=excluded.action_mark_read,
+                        action_star=excluded.action_star,
+                        action_mark_spam=excluded.action_mark_spam,
+                        action_delete=excluded.action_delete,
+                        priority=excluded.priority"#,
+                    &[
+                        rule.id.as_str().into(),
+                        rule.account_id.as_str().into(),
+                        rule.name.as_str().into(),
+                        (if rule.enabled { 1i64 } else { 0i64 }).into(),
+                        rule.match_from.as_str().into(),
+                        rule.match_to.as_str().into(),
+                        rule.match_subject.as_str().into(),
+                        rule.match_body.as_str().into(),
+                        (if rule.only_with_attachments { 1i64 } else { 0i64 }).into(),
+                        rule.action_move_folder.clone().into(),
+                        (if rule.action_mark_read { 1i64 } else { 0i64 }).into(),
+                        (if rule.action_star { 1i64 } else { 0i64 }).into(),
+                        (if rule.action_mark_spam { 1i64 } else { 0i64 }).into(),
+                        (if rule.action_delete { 1i64 } else { 0i64 }).into(),
+                        rule.priority.into(),
+                        now.into(),
+                    ],
+                )?;
+                count += 1;
+            }
+            Ok(count)
+        })();
+        match res {
+            Ok(n) => {
+                db.exec_batch("COMMIT;")?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = db.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 
     pub fn delete_mail_rule(&self, rule_id: &str) -> Result<(), StorageError> {
@@ -2620,6 +2955,187 @@ mod tests {
         assert!(healed
             .read_quarantine_blob(&raw_blob_meta.blob_id, "raw_eml")
             .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_delete_local_messages_uses_indexed_fts_map_and_batches_605_rows() {
+        let dir = std::env::temp_dir().join(format!("mailmaster_bulk_test_{}", uuid::Uuid::new_v4()));
+        let mk = MasterKey::generate();
+        let store = EncryptedStore::open(&dir, mk.clone()).expect("open store");
+        let acc = AccountRecord {
+            id: "acc-bulk".into(),
+            display_name: "Bulk Tester".into(),
+            email: "bulk@example.com".into(),
+            account_kind: "mailcow".into(),
+            auth_method: "oauth2".into(),
+            imap_host: "mail.example.com".into(),
+            imap_port: 993,
+            imap_tls_mode: "implicit_tls".into(),
+            smtp_host: "mail.example.com".into(),
+            smtp_port: 465,
+            smtp_tls_mode: "implicit_tls".into(),
+            username: "bulk@example.com".into(),
+            oauth_provider: None,
+            oauth_auth_url: None,
+            oauth_token_url: None,
+            oauth_userinfo_url: None,
+            oauth_client_id: None,
+            oauth_scopes: None,
+            oauth_sasl_mechanism: "oauthbearer".into(),
+            oauth_expires_at: None,
+            mailcow_base_url: None,
+            sieve_host: None,
+            sieve_port: None,
+            caldav_url: None,
+            carddav_url: None,
+            pinned_spki_sha256: None,
+            trusted_authserv_id: None,
+            has_mailcow_api_key: false,
+            has_oauth_tokens: false,
+        };
+        store
+            .upsert_account(&acc, AccountSecretsInput::default())
+            .expect("upsert acc");
+        store
+            .upsert_folder("f-inbox", "acc-bulk", "INBOX", "Inbox", "inbox", 0, 0)
+            .expect("upsert folder");
+
+        let mut spam_ids = Vec::with_capacity(605);
+        for i in 0..650u32 {
+            let mid = format!("f-inbox:{}", i + 1);
+            let is_spam = i < 605;
+            if is_spam {
+                spam_ids.push(mid.clone());
+            }
+            let body = if is_spam {
+                format!("BULK_SPAM_CANARY_{i} unwanted promo")
+            } else {
+                format!("KEEP_LEGIT_CANARY_{i} important update")
+            };
+            store
+                .upsert_message(
+                    &mid,
+                    "acc-bulk",
+                    "f-inbox",
+                    i + 1,
+                    &format!("Subject {i}"),
+                    "Sender",
+                    &format!("sender{i}@spam.test"),
+                    None,
+                    "[]",
+                    "[]",
+                    1_700_000_000 + (i as i64),
+                    &body,
+                    &body,
+                    "{}",
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    "low",
+                    "{}",
+                    None,
+                )
+                .expect("upsert msg");
+        }
+
+        // Verify batched locators & metadata lookup across >400 rows (chunks of 400)
+        let locators = store
+            .get_messages_imap_locators(&spam_ids)
+            .expect("batch locators");
+        assert_eq!(locators.len(), 605);
+        let meta = store
+            .list_messages_spam_metadata(&spam_ids)
+            .expect("batch spam metadata");
+        assert_eq!(meta.len(), 605);
+        assert!(meta[0].date_unix >= meta[604].date_unix);
+
+        // Verify batched flag updates across >400 rows
+        store
+            .update_local_message_flags(&spam_ids, Some(true), Some(true))
+            .expect("batch flag update");
+
+        // Verify batched rule inserts
+        let rules: Vec<MailRuleRow> = (0..12)
+            .map(|i| MailRuleRow {
+                id: format!("rule-{i}"),
+                account_id: "acc-bulk".into(),
+                name: format!("Block sender{i}@spam.test"),
+                enabled: true,
+                match_from: format!("sender{i}@spam.test"),
+                match_to: String::new(),
+                match_subject: String::new(),
+                match_body: String::new(),
+                only_with_attachments: false,
+                action_move_folder: None,
+                action_mark_read: true,
+                action_star: false,
+                action_mark_spam: true,
+                action_delete: false,
+                priority: 0,
+            })
+            .collect();
+        assert_eq!(
+            store.upsert_mail_rules_batch(&rules).expect("batch rules"),
+            12
+        );
+        assert_eq!(store.list_mail_rules("acc-bulk").expect("list rules").len(), 12);
+
+        // Delete 605 messages in one indexed transaction — must clean both `messages` & `messages_fts`
+        let started = std::time::Instant::now();
+        store
+            .delete_local_messages(&spam_ids)
+            .expect("bulk delete 605");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 5,
+            "Bulk delete of 605 messages took unexpectedly long: {elapsed:?}"
+        );
+
+        let remaining = store
+            .list_folder_messages("f-inbox", 1000)
+            .expect("remaining msgs");
+        assert_eq!(remaining.len(), 45);
+        assert!(
+            store
+                .search_messages("BULK_SPAM_CANARY_42", 10)
+                .expect("fts search deleted")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_messages("KEEP_LEGIT_CANARY_640", 10)
+                .expect("fts search kept")
+                .len(),
+            1
+        );
+
+        // Simulate upgrading a legacy vault where `messages_fts_map` was not yet backfilled
+        {
+            let db = store.db.lock().expect("lock db");
+            db.execute("DELETE FROM messages_fts_map", &[])
+                .expect("clear map");
+            db.execute(
+                "DELETE FROM schema_meta WHERE key = 'messages_fts_map_v1'",
+                &[],
+            )
+            .expect("clear meta");
+        }
+        drop(store);
+
+        let reopened = EncryptedStore::open(&dir, mk).expect("reopen triggers backfill");
+        reopened
+            .delete_local_messages(&["f-inbox:641".to_owned()])
+            .expect("delete after migration backfill");
+        assert!(
+            reopened
+                .search_messages("KEEP_LEGIT_CANARY_640", 10)
+                .expect("fts search post-migration delete")
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

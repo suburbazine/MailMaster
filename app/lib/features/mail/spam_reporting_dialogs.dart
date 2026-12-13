@@ -111,6 +111,13 @@ class _ReportSpamActionDialogState extends State<ReportSpamActionDialog> {
                     : 'Moves to Junk so Mailcow IMAPSieve / Rspamd trains learn_spam automatically.',
                 style: const TextStyle(fontSize: 12.5, color: Colors.white70),
               ),
+              if (widget.messageCount > 50) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Large selection (${widget.messageCount} messages): moved in paced batches of 50 so server spam training stays fast and avoids rate limits.',
+                  style: const TextStyle(fontSize: 11.5, color: MailMasterTheme.accentCyan),
+                ),
+              ],
               const SizedBox(height: 12),
               const Text(
                 'Blocking Action',
@@ -157,9 +164,11 @@ class _ReportSpamActionDialogState extends State<ReportSpamActionDialog> {
                     'Also submit to ${externalChannels.join(', ')}',
                     style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                   ),
-                  subtitle: const Text(
-                    'Sends intact raw .eml / originating public IP via your opt-in feedback settings',
-                    style: TextStyle(fontSize: 11.5, color: Colors.white54),
+                  subtitle: Text(
+                    widget.messageCount > 10
+                        ? 'Submits intact raw .eml / originating IP for the newest 10 of ${widget.messageCount} messages (all ${widget.messageCount} move to Spam/Junk)'
+                        : 'Sends intact raw .eml / originating public IP via your opt-in feedback settings',
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white54),
                   ),
                   value: _sendExternal,
                   onChanged: (v) => setState(() => _sendExternal = v),

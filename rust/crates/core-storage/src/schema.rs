@@ -98,6 +98,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     tokenize='unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS messages_fts_map (
+    fts_rowid INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_fts_map_mid ON messages_fts_map(message_id);
+
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,

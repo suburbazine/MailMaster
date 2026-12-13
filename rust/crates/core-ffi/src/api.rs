@@ -7,7 +7,7 @@
 
 use crate::frb_generated::StreamSink;
 use core_crypto::MasterKey;
-use core_mailcow::{discover_mailcow_endpoints, run_live_diagnostics, MailcowApiClient};
+use core_mailcow::{discover_mailcow_endpoints, run_live_diagnostics, MailcowApiClient, MailcowError};
 use core_mime::{html_to_plain_fallback, parse_email_bounded, preview_safe_document, sanitize_outgoing_html};
 use core_protocols::dav::{self, DavAuth, ParsedCalendarEvent, ParsedVCard};
 use core_protocols::imap::{
@@ -3223,14 +3223,12 @@ fn group_messages_by_folder(
     store: &EncryptedStore,
     message_ids: &[String],
 ) -> Result<HashMap<String, Vec<(String, u32)>>, String> {
+    let locators = store
+        .get_messages_imap_locators(message_ids)
+        .map_err(|e| e.to_string())?;
     let mut grouped: HashMap<String, Vec<(String, u32)>> = HashMap::new();
-    for id in message_ids {
-        if let Some((_acc, folder_name, uid)) = store
-            .get_message_imap_locator(id)
-            .map_err(|e| e.to_string())?
-        {
-            grouped.entry(folder_name).or_default().push((id.clone(), uid));
-        }
+    for (id, folder_name, uid) in locators {
+        grouped.entry(folder_name).or_default().push((id, uid));
     }
     Ok(grouped)
 }
@@ -3245,14 +3243,24 @@ pub async fn move_messages_to_folder(
         return Ok(0);
     }
     let store = get_store()?;
-    let acc = store
-        .list_accounts()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "Account not found".to_owned())?;
+    let (acc, grouped) = {
+        let store_bg = Arc::clone(&store);
+        let acc_id = account_id.clone();
+        let ids_bg = message_ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<(AccountRecord, HashMap<String, Vec<(String, u32)>>), String> {
+            let acc = store_bg
+                .list_accounts()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|a| a.id == acc_id)
+                .ok_or_else(|| "Account not found".to_owned())?;
+            let grouped = group_messages_by_folder(&store_bg, &ids_bg)?;
+            Ok((acc, grouped))
+        })
+        .await
+        .map_err(|e| format!("Bulk move preparation task failed: {e}"))??
+    };
 
-    let grouped = group_messages_by_folder(&store, &message_ids)?;
     let is_live = acc.has_oauth_tokens || acc.imap_host != "mail.example.com";
     let imap_auth = if is_live {
         Some(resolve_imap_and_smtp_auth(&store, &acc).await?.0)
@@ -3285,9 +3293,14 @@ pub async fn move_messages_to_folder(
     }
 
     if !moved_ids.is_empty() {
-        store
-            .delete_local_messages(&moved_ids)
-            .map_err(|e| e.to_string())?;
+        let store_bg = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || {
+            store_bg
+                .delete_local_messages(&moved_ids)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Local delete task failed: {e}"))??;
     }
     Ok(moved_total)
 }
@@ -3399,12 +3412,34 @@ pub async fn report_messages_as_spam_with_options(
     block_mode: String,
     send_external_reports: Option<bool>,
 ) -> Result<String, String> {
+    const MAX_EXTERNAL_REPORTS: usize = 10;
+    const MAX_SERVER_BLOCK_POLICIES: usize = 150;
+    const MAILCOW_POLICY_CONCURRENCY: usize = 4;
+
     if message_ids.is_empty() {
         return Ok("No messages selected".into());
     }
     let store = get_store()?;
-    let acc = find_account_record(&store, &account_id)?;
-    let folders = store.list_folders(&account_id).map_err(|e| e.to_string())?;
+
+    // Offload initial metadata & config reads to a blocking worker thread so the Tokio runtime
+    // stays responsive even when 500–5,000+ messages are selected at once.
+    let (acc, folders, cfg, meta_rows) = {
+        let store_bg = Arc::clone(&store);
+        let acc_id = account_id.clone();
+        let ids_bg = message_ids.clone();
+        tokio::task::spawn_blocking(move || {
+            let acc = find_account_record(&store_bg, &acc_id)?;
+            let folders = store_bg.list_folders(&acc_id).map_err(|e| e.to_string())?;
+            let cfg = load_spam_report_config_internal(&store_bg);
+            let meta_rows = store_bg
+                .list_messages_spam_metadata(&ids_bg)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((acc, folders, cfg, meta_rows))
+        })
+        .await
+        .map_err(|e| format!("Spam metadata lookup failed: {e}"))??
+    };
+
     let is_gmail = acc.account_kind == "oauth_google"
         || acc.imap_host.to_ascii_lowercase().contains("gmail.com");
 
@@ -3426,38 +3461,62 @@ pub async fn report_messages_as_spam_with_options(
             }
         });
 
-    let cfg = load_spam_report_config_internal(&store);
     let do_external = send_external_reports.unwrap_or(cfg.auto_report_on_spam)
         && (cfg.spamcop_enabled || cfg.arf_enabled || cfg.abuseipdb_enabled);
 
-    // Collect metadata & raw .eml snapshots BEFORE moving messages (since UIDs change after UID MOVE!)
-    struct SpamSnapshot {
+    // Collect raw .eml snapshots ONLY for the newest MAX_EXTERNAL_REPORTS (10) messages BEFORE
+    // moving (since UIDs change after UID MOVE). Never fetch 600+ bodies sequentially when only
+    // 10 external reports are ever dispatched!
+    struct ExternalSpamSnapshot {
         from_addr: String,
         subject: String,
         threat_level: String,
         auth_summary: Option<String>,
-        raw_eml: Option<Vec<u8>>,
+        raw_eml: Vec<u8>,
     }
-    let mut snapshots = Vec::new();
-    for mid in &message_ids {
-        if let Ok(Some(mut detail)) = store.get_message_full_detail(mid) {
-            if do_external && detail.raw_eml_blob_id.is_none() {
-                let _ = fetch_message_body_on_demand(mid.clone()).await;
-                if let Ok(Some(refreshed)) = store.get_message_full_detail(mid) {
-                    detail = refreshed;
+    let mut external_snapshots = Vec::new();
+    if do_external {
+        for row in meta_rows.iter().take(MAX_EXTERNAL_REPORTS) {
+            let mut blob_id = row.raw_eml_blob_id.clone();
+            if blob_id.is_none() {
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    fetch_message_body_on_demand(row.id.clone()),
+                )
+                .await
+                .is_ok()
+                {
+                    let store_bg = Arc::clone(&store);
+                    let mid = row.id.clone();
+                    if let Ok(Ok(Some((_, refreshed_blob)))) = tokio::task::spawn_blocking(move || {
+                        store_bg.get_message_reply_metadata(&mid)
+                    })
+                    .await
+                    {
+                        blob_id = refreshed_blob;
+                    }
                 }
             }
-            let raw_eml = if do_external {
-                detail
-                    .raw_eml_blob_id
-                    .as_deref()
-                    .and_then(|bid| store.read_quarantine_blob(bid, "raw_eml").ok())
-                    .map(|z| z.to_vec())
-            } else {
-                None
+            let Some(bid) = blob_id else {
+                continue;
+            };
+            let raw_eml_opt = {
+                let store_bg = Arc::clone(&store);
+                tokio::task::spawn_blocking(move || {
+                    store_bg
+                        .read_quarantine_blob(&bid, "raw_eml")
+                        .ok()
+                        .map(|z| z.to_vec())
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+            let Some(raw_eml) = raw_eml_opt else {
+                continue;
             };
             let sec: serde_json::Value =
-                serde_json::from_str(&detail.security_report_json).unwrap_or_default();
+                serde_json::from_str(&row.security_report_json).unwrap_or_default();
             let threat_level = sec
                 .get("overall_level")
                 .and_then(|v| v.as_str())
@@ -3471,9 +3530,9 @@ pub async fn report_messages_as_spam_with_options(
                     a.get("dmarc").and_then(|v| v.as_str()).unwrap_or("none")
                 )
             });
-            snapshots.push(SpamSnapshot {
-                from_addr: detail.from_address,
-                subject: detail.subject,
+            external_snapshots.push(ExternalSpamSnapshot {
+                from_addr: row.from_address.clone(),
+                subject: row.subject.clone(),
                 threat_level,
                 auth_summary,
                 raw_eml,
@@ -3481,7 +3540,7 @@ pub async fn report_messages_as_spam_with_options(
         }
     }
 
-    // 1. Move to provider's real Junk/Spam folder (trains Gmail Spam / Mailcow Rspamd learn_spam)
+    // 1. Move to provider's real Junk/Spam folder (chunked IMAP UID MOVE + batched indexed FTS/SQL delete)
     let moved = move_messages_to_folder(account_id.clone(), message_ids, junk_folder.clone()).await?;
     let mut notes = vec![format!(
         "Moved {moved} message(s) to {junk_folder} ({})",
@@ -3492,93 +3551,167 @@ pub async fn report_messages_as_spam_with_options(
     let norm_block = block_mode.trim().to_ascii_lowercase();
     if matches!(norm_block.as_str(), "sender" | "domain" | "domain_server_wide") {
         let mut patterns = std::collections::BTreeSet::new();
-        for snap in &snapshots {
-            let sender = snap.from_addr.trim().to_ascii_lowercase();
-            if !sender.contains('@') || sender == acc.email.to_ascii_lowercase() {
+        let own_email_lower = acc.email.to_ascii_lowercase();
+        for row in &meta_rows {
+            let sender = row.from_address.trim().to_ascii_lowercase();
+            if !sender.contains('@') || sender == own_email_lower {
                 continue;
             }
             if norm_block == "sender" {
                 patterns.insert(sender);
             } else if let Some((_, dom)) = sender.split_once('@') {
-                if !dom.is_empty() && !acc.email.to_ascii_lowercase().ends_with(&format!("@{dom}")) {
+                if !dom.is_empty() && !own_email_lower.ends_with(&format!("@{dom}")) {
                     patterns.insert(format!("*@{dom}"));
                 }
             }
         }
 
-        let mailcow_client = build_mailcow_client(&account_id).await.ok();
-        let own_domain = acc.email.split_once('@').map(|(_, d)| d.to_owned());
-        let mut server_blocked = 0u32;
-        let mut rule_blocked = 0u32;
-
-        for pat in &patterns {
-            if let Some(ref client) = mailcow_client {
-                let api_res = if norm_block == "domain_server_wide" {
-                    if let Some(ref dom) = own_domain {
-                        client.add_domain_policy(dom, true, pat).await
-                    } else {
-                        client.add_mailbox_policy(&acc.email, true, pat).await
+        // 2a. Batch-create any missing local auto-spam rules in ONE SQLCipher transaction
+        let patterns_vec: Vec<String> = patterns.iter().cloned().collect();
+        let rule_blocked = {
+            let store_bg = Arc::clone(&store);
+            let acc_id = account_id.clone();
+            let pats_bg = patterns_vec.clone();
+            tokio::task::spawn_blocking(move || -> usize {
+                let existing_rules = store_bg.list_mail_rules(&acc_id).unwrap_or_default();
+                let existing_matches: std::collections::HashSet<String> = existing_rules
+                    .into_iter()
+                    .filter(|r| r.action_mark_spam)
+                    .map(|r| r.match_from.to_ascii_lowercase())
+                    .collect();
+                let mut to_insert = Vec::new();
+                for pat in &pats_bg {
+                    let rule_match = pat.trim_start_matches('*').to_owned();
+                    if !existing_matches.contains(&rule_match.to_ascii_lowercase()) {
+                        to_insert.push(MailRuleRow {
+                            id: format!("block-{}", Uuid::new_v4()),
+                            account_id: acc_id.clone(),
+                            name: format!("Block {pat}"),
+                            enabled: true,
+                            match_from: rule_match,
+                            match_to: String::new(),
+                            match_subject: String::new(),
+                            match_body: String::new(),
+                            only_with_attachments: false,
+                            action_move_folder: None,
+                            action_mark_read: true,
+                            action_star: false,
+                            action_mark_spam: true,
+                            action_delete: false,
+                            priority: 0,
+                        });
                     }
-                } else {
-                    client.add_mailbox_policy(&acc.email, true, pat).await
-                };
-                if api_res.is_ok() {
-                    server_blocked += 1;
                 }
+                store_bg.upsert_mail_rules_batch(&to_insert).unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0)
+        };
+
+        // 2b. Sync missing blacklist patterns to Mailcow Rspamd with deduplication,
+        // bounded concurrency (4), per-bulk cap (150), and rate-limit/auth circuit-breaker.
+        let mut server_blocked = 0u32;
+        let mut server_capped = false;
+        let mut server_stopped_early = false;
+        if let Ok(client) = build_mailcow_client(&account_id).await {
+            let existing_bl: std::collections::HashSet<String> = client
+                .list_mailbox_policies(&acc.email)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.is_blacklist)
+                .map(|p| p.value.trim().to_ascii_lowercase())
+                .collect();
+
+            let mut to_sync: Vec<String> = patterns_vec
+                .into_iter()
+                .filter(|p| !existing_bl.contains(&p.to_ascii_lowercase()))
+                .collect();
+            if to_sync.len() > MAX_SERVER_BLOCK_POLICIES {
+                to_sync.truncate(MAX_SERVER_BLOCK_POLICIES);
+                server_capped = true;
             }
-            // Always also add a local auto-spam MailMaster rule so IMAP/Gmail accounts enforce it too
-            let rule_match = pat.trim_start_matches('*').to_owned();
-            let existing_rules = store.list_mail_rules(&account_id).unwrap_or_default();
-            if !existing_rules
-                .iter()
-                .any(|r| r.action_mark_spam && r.match_from.eq_ignore_ascii_case(&rule_match))
-            {
-                let rule = MailRuleRow {
-                    id: format!("block-{}", Uuid::new_v4()),
-                    account_id: account_id.clone(),
-                    name: format!("Block {pat}"),
-                    enabled: true,
-                    match_from: rule_match,
-                    match_to: String::new(),
-                    match_subject: String::new(),
-                    match_body: String::new(),
-                    only_with_attachments: false,
-                    action_move_folder: None,
-                    action_mark_read: true,
-                    action_star: false,
-                    action_mark_spam: true,
-                    action_delete: false,
-                    priority: 0,
-                };
-                if store.upsert_mail_rule(&rule).is_ok() {
-                    rule_blocked += 1;
+
+            let client_arc = Arc::new(client);
+            let own_domain = acc.email.split_once('@').map(|(_, d)| d.to_owned());
+            let mailbox = acc.email.clone();
+
+            for batch in to_sync.chunks(MAILCOW_POLICY_CONCURRENCY) {
+                let mut set = tokio::task::JoinSet::new();
+                for pat in batch {
+                    let c = Arc::clone(&client_arc);
+                    let mbox = mailbox.clone();
+                    let dom = own_domain.clone();
+                    let mode = norm_block.clone();
+                    let p = pat.clone();
+                    set.spawn(async move {
+                        if mode == "domain_server_wide" {
+                            if let Some(ref d) = dom {
+                                c.add_domain_policy(d, true, &p).await
+                            } else {
+                                c.add_mailbox_policy(&mbox, true, &p).await
+                            }
+                        } else {
+                            c.add_mailbox_policy(&mbox, true, &p).await
+                        }
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(_)) => server_blocked += 1,
+                        Ok(Err(MailcowError::ApiError { status, .. }))
+                            if matches!(status, 401 | 403 | 429) =>
+                        {
+                            server_stopped_early = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if server_stopped_early {
+                    break;
                 }
             }
         }
+
         if server_blocked > 0 {
-            notes.push(format!("Added {server_blocked} entry(s) to Mailcow Rspamd blacklist"));
+            if server_capped {
+                notes.push(format!(
+                    "Added {server_blocked} entry(s) to Mailcow Rspamd blacklist (capped at {MAX_SERVER_BLOCK_POLICIES} per bulk action; rest covered locally)"
+                ));
+            } else {
+                notes.push(format!("Added {server_blocked} entry(s) to Mailcow Rspamd blacklist"));
+            }
+        }
+        if server_stopped_early {
+            notes.push("Stopped server blacklist sync early due to server rate/auth response".into());
         }
         if rule_blocked > 0 {
             notes.push(format!("Created {rule_blocked} auto-spam filter rule(s)"));
         }
     }
 
-    // 3. Opt-in external feedback reporting (SpamCop, RFC 5965 ARF, AbuseIPDB)
-    if do_external {
+    // 3. Opt-in external feedback reporting (SpamCop, RFC 5965 ARF, AbuseIPDB — capped at 10 newest)
+    if do_external && !external_snapshots.is_empty() {
         let smtp_auth_opt = resolve_imap_and_smtp_auth(&store, &acc).await.ok().map(|(_, s)| s);
-        let abuse_key = store
-            .get_sealed_setting(ABUSEIPDB_KEY_SETTING)
+        let abuse_key = {
+            let store_bg = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || {
+                store_bg
+                    .get_sealed_setting(ABUSEIPDB_KEY_SETTING)
+                    .ok()
+                    .flatten()
+            })
+            .await
             .ok()
-            .flatten();
+            .flatten()
+        };
         let mut sc_sent = 0u32;
         let mut arf_sent = 0u32;
         let mut ab_sent = 0u32;
         let mut reported_ips = std::collections::HashSet::new();
 
-        for snap in snapshots.iter().take(10) {
-            let Some(ref raw_eml) = snap.raw_eml else {
-                continue;
-            };
+        for snap in &external_snapshots {
+            let raw_eml = &snap.raw_eml;
             let source_ip = spam_report::extract_originating_source_ip(raw_eml);
             let reported_domain = snap
                 .from_addr
@@ -3693,19 +3826,29 @@ pub async fn mark_messages_as_not_spam(
         return Ok("No messages selected".into());
     }
     let store = get_store()?;
-    let acc = find_account_record(&store, &account_id)?;
-
-    let mut senders = std::collections::BTreeSet::new();
-    if whitelist_sender {
-        for mid in &message_ids {
-            if let Ok(Some(d)) = store.get_message_full_detail(mid) {
-                let s = d.from_address.trim().to_ascii_lowercase();
-                if s.contains('@') {
-                    senders.insert(s);
+    let (acc, senders) = {
+        let store_bg = Arc::clone(&store);
+        let acc_id = account_id.clone();
+        let ids_bg = message_ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<(AccountRecord, Vec<String>), String> {
+            let acc = find_account_record(&store_bg, &acc_id)?;
+            let mut set = std::collections::BTreeSet::new();
+            if whitelist_sender {
+                for row in store_bg
+                    .list_messages_spam_metadata(&ids_bg)
+                    .map_err(|e| e.to_string())?
+                {
+                    let s = row.from_address.trim().to_ascii_lowercase();
+                    if s.contains('@') {
+                        set.insert(s);
+                    }
                 }
             }
-        }
-    }
+            Ok((acc, set.into_iter().collect()))
+        })
+        .await
+        .map_err(|e| format!("Not-spam metadata lookup failed: {e}"))??
+    };
 
     let moved = move_messages_to_folder(account_id.clone(), message_ids, "INBOX".into()).await?;
     let is_gmail = acc.account_kind == "oauth_google"
@@ -3716,13 +3859,53 @@ pub async fn mark_messages_as_not_spam(
     )];
 
     if whitelist_sender && !senders.is_empty() {
-        let mailcow_client = build_mailcow_client(&account_id).await.ok();
+        {
+            let store_bg = Arc::clone(&store);
+            let senders_bg = senders.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_bg.add_trusted_contacts_batch(&senders_bg, "manual")
+            })
+            .await;
+        }
         let mut wl_count = 0u32;
-        for sender in &senders {
-            let _ = store.add_trusted_contact(sender, None, "manual");
-            if let Some(ref client) = mailcow_client {
-                if client.add_mailbox_policy(&acc.email, false, sender).await.is_ok() {
-                    wl_count += 1;
+        if let Ok(client) = build_mailcow_client(&account_id).await {
+            let existing_wl: std::collections::HashSet<String> = client
+                .list_mailbox_policies(&acc.email)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.is_blacklist)
+                .map(|p| p.value.trim().to_ascii_lowercase())
+                .collect();
+            let to_wl: Vec<String> = senders
+                .iter()
+                .filter(|s| !existing_wl.contains(&s.to_ascii_lowercase()))
+                .take(150)
+                .cloned()
+                .collect();
+            let client_arc = Arc::new(client);
+            let mut stop_early = false;
+            for batch in to_wl.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for sender in batch {
+                    let c = Arc::clone(&client_arc);
+                    let mbox = acc.email.clone();
+                    let s = sender.clone();
+                    set.spawn(async move { c.add_mailbox_policy(&mbox, false, &s).await });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(_)) => wl_count += 1,
+                        Ok(Err(MailcowError::ApiError { status, .. }))
+                            if matches!(status, 401 | 403 | 429) =>
+                        {
+                            stop_early = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if stop_early {
+                    break;
                 }
             }
         }
@@ -3745,19 +3928,29 @@ pub async fn delete_messages(
         return Ok(0);
     }
     let store = get_store()?;
-    let acc = store
-        .list_accounts()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "Account not found".to_owned())?;
-    let folders = store.list_folders(&account_id).map_err(|e| e.to_string())?;
-    let trash_folder = folders
-        .iter()
-        .find(|f| f.role == "trash")
-        .map(|f| f.imap_name.clone());
+    let (acc, trash_folder, grouped) = {
+        let store_bg = Arc::clone(&store);
+        let acc_id = account_id.clone();
+        let ids_bg = message_ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<(AccountRecord, Option<String>, HashMap<String, Vec<(String, u32)>>), String> {
+            let acc = store_bg
+                .list_accounts()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|a| a.id == acc_id)
+                .ok_or_else(|| "Account not found".to_owned())?;
+            let folders = store_bg.list_folders(&acc_id).map_err(|e| e.to_string())?;
+            let trash_folder = folders
+                .iter()
+                .find(|f| f.role == "trash")
+                .map(|f| f.imap_name.clone());
+            let grouped = group_messages_by_folder(&store_bg, &ids_bg)?;
+            Ok((acc, trash_folder, grouped))
+        })
+        .await
+        .map_err(|e| format!("Bulk delete preparation failed: {e}"))??
+    };
 
-    let grouped = group_messages_by_folder(&store, &message_ids)?;
     let is_live = acc.has_oauth_tokens || acc.imap_host != "mail.example.com";
     let imap_auth = if is_live {
         Some(resolve_imap_and_smtp_auth(&store, &acc).await?.0)
@@ -3787,9 +3980,14 @@ pub async fn delete_messages(
     }
 
     if !deleted_ids.is_empty() {
-        store
-            .delete_local_messages(&deleted_ids)
-            .map_err(|e| e.to_string())?;
+        let store_bg = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || {
+            store_bg
+                .delete_local_messages(&deleted_ids)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Local delete task failed: {e}"))??;
     }
     Ok(deleted_total)
 }
@@ -3805,14 +4003,24 @@ pub async fn set_messages_flags(
         return Ok(0);
     }
     let store = get_store()?;
-    let acc = store
-        .list_accounts()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| "Account not found".to_owned())?;
+    let (acc, grouped) = {
+        let store_bg = Arc::clone(&store);
+        let acc_id = account_id.clone();
+        let ids_bg = message_ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<(AccountRecord, HashMap<String, Vec<(String, u32)>>), String> {
+            let acc = store_bg
+                .list_accounts()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|a| a.id == acc_id)
+                .ok_or_else(|| "Account not found".to_owned())?;
+            let grouped = group_messages_by_folder(&store_bg, &ids_bg)?;
+            Ok((acc, grouped))
+        })
+        .await
+        .map_err(|e| format!("Flag update preparation failed: {e}"))??
+    };
 
-    let grouped = group_messages_by_folder(&store, &message_ids)?;
     let is_live = acc.has_oauth_tokens || acc.imap_host != "mail.example.com";
     if is_live {
         let (imap_auth, _) = resolve_imap_and_smtp_auth(&store, &acc).await?;
@@ -3833,10 +4041,16 @@ pub async fn set_messages_flags(
         }
     }
 
-    store
-        .update_local_message_flags(&message_ids, is_read, is_starred)
-        .map_err(|e| e.to_string())?;
-    Ok(message_ids.len() as u32)
+    let count = message_ids.len() as u32;
+    let store_bg = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || {
+        store_bg
+            .update_local_message_flags(&message_ids, is_read, is_starred)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Local flag update task failed: {e}"))??;
+    Ok(count)
 }
 
 /// Create a new folder on the live IMAP server and persist it in local SQLCipher.

@@ -56,6 +56,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   final ValueNotifier<String?> _syncStatusNotifier = ValueNotifier<String?>(null);
   final ValueNotifier<DateTime?> _lastSyncedAtNotifier = ValueNotifier<DateTime?>(null);
   final ValueNotifier<int> _idleStatusVersion = ValueNotifier<int>(0);
+  final ValueNotifier<String?> _bulkActionStatusNotifier = ValueNotifier<String?>(null);
   bool _searchingServer = false;
   bool _includeServerSearch = true;
   String _activeSearchQuery = '';
@@ -540,6 +541,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _syncStatusNotifier.dispose();
     _lastSyncedAtNotifier.dispose();
     _idleStatusVersion.dispose();
+    _bulkActionStatusNotifier.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -1258,110 +1260,164 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return _folders.any((f) => f.imapName == _activeFolderImapName && f.role == 'junk');
   }
 
+  Future<T?> _runBulkAction<T>(
+    String statusLabel,
+    Future<T> Function() action,
+  ) async {
+    final active = _bulkActionStatusNotifier.value;
+    if (active != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Action already in progress: $active')),
+        );
+      }
+      return null;
+    }
+    _bulkActionStatusNotifier.value = statusLabel;
+    try {
+      return await action();
+    } finally {
+      if (mounted) {
+        _bulkActionStatusNotifier.value = null;
+      }
+    }
+  }
+
   Future<void> _reportSpamIds(List<String> ids) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
+    if (_bulkActionStatusNotifier.value != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Please wait — ${_bulkActionStatusNotifier.value}')),
+      );
+      return;
+    }
     final choice = await ReportSpamActionDialog.show(
       context,
       account: acc,
       messageCount: ids.length,
     );
     if (choice == null || !mounted) return;
-    try {
-      final msg = await rust_api.reportMessagesAsSpamWithOptions(
-        accountId: acc.id,
-        messageIds: ids,
-        blockMode: choice.blockMode,
-        sendExternalReports: choice.sendExternalReports,
-      );
-      await _reloadActiveFolderFromVault();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Report spam failed: $e')),
-      );
-    }
+    final label = ids.length == 1
+        ? 'Reporting 1 message as spam…'
+        : 'Reporting ${ids.length} messages as spam…';
+    await _runBulkAction<void>(label, () async {
+      try {
+        final msg = await rust_api.reportMessagesAsSpamWithOptions(
+          accountId: acc.id,
+          messageIds: ids,
+          blockMode: choice.blockMode,
+          sendExternalReports: choice.sendExternalReports,
+        );
+        await _reloadActiveFolderFromVault();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Report spam failed: $e')),
+        );
+      }
+    });
   }
 
   Future<void> _markNotSpamIds(List<String> ids, {bool whitelistSender = false}) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
-    try {
-      final msg = await rust_api.markMessagesAsNotSpam(
-        accountId: acc.id,
-        messageIds: ids,
-        whitelistSender: whitelistSender,
-      );
-      await _reloadActiveFolderFromVault();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Not spam failed: $e')),
-      );
-    }
+    final label = ids.length == 1
+        ? 'Marking 1 message as not spam…'
+        : 'Marking ${ids.length} messages as not spam…';
+    await _runBulkAction<void>(label, () async {
+      try {
+        final msg = await rust_api.markMessagesAsNotSpam(
+          accountId: acc.id,
+          messageIds: ids,
+          whitelistSender: whitelistSender,
+        );
+        await _reloadActiveFolderFromVault();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Not spam failed: $e')),
+        );
+      }
+    });
   }
 
   Future<void> _moveIdsToFolder(List<String> ids, String targetFolderImapName) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
-    try {
-      final count = await rust_api.moveMessagesToFolder(
-        accountId: acc.id,
-        messageIds: ids,
-        targetFolderImapName: targetFolderImapName,
-      );
-      await _reloadActiveFolderFromVault();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Moved $count message(s) to $targetFolderImapName')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Move failed: $e')),
-      );
-    }
+    final label = ids.length == 1
+        ? 'Moving 1 message to $targetFolderImapName…'
+        : 'Moving ${ids.length} messages to $targetFolderImapName…';
+    await _runBulkAction<void>(label, () async {
+      try {
+        final count = await rust_api.moveMessagesToFolder(
+          accountId: acc.id,
+          messageIds: ids,
+          targetFolderImapName: targetFolderImapName,
+        );
+        await _reloadActiveFolderFromVault();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Moved $count message(s) to $targetFolderImapName')),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Move failed: $e')),
+        );
+      }
+    });
   }
 
   Future<void> _deleteIds(List<String> ids) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
-    try {
-      final count = await rust_api.deleteMessages(accountId: acc.id, messageIds: ids);
-      await _reloadActiveFolderFromVault();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Deleted $count message(s)')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Delete failed: $e')),
-      );
-    }
+    final label = ids.length == 1
+        ? 'Deleting 1 message…'
+        : 'Deleting ${ids.length} messages…';
+    await _runBulkAction<void>(label, () async {
+      try {
+        final count = await rust_api.deleteMessages(accountId: acc.id, messageIds: ids);
+        await _reloadActiveFolderFromVault();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Deleted $count message(s)')),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Delete failed: $e')),
+        );
+      }
+    });
   }
 
   Future<void> _setFlagsOnIds(List<String> ids, {bool? isRead, bool? isStarred}) async {
     final acc = _activeAccount;
     if (acc == null || ids.isEmpty) return;
-    try {
-      await rust_api.setMessagesFlags(
-        accountId: acc.id,
-        messageIds: ids,
-        isRead: isRead,
-        isStarred: isStarred,
-      );
-      await _reloadActiveFolderFromVault();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Flag update failed: $e')),
-      );
-    }
+    final label = ids.length == 1
+        ? 'Updating 1 message…'
+        : 'Updating ${ids.length} messages…';
+    await _runBulkAction<void>(label, () async {
+      try {
+        await rust_api.setMessagesFlags(
+          accountId: acc.id,
+          messageIds: ids,
+          isRead: isRead,
+          isStarred: isStarred,
+        );
+        await _reloadActiveFolderFromVault();
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: MailMasterTheme.criticalRed, content: Text('Flag update failed: $e')),
+        );
+      }
+    });
   }
 
   Future<void> _openCreateRuleFromMessage(rust_api.MessageDetailDto detail) =>
@@ -2723,117 +2779,184 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
         // Bulk Multi-Select Organization Action Bar (only shown when actively selecting messages)
         if (_selectionMode)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: const BoxDecoration(
-              color: MailMasterTheme.surfaceElevated,
-              border: Border(bottom: BorderSide(color: MailMasterTheme.accentCyan)),
-            ),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
+          ValueListenableBuilder<String?>(
+            valueListenable: _bulkActionStatusNotifier,
+            builder: (_, bulkStatus, _) {
+              final busy = bulkStatus != null;
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: const BoxDecoration(
+                  color: MailMasterTheme.surfaceElevated,
+                  border: Border(bottom: BorderSide(color: MailMasterTheme.accentCyan)),
+                ),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      Text(
+                        '${_selectedIds.length} sel',
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: MailMasterTheme.accentCyan, fontSize: 12.5),
+                      ),
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => setState(() {
+                                  if (_selectedIds.length == visible.length) {
+                                    _selectedIds.clear();
+                                  } else {
+                                    _selectedIds
+                                      ..clear()
+                                      ..addAll(visible.map((m) => m.id));
+                                  }
+                                }),
+                        child: Text(_selectedIds.length == visible.length ? 'None' : 'All'),
+                      ),
+                      if (_folders.isNotEmpty)
+                        PopupMenuButton<String>(
+                          enabled: !busy && _selectedIds.isNotEmpty,
+                          tooltip: 'Move selected to folder',
+                          onSelected: (target) => _moveIdsToFolder(_selectedIds.toList(), target),
+                          itemBuilder: (_) => _folders
+                              .map((f) => PopupMenuItem<String>(value: f.imapName, child: Text(f.displayName)))
+                              .toList(),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                            child: Opacity(
+                              opacity: (busy || _selectedIds.isEmpty) ? 0.4 : 1.0,
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.drive_file_move_outline, size: 17),
+                                  SizedBox(width: 4),
+                                  Text('Move', style: TextStyle(fontSize: 12.5)),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: 'Mark Read',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: (busy || _selectedIds.isEmpty)
+                            ? null
+                            : () => _setFlagsOnIds(_selectedIds.toList(), isRead: true),
+                        icon: const Icon(Icons.mark_email_read_outlined, size: 18),
+                      ),
+                      IconButton(
+                        tooltip: 'Mark Unread',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: (busy || _selectedIds.isEmpty)
+                            ? null
+                            : () => _setFlagsOnIds(_selectedIds.toList(), isRead: false),
+                        icon: const Icon(Icons.mark_email_unread_outlined, size: 18),
+                      ),
+                      IconButton(
+                        tooltip: 'Star Selected',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: (busy || _selectedIds.isEmpty)
+                            ? null
+                            : () => _setFlagsOnIds(_selectedIds.toList(), isStarred: true),
+                        icon: const Icon(Icons.star_outline_rounded, size: 18, color: MailMasterTheme.warnAmber),
+                      ),
+                      if (_isInSpamFolder)
+                        IconButton(
+                          tooltip: 'Not Spam (Move to Inbox & Learn Ham)',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: (busy || _selectedIds.isEmpty)
+                              ? null
+                              : () => _markNotSpamIds(_selectedIds.toList()),
+                          icon: const Icon(Icons.verified_user_outlined, size: 18, color: MailMasterTheme.safeGreen),
+                        )
+                      else
+                        IconButton(
+                          tooltip: 'Report Spam',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: (busy || _selectedIds.isEmpty)
+                              ? null
+                              : () => _reportSpamIds(_selectedIds.toList()),
+                          icon: const Icon(Icons.report_gmailerrorred_rounded, size: 18, color: MailMasterTheme.warnAmber),
+                        ),
+                      IconButton(
+                        tooltip: 'Delete Selected',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: (busy || _selectedIds.isEmpty)
+                            ? null
+                            : () => _confirmAndDeleteIds(
+                                  _selectedIds.toList(),
+                                  description: '${_selectedIds.length} selected messages',
+                                ),
+                        icon: const Icon(Icons.delete_outline, size: 18, color: MailMasterTheme.criticalRed),
+                      ),
+                      IconButton(
+                        tooltip: 'Close Selection',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: busy
+                            ? null
+                            : () => setState(() {
+                                  _selectionMode = false;
+                                  _selectedIds.clear();
+                                }),
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+
+        // Non-blocking progress indicator while a bulk spam/move/delete/flag action runs in Rust
+        ValueListenableBuilder<String?>(
+          valueListenable: _bulkActionStatusNotifier,
+          builder: (_, status, _) {
+            if (status == null) return const SizedBox.shrink();
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: const BoxDecoration(
+                color: MailMasterTheme.surfaceElevated,
+                border: Border(bottom: BorderSide(color: MailMasterTheme.warnAmber)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    '${_selectedIds.length} sel',
-                    style: const TextStyle(fontWeight: FontWeight.bold, color: MailMasterTheme.accentCyan, fontSize: 12.5),
-                  ),
-                  TextButton(
-                    onPressed: () => setState(() {
-                      if (_selectedIds.length == visible.length) {
-                        _selectedIds.clear();
-                      } else {
-                        _selectedIds
-                          ..clear()
-                          ..addAll(visible.map((m) => m.id));
-                      }
-                    }),
-                    child: Text(_selectedIds.length == visible.length ? 'None' : 'All'),
-                  ),
-                  if (_folders.isNotEmpty)
-                    PopupMenuButton<String>(
-                      tooltip: 'Move selected to folder',
-                      onSelected: (target) => _moveIdsToFolder(_selectedIds.toList(), target),
-                      itemBuilder: (_) => _folders
-                          .map((f) => PopupMenuItem<String>(value: f.imapName, child: Text(f.displayName)))
-                          .toList(),
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                        child: Row(
-                          children: [
-                            Icon(Icons.drive_file_move_outline, size: 17),
-                            SizedBox(width: 4),
-                            Text('Move', style: TextStyle(fontSize: 12.5)),
-                          ],
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: MailMasterTheme.warnAmber,
                         ),
                       ),
-                    ),
-                  IconButton(
-                    tooltip: 'Mark Read',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => _setFlagsOnIds(_selectedIds.toList(), isRead: true),
-                    icon: const Icon(Icons.mark_email_read_outlined, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          status,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: MailMasterTheme.warnAmber,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
                   ),
-                  IconButton(
-                    tooltip: 'Mark Unread',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => _setFlagsOnIds(_selectedIds.toList(), isRead: false),
-                    icon: const Icon(Icons.mark_email_unread_outlined, size: 18),
-                  ),
-                  IconButton(
-                    tooltip: 'Star Selected',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => _setFlagsOnIds(_selectedIds.toList(), isStarred: true),
-                    icon: const Icon(Icons.star_outline_rounded, size: 18, color: MailMasterTheme.warnAmber),
-                  ),
-                  if (_isInSpamFolder)
-                    IconButton(
-                      tooltip: 'Not Spam (Move to Inbox & Learn Ham)',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _selectedIds.isEmpty
-                          ? null
-                          : () => _markNotSpamIds(_selectedIds.toList()),
-                      icon: const Icon(Icons.verified_user_outlined, size: 18, color: MailMasterTheme.safeGreen),
-                    )
-                  else
-                    IconButton(
-                      tooltip: 'Report Spam',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _selectedIds.isEmpty
-                          ? null
-                          : () => _reportSpamIds(_selectedIds.toList()),
-                      icon: const Icon(Icons.report_gmailerrorred_rounded, size: 18, color: MailMasterTheme.warnAmber),
-                    ),
-                  IconButton(
-                    tooltip: 'Delete Selected',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _selectedIds.isEmpty
-                        ? null
-                        : () => _confirmAndDeleteIds(
-                              _selectedIds.toList(),
-                              description: '${_selectedIds.length} selected messages',
-                            ),
-                    icon: const Icon(Icons.delete_outline, size: 18, color: MailMasterTheme.criticalRed),
-                  ),
-                  IconButton(
-                    tooltip: 'Close Selection',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => setState(() {
-                      _selectionMode = false;
-                      _selectedIds.clear();
-                    }),
-                    icon: const Icon(Icons.close_rounded, size: 18),
+                  const SizedBox(height: 4),
+                  const LinearProgressIndicator(
+                    minHeight: 2,
+                    color: MailMasterTheme.warnAmber,
+                    backgroundColor: MailMasterTheme.borderDark,
                   ),
                 ],
               ),
-            ),
-          ),
+            );
+          },
+        ),
         Expanded(
           child: visible.isEmpty
               ? ListenableBuilder(
