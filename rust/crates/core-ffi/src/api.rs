@@ -43,6 +43,62 @@ static OAUTH_COMPLETED: OnceLock<Mutex<HashMap<String, CompletedOAuthMemory>>> =
 static IDLE_WATCHERS: OnceLock<Mutex<HashMap<(String, String), (u64, watch::Sender<bool>)>>> =
     OnceLock::new();
 static IDLE_GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+static SPAM_BURST_STATE: OnceLock<Mutex<HashMap<String, SpamBurstTracker>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct SpamBurstTracker {
+    window_start: std::time::Instant,
+    recent_messages: usize,
+    consecutive_waves: u32,
+}
+
+/// Pure exponential limiter policy for back-to-back spam reporting on the same account.
+/// Returns `(pre_move_cooldown_secs, imap_chunk_burst_level)`.
+fn compute_spam_burst_pacing(
+    recent_messages: usize,
+    consecutive_waves: u32,
+    incoming_count: usize,
+) -> (u64, u32) {
+    let total = recent_messages.saturating_add(incoming_count);
+    if incoming_count < 25 && total <= 50 {
+        return (0, 0);
+    }
+    let cooldown_secs = if consecutive_waves == 0 {
+        0
+    } else {
+        (2u64 << (consecutive_waves - 1).min(4)).min(30)
+    };
+    let burst_level = consecutive_waves.min(4);
+    (cooldown_secs, burst_level)
+}
+
+fn reserve_spam_burst_pacing(account_id: &str, incoming_count: usize) -> (u64, u32) {
+    const WINDOW_SECS: u64 = 300;
+    let map = SPAM_BURST_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return (0, 0);
+    };
+    let now = std::time::Instant::now();
+    let entry = guard
+        .entry(account_id.to_owned())
+        .or_insert_with(|| SpamBurstTracker {
+            window_start: now,
+            recent_messages: 0,
+            consecutive_waves: 0,
+        });
+    if now.duration_since(entry.window_start).as_secs() >= WINDOW_SECS {
+        entry.window_start = now;
+        entry.recent_messages = 0;
+        entry.consecutive_waves = 0;
+    }
+    let (cooldown, burst_level) =
+        compute_spam_burst_pacing(entry.recent_messages, entry.consecutive_waves, incoming_count);
+    entry.recent_messages = entry.recent_messages.saturating_add(incoming_count);
+    if incoming_count >= 25 || entry.recent_messages > 50 {
+        entry.consecutive_waves = entry.consecutive_waves.saturating_add(1).min(6);
+    }
+    (cooldown, burst_level)
+}
 
 struct PendingAuthSession {
     cfg: OAuthProviderConfig,
@@ -3239,6 +3295,15 @@ pub async fn move_messages_to_folder(
     message_ids: Vec<String>,
     target_folder_imap_name: String,
 ) -> Result<u32, String> {
+    move_messages_to_folder_internal(account_id, message_ids, target_folder_imap_name, 0).await
+}
+
+async fn move_messages_to_folder_internal(
+    account_id: String,
+    message_ids: Vec<String>,
+    target_folder_imap_name: String,
+    spam_burst_level: u32,
+) -> Result<u32, String> {
     if message_ids.is_empty() {
         return Ok(0);
     }
@@ -3276,7 +3341,7 @@ pub async fn move_messages_to_folder(
         }
         let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
         if let Some(ref auth) = imap_auth {
-            imap::move_messages_by_uid(
+            imap::move_messages_by_uid_with_backoff(
                 &acc.imap_host,
                 acc.imap_port,
                 &acc.username,
@@ -3285,6 +3350,7 @@ pub async fn move_messages_to_folder(
                 &target_folder_imap_name,
                 &uids,
                 acc.pinned_spki_sha256.clone(),
+                spam_burst_level,
             )
             .await?;
         }
@@ -3540,12 +3606,28 @@ pub async fn report_messages_as_spam_with_options(
         }
     }
 
+    // Apply per-account exponential pacing when back-to-back bulk spam reports happen
+    // within 5 minutes so rapid consecutive waves never saturate server Rspamd training.
+    let (cooldown_secs, burst_level) = reserve_spam_burst_pacing(&account_id, message_ids.len());
+    if cooldown_secs > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(cooldown_secs)).await;
+    }
+
     // 1. Move to provider's real Junk/Spam folder (chunked IMAP UID MOVE + batched indexed FTS/SQL delete)
-    let moved = move_messages_to_folder(account_id.clone(), message_ids, junk_folder.clone()).await?;
+    let moved = move_messages_to_folder_internal(
+        account_id.clone(),
+        message_ids,
+        junk_folder.clone(),
+        burst_level,
+    )
+    .await?;
     let mut notes = vec![format!(
         "Moved {moved} message(s) to {junk_folder} ({})",
         if is_gmail { "Gmail Spam training" } else { "server Rspamd/Junk training" }
     )];
+    if cooldown_secs > 0 {
+        notes.push(format!("Paced with {cooldown_secs}s back-to-back cooldown"));
+    }
 
     // 2. Optional Block Sender / Block Domain (Mailcow server-side policy + local auto-spam rule)
     let norm_block = block_mode.trim().to_ascii_lowercase();
@@ -5999,5 +6081,21 @@ mod idle_tests {
 
         assert_eq!(stop_account_idle_watch(Some("acc-test-2".into()), None), 1);
         assert!(*rx3.borrow());
+    }
+
+    #[test]
+    fn spam_burst_pacing_scales_exponentially_for_back_to_back_waves() {
+        // Everyday small spam reports incur zero cooldown or burst shift
+        assert_eq!(compute_spam_burst_pacing(0, 0, 1), (0, 0));
+        assert_eq!(compute_spam_burst_pacing(20, 0, 10), (0, 0));
+        // First large bulk wave: 0s pre-cooldown, burst_level 0
+        assert_eq!(compute_spam_burst_pacing(0, 0, 605), (0, 0));
+        // Consecutive back-to-back bulk waves scale 2s -> 4s -> 8s -> 16s -> 30s cap
+        assert_eq!(compute_spam_burst_pacing(605, 1, 200), (2, 1));
+        assert_eq!(compute_spam_burst_pacing(805, 2, 200), (4, 2));
+        assert_eq!(compute_spam_burst_pacing(1005, 3, 200), (8, 3));
+        assert_eq!(compute_spam_burst_pacing(1205, 4, 200), (16, 4));
+        assert_eq!(compute_spam_burst_pacing(1405, 5, 200), (30, 4));
+        assert_eq!(compute_spam_burst_pacing(1605, 9, 200), (30, 4));
     }
 }

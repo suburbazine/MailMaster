@@ -2,6 +2,15 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.12] - 2026-12-13
+
+### Fixed & Improved
+- **High-Speed Bulk Spam Reporting, Indexed FTS5 Deletes, & Exponential Saturation Protection (`core-storage` + `core-protocols` + `core-ffi` + `HomeShell`):**
+  - Added an indexed `messages_fts_map(fts_rowid, message_id)` table with automatic one-time migration backfill on vault open, eliminating O(N) full-table SQLCipher FTS5 scans when deleting or upserting messages (cutting 605-message bulk local deletion from ~9 minutes to milliseconds) and batching `delete_local_messages`, `update_local_message_flags`, `upsert_mail_rules_batch`, and `add_trusted_contacts_batch` into single `BEGIN IMMEDIATE ... COMMIT` transactions.
+  - Chunked bulk IMAP `UID MOVE` (`50` UIDs for `Junk`/`Spam`, `200` for normal folders), `UID STORE`, and `UID EXPUNGE` operations with per-chunk timeouts and exponential inter-chunk pacing (`150ms → 2000ms`), plus a per-account exponential back-to-back bulk spam cooldown (`2s → 30s`) so rapid repeated bulk reports cannot saturate server `imapsieve` / Rspamd training.
+  - Strictly capped raw `.eml` snapshots and on-demand IMAP body fetches during spam reporting to the newest `10` messages when external SpamCop/ARF/AbuseIPDB reporting is enabled (instead of fetching all selected messages), offloaded bulk DB operations to `tokio::task::spawn_blocking`, deduplicated against existing Mailcow policies before posting, and added bounded concurrency (`4`) with a `401`/`403`/`429` circuit-breaker.
+  - Added a non-blocking bulk-action progress banner and duplicate-submission lock in `HomeShell`, plus clear bulk-batch and 10-message external-report notices in `ReportSpamActionDialog`.
+
 ## [0.2.11] - 2026-12-05
 
 ### Fixed & Improved

@@ -762,6 +762,17 @@ pub fn bulk_move_chunk_size(dst_folder: &str) -> usize {
     }
 }
 
+/// Exponential inter-chunk pacing (in milliseconds) for bulk `Junk`/`Spam` IMAP moves so
+/// large selections and immediate back-to-back spam reports cannot saturate server `imapsieve` / Rspamd.
+pub fn spam_chunk_backoff_ms(completed_chunks: usize, burst_level: u32) -> u64 {
+    if completed_chunks == 0 && burst_level == 0 {
+        return 0;
+    }
+    let chunk_step = (completed_chunks.saturating_sub(1) / 2) as u32;
+    let exp = burst_level.saturating_add(chunk_step).min(4);
+    (150u64 << exp).min(2_000)
+}
+
 /// Move one or more messages by UID from `src_folder` to `dst_folder` on the live IMAP server.
 /// Prefers RFC 6851 `UID MOVE`, with automatic fallback to `UID COPY` + `\Deleted` + `EXPUNGE`.
 /// Processes large selections in bounded UID chunks with per-chunk timeouts so bulk moves
@@ -776,6 +787,34 @@ pub async fn move_messages_by_uid(
     dst_folder: &str,
     uids: &[u32],
     pinned_cert_sha256: Option<String>,
+) -> Result<usize, String> {
+    move_messages_by_uid_with_backoff(
+        host,
+        port,
+        username,
+        auth,
+        src_folder,
+        dst_folder,
+        uids,
+        pinned_cert_sha256,
+        0,
+    )
+    .await
+}
+
+/// Like [`move_messages_by_uid`], with an optional exponential `spam_burst_level` (`0..=4`)
+/// applied to inter-chunk pacing when back-to-back bulk spam reports occur on the same account.
+#[allow(clippy::too_many_arguments)]
+pub async fn move_messages_by_uid_with_backoff(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    src_folder: &str,
+    dst_folder: &str,
+    uids: &[u32],
+    pinned_cert_sha256: Option<String>,
+    spam_burst_level: u32,
 ) -> Result<usize, String> {
     if uids.is_empty() || src_folder == dst_folder {
         return Ok(0);
@@ -871,10 +910,13 @@ pub async fn move_messages_by_uid(
             moved_total += chunk.len();
         }
 
-        // Gentle pacing between spam-training chunks so Dovecot imapsieve / Rspamd fuzzy workers
-        // drain smoothly without spiking file descriptors on large bulk selections.
+        // Exponential inter-chunk pacing on spam-training moves so Dovecot imapsieve / Rspamd
+        // drain smoothly without saturating file descriptors on large or back-to-back reports.
         if is_spam_move && idx + 1 < total_chunks {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let pause_ms = spam_chunk_backoff_ms(idx + 1, spam_burst_level);
+            if pause_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+            }
         }
     }
 
@@ -1967,5 +2009,13 @@ mod tests {
         assert_eq!(bulk_move_chunk_size("INBOX"), 200);
         assert_eq!(bulk_move_chunk_size("Archive"), 200);
         assert_eq!(bulk_move_chunk_size("Trash"), 200);
+        assert_eq!(spam_chunk_backoff_ms(0, 0), 0);
+        assert_eq!(spam_chunk_backoff_ms(1, 0), 150);
+        assert_eq!(spam_chunk_backoff_ms(3, 0), 300);
+        assert_eq!(spam_chunk_backoff_ms(5, 0), 600);
+        assert_eq!(spam_chunk_backoff_ms(7, 0), 1200);
+        assert_eq!(spam_chunk_backoff_ms(9, 0), 2000);
+        assert_eq!(spam_chunk_backoff_ms(1, 2), 600);
+        assert_eq!(spam_chunk_backoff_ms(1, 4), 2000);
     }
 }
