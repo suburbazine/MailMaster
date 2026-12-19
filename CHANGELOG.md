@@ -2,6 +2,15 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.13] - 2026-12-19
+
+### Added
+- **Send Mail As Burner (`spamalias`) & Permanent Aliases (`core-mailcow` + `core-ffi` + `ComposeDialog` + `MailcowToolsView` + `HomeShell`):**
+  - Added validated `from_address_override` and `from_name_override` support in `send_email_message` (keeping SMTP SASL authentication bound to the primary account credentials while sending `From:` and SMTP `MAIL FROM:` as the chosen alias, omitting the user's real display name on disposable burner aliases for privacy, blocking CR/LF header injection, and excluding owned aliases from remembered contacts).
+  - Upgraded the Compose `From` identity selector to automatically list active, send-allowed Mailcow burner (`spamalias`) and permanent aliases alongside configured accounts (filtering out expired burners and receive-only aliases) with a burner privacy indicator banner.
+  - Added one-click **Compose As** actions on active burner aliases and sendable permanent alias chips inside **Mailcow Security Center**.
+  - Added smart **Reply** and **Reply All** identity preservation that automatically selects the matching burner or permanent alias as `From` when replying to messages sent to an alias, and strips owned aliases from Reply-All recipients.
+
 ## [0.2.12] - 2026-12-13
 
 ### Fixed & Improved

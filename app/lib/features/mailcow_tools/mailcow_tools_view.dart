@@ -18,8 +18,13 @@ import 'rspamd_profile_card.dart';
 /// - Disposable Burner (`spamalias`) Creator & Manager (copy, extend, make permanent, delete)
 class MailcowToolsView extends StatefulWidget {
   final rust_api.AccountDto? account;
+  final void Function(String aliasAddress, List<Map<String, dynamic>> aliases)? onComposeAsAlias;
 
-  const MailcowToolsView({super.key, required this.account});
+  const MailcowToolsView({
+    super.key,
+    required this.account,
+    this.onComposeAsAlias,
+  });
 
   @override
   State<MailcowToolsView> createState() => _MailcowToolsViewState();
@@ -592,7 +597,7 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                     const SizedBox(height: 6),
                     if (burnerAliases.isEmpty)
                       Text(
-                        'No active burner aliases yet. Click "New Burner Alias" to mint a disposable address that forwards to ${acc?.email ?? "your mailbox"}.',
+                        'No active burner aliases yet. Click "New Burner Alias" to mint a disposable address that can receive and send mail via ${acc?.email ?? "your mailbox"}.',
                         style: TextStyle(fontSize: 12.5, color: palette.textSecondary),
                       )
                     else
@@ -600,6 +605,7 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                         final addr = (a['address'] ?? '').toString();
                         final perm = a['permanent'] == true;
                         final validityText = _formatValidity(a['validity'], perm);
+                        final canSend = a['sender_allowed'] != false && a['sender_allowed'] != 0;
                         return Container(
                           margin: const EdgeInsets.only(bottom: 6),
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -626,12 +632,22 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                                       ),
                                     ),
                                     Text(
-                                      '$validityText • -> ${a['goto'] ?? acc?.email ?? ''}',
+                                      '$validityText • Receive & Send As -> ${a['goto'] ?? acc?.email ?? ''}',
                                       style: TextStyle(fontSize: 11.5, color: palette.textMuted),
                                     ),
                                   ],
                                 ),
                               ),
+                              if (widget.onComposeAsAlias != null && canSend)
+                                IconButton(
+                                  tooltip: 'Compose as $addr',
+                                  iconSize: 18,
+                                  onPressed: () => widget.onComposeAsAlias!(
+                                    addr,
+                                    List<Map<String, dynamic>>.from(_aliases),
+                                  ),
+                                  icon: Icon(Icons.send_rounded, color: palette.accent),
+                                ),
                               IconButton(
                                 tooltip: 'Copy Address',
                                 iconSize: 18,
@@ -810,14 +826,36 @@ class _MailcowToolsViewState extends State<MailcowToolsView> {
                         runSpacing: 6,
                         children: regularAliases
                             .take(25)
-                            .map(
-                              (a) => Chip(
+                            .map((a) {
+                              final addr = (a['address'] ?? '').toString().trim();
+                              final canSend = widget.onComposeAsAlias != null &&
+                                  addr.contains('@') &&
+                                  !addr.startsWith('@') &&
+                                  a['active'] != false &&
+                                  a['active'] != 0 &&
+                                  a['sender_allowed'] != false &&
+                                  a['sender_allowed'] != 0;
+                              if (canSend) {
+                                return ActionChip(
+                                  avatar: Icon(Icons.send_rounded, size: 14, color: palette.accent),
+                                  tooltip: 'Compose as $addr',
+                                  label: Text(
+                                    '$addr -> ${a['goto']}',
+                                    style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                                  ),
+                                  onPressed: () => widget.onComposeAsAlias!(
+                                    addr,
+                                    List<Map<String, dynamic>>.from(_aliases),
+                                  ),
+                                );
+                              }
+                              return Chip(
                                 label: Text(
-                                  '${a['address']} -> ${a['goto']}',
+                                  '$addr -> ${a['goto']}',
                                   style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
                                 ),
-                              ),
-                            )
+                              );
+                            })
                             .toList(),
                       ),
                     ],

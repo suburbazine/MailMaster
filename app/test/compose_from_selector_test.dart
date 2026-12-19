@@ -139,4 +139,155 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Send Without a Subject?'), findsNothing);
   });
+
+  testWidgets('ComposeDialog lists active burner & permanent aliases, filters expired/disallowed, and omits real name for burners', (
+    tester,
+  ) async {
+    final work = _account(
+      id: 'acc-work',
+      displayName: 'Jason Russell',
+      email: 'jrussell@xtremission.com',
+      accountKind: 'mailcow',
+    );
+    final futureValidity = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 86400;
+    final expiredValidity = (DateTime.now().millisecondsSinceEpoch ~/ 1000) - 3600;
+    String? sentFromAddr;
+    String? sentFromName;
+    bool sentCalled = false;
+
+    await tester.binding.setSurfaceSize(const Size(1000, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: ComposeDialog(
+          account: work,
+          accounts: [work],
+          initialTo: 'vendor@example.org',
+          initialSubject: 'Burner inquiry',
+          initialBodyPlain: 'Testing burner outbound.',
+          loadAliasesOverride: (_) async => [
+            {
+              'address': 'burner123@xtremission.com',
+              'goto': 'jrussell@xtremission.com',
+              'active': true,
+              'is_temp': true,
+              'permanent': false,
+              'validity': futureValidity,
+              'sender_allowed': true,
+            },
+            {
+              'address': 'expired-burner@xtremission.com',
+              'goto': 'jrussell@xtremission.com',
+              'active': true,
+              'is_temp': true,
+              'permanent': false,
+              'validity': expiredValidity,
+              'sender_allowed': true,
+            },
+            {
+              'address': 'team@xtremission.com',
+              'goto': 'jrussell@xtremission.com',
+              'active': true,
+              'is_temp': false,
+              'permanent': true,
+              'sender_allowed': true,
+            },
+            {
+              'address': 'receive-only@xtremission.com',
+              'goto': 'jrussell@xtremission.com',
+              'active': true,
+              'is_temp': false,
+              'permanent': true,
+              'sender_allowed': false,
+            },
+          ],
+          sendEmailOverride: ({
+            required accountId,
+            required toAddresses,
+            required ccAddresses,
+            required bccAddresses,
+            required subject,
+            required bodyPlain,
+            bodyHtml,
+            replyToMessageId,
+            fromAddressOverride,
+            fromNameOverride,
+          }) async {
+            sentCalled = true;
+            sentFromAddr = fromAddressOverride;
+            sentFromName = fromNameOverride;
+            return '250 OK';
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('compose_from_selector')), findsOneWidget);
+    expect(find.byKey(const Key('compose_burner_privacy_note')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('compose_from_selector')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('burner123@xtremission.com'), findsWidgets);
+    expect(find.text('team@xtremission.com'), findsWidgets);
+    expect(find.text('expired-burner@xtremission.com'), findsNothing);
+    expect(find.text('receive-only@xtremission.com'), findsNothing);
+
+    await tester.tap(find.text('burner123@xtremission.com').last);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Compose (burner123@xtremission.com)'), findsOneWidget);
+    expect(find.byKey(const Key('compose_burner_privacy_note')), findsOneWidget);
+
+    await tester.tap(find.text('Send'));
+    await tester.pumpAndSettle();
+
+    expect(sentCalled, isTrue);
+    expect(sentFromAddr, 'burner123@xtremission.com');
+    expect(sentFromName, '');
+  });
+
+  testWidgets('ComposeDialog pre-selects initialFromAddress when opened from Burner Send-As or Reply', (
+    tester,
+  ) async {
+    final work = _account(
+      id: 'acc-work',
+      displayName: 'Jason Russell',
+      email: 'jrussell@xtremission.com',
+      accountKind: 'mailcow',
+    );
+    final aliases = [
+      {
+        'address': 'shop-burner@xtremission.com',
+        'goto': 'jrussell@xtremission.com',
+        'active': true,
+        'is_temp': true,
+        'permanent': true,
+        'sender_allowed': true,
+      },
+    ];
+
+    await tester.binding.setSurfaceSize(const Size(1000, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: ComposeDialog(
+          account: work,
+          accounts: [work],
+          initialFromAddress: 'shop-burner@xtremission.com',
+          initialAliases: aliases,
+          loadAliasesOverride: (_) async => aliases,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Compose (shop-burner@xtremission.com)'), findsOneWidget);
+    expect(find.byKey(const Key('compose_burner_privacy_note')), findsOneWidget);
+  });
 }

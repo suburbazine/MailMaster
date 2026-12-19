@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `compute_spam_burst_pacing`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `move_messages_to_folder_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `reserve_spam_burst_pacing`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `resolve_outgoing_sender`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`, `SpamBurstTracker`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -574,9 +574,9 @@ Future<String> previewOutgoingHtmlJson({required String rawHtml}) =>
       rawHtml: rawHtml,
     );
 
-/// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO mailmaster.client`),
-/// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc, and
-/// RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
+/// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO [127.0.0.1]`),
+/// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc,
+/// burner/alias `From` identities, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
 Future<String> sendEmailMessage({
   required String accountId,
   required List<String> toAddresses,
@@ -586,6 +586,8 @@ Future<String> sendEmailMessage({
   required String bodyPlain,
   String? bodyHtml,
   String? replyToMessageId,
+  String? fromAddressOverride,
+  String? fromNameOverride,
 }) => MailMasterBridge.instance.api.crateApiSendEmailMessage(
   accountId: accountId,
   toAddresses: toAddresses,
@@ -595,6 +597,8 @@ Future<String> sendEmailMessage({
   bodyPlain: bodyPlain,
   bodyHtml: bodyHtml,
   replyToMessageId: replyToMessageId,
+  fromAddressOverride: fromAddressOverride,
+  fromNameOverride: fromNameOverride,
 );
 
 /// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)

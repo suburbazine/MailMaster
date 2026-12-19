@@ -74,6 +74,12 @@ pub struct MailcowAlias {
     pub is_temp: bool,
     pub validity: Option<i64>,
     pub permanent: bool,
+    #[serde(default = "default_sender_allowed")]
+    pub sender_allowed: bool,
+}
+
+fn default_sender_allowed() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +417,10 @@ impl MailcowApiClient {
                 .get("permanent")
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
                 .unwrap_or(!is_temp);
+            let sender_allowed = item
+                .get("sender_allowed")
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                .unwrap_or(true);
             out.push(MailcowAlias {
                 id: item.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
                 address: item.get("address").and_then(|v| v.as_str()).unwrap_or("").into(),
@@ -423,6 +433,7 @@ impl MailcowApiClient {
                 is_temp,
                 validity: item.get("validity").and_then(|v| v.as_i64()),
                 permanent,
+                sender_allowed,
             });
         }
         Ok(out)

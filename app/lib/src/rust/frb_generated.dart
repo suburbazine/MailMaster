@@ -433,6 +433,8 @@ abstract class MailMasterBridgeApi extends BaseApi {
     required String bodyPlain,
     String? bodyHtml,
     String? replyToMessageId,
+    String? fromAddressOverride,
+    String? fromNameOverride,
   });
 
   Future<int> crateApiSetMessagesFlags({
@@ -3038,6 +3040,8 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
     required String bodyPlain,
     String? bodyHtml,
     String? replyToMessageId,
+    String? fromAddressOverride,
+    String? fromNameOverride,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -3051,6 +3055,8 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           sse_encode_String(bodyPlain, serializer);
           sse_encode_opt_String(bodyHtml, serializer);
           sse_encode_opt_String(replyToMessageId, serializer);
+          sse_encode_opt_String(fromAddressOverride, serializer);
+          sse_encode_opt_String(fromNameOverride, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -3072,6 +3078,8 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
           bodyPlain,
           bodyHtml,
           replyToMessageId,
+          fromAddressOverride,
+          fromNameOverride,
         ],
         apiImpl: this,
       ),
@@ -3089,6 +3097,8 @@ class MailMasterBridgeApiImpl extends MailMasterBridgeApiImplPlatform
       "bodyPlain",
       "bodyHtml",
       "replyToMessageId",
+      "fromAddressOverride",
+      "fromNameOverride",
     ],
   );
 

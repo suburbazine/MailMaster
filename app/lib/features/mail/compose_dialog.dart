@@ -7,6 +7,37 @@ import '../../core/theme.dart';
 import '../../src/rust/api.dart' as rust_api;
 import 'rich_html_editor.dart';
 
+typedef ComposeSendCallback = Future<String> Function({
+  required String accountId,
+  required List<String> toAddresses,
+  required List<String> ccAddresses,
+  required List<String> bccAddresses,
+  required String subject,
+  required String bodyPlain,
+  String? bodyHtml,
+  String? replyToMessageId,
+  String? fromAddressOverride,
+  String? fromNameOverride,
+});
+
+class _ComposeSenderOption {
+  final rust_api.AccountDto account;
+  final String address;
+  final bool isAlias;
+  final bool isBurner;
+  final String? badge;
+
+  const _ComposeSenderOption({
+    required this.account,
+    required this.address,
+    required this.isAlias,
+    required this.isBurner,
+    this.badge,
+  });
+
+  String get optionKey => '${account.id}::${address.toLowerCase()}';
+}
+
 /// Full-featured Rich Text & HTML Email Composer.
 ///
 /// Features:
@@ -15,10 +46,15 @@ import 'rich_html_editor.dart';
 ///   Bulleted/Numbered Lists, Blockquote, Code Block, Hyperlinks, Tables, Dividers, Clear).
 /// - Synchronized HTML Source mode for direct HTML editing/pasting.
 /// - Live Safe Preview tab backed by Rust `ammonia` HTML sanitization + plain-text fallback.
-/// - Sends authentic RFC 2046 `multipart/alternative` (HTML + Plain Text) with To/Cc/Bcc.
+/// - Sends authentic RFC 2046 `multipart/alternative` (HTML + Plain Text) with To/Cc/Bcc
+///   and optional Mailcow burner (`spamalias`) or permanent alias `From` identities.
 class ComposeDialog extends StatefulWidget {
   final rust_api.AccountDto account;
   final List<rust_api.AccountDto> accounts;
+  final String? initialFromAddress;
+  final List<Map<String, dynamic>>? initialAliases;
+  final Future<List<Map<String, dynamic>>> Function(String accountId)? loadAliasesOverride;
+  final ComposeSendCallback? sendEmailOverride;
   final String? initialTo;
   final String? initialCc;
   final String? initialSubject;
@@ -29,6 +65,10 @@ class ComposeDialog extends StatefulWidget {
     super.key,
     required this.account,
     this.accounts = const [],
+    this.initialFromAddress,
+    this.initialAliases,
+    this.loadAliasesOverride,
+    this.sendEmailOverride,
     this.initialTo,
     this.initialCc,
     this.initialSubject,
@@ -44,6 +84,8 @@ enum _EditorTab { rich, htmlSource, preview }
 
 class _ComposeDialogState extends State<ComposeDialog> {
   late rust_api.AccountDto _selectedAccount;
+  late String _selectedSenderKey;
+  final Map<String, List<Map<String, dynamic>>> _aliasesByAccountId = {};
   late final TextEditingController _toCtrl;
   final _ccCtrl = TextEditingController();
   final _bccCtrl = TextEditingController();
@@ -92,6 +134,13 @@ class _ComposeDialogState extends State<ComposeDialog> {
   void initState() {
     super.initState();
     _selectedAccount = widget.account;
+    if (widget.initialAliases != null && widget.initialAliases!.isNotEmpty) {
+      _aliasesByAccountId[widget.account.id] = List<Map<String, dynamic>>.from(widget.initialAliases!);
+    }
+    final cleanInitFrom = widget.initialFromAddress?.trim() ?? '';
+    _selectedSenderKey = cleanInitFrom.isNotEmpty
+        ? '${widget.account.id}::${cleanInitFrom.toLowerCase()}'
+        : '${widget.account.id}::${widget.account.email.trim().toLowerCase()}';
     // Strictly blank on fresh compose; only populated when replying/forwarding an opened message.
     _toCtrl = TextEditingController(text: widget.initialTo ?? '');
     if (widget.initialCc != null && widget.initialCc!.trim().isNotEmpty) {
@@ -101,6 +150,116 @@ class _ComposeDialogState extends State<ComposeDialog> {
     _subjectCtrl = TextEditingController(text: widget.initialSubject ?? '');
     _richCtrl = RichHtmlEditorController(initialText: widget.initialBodyPlain ?? '');
     _richCtrl.addListener(_onRichChanged);
+    _loadAliasesForAvailableAccounts();
+  }
+
+  bool _canFetchAliases(rust_api.AccountDto acc) {
+    if (widget.loadAliasesOverride != null) return true;
+    if (acc.hasMailcowApiKey) return true;
+    final hasBase = (acc.mailcowBaseUrl ?? '').trim().isNotEmpty || acc.accountKind == 'mailcow';
+    return hasBase && acc.authMethod == 'oauth2' && acc.hasOauthTokens;
+  }
+
+  Future<void> _loadAliasesForAvailableAccounts() async {
+    final targets = _availableAccounts.where(_canFetchAliases).toList();
+    if (targets.isEmpty) return;
+    for (final acc in targets) {
+      try {
+        final List<Map<String, dynamic>> fetched;
+        if (widget.loadAliasesOverride != null) {
+          fetched = await widget.loadAliasesOverride!(acc.id);
+        } else {
+          final raw = await rust_api.mailcowListAliasesJson(accountId: acc.id);
+          fetched = (jsonDecode(raw) as List<dynamic>).cast<Map<String, dynamic>>();
+        }
+        if (!mounted) return;
+        setState(() {
+          _aliasesByAccountId[acc.id] = fetched;
+        });
+      } catch (_) {
+        // Non-blocking: Compose continues cleanly with primary account identity if offline/unavailable.
+      }
+    }
+  }
+
+  List<_ComposeSenderOption> get _senderOptions {
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final options = <_ComposeSenderOption>[];
+    final seenKeys = <String>{};
+
+    for (final acc in _availableAccounts) {
+      final primaryAddr = acc.email.trim();
+      final primaryOpt = _ComposeSenderOption(
+        account: acc,
+        address: primaryAddr,
+        isAlias: false,
+        isBurner: false,
+      );
+      if (seenKeys.add(primaryOpt.optionKey)) {
+        options.add(primaryOpt);
+      }
+
+      final aliases = _aliasesByAccountId[acc.id] ?? const [];
+      for (final a in aliases) {
+        final addr = (a['address'] ?? '').toString().trim();
+        if (addr.isEmpty || !addr.contains('@') || addr.startsWith('@')) continue;
+        if (addr.toLowerCase() == primaryAddr.toLowerCase()) continue;
+
+        final activeRaw = a['active'];
+        if (activeRaw == false || activeRaw == 0) continue;
+
+        final senderAllowedRaw = a['sender_allowed'];
+        if (senderAllowedRaw == false || senderAllowedRaw == 0) continue;
+
+        final isTemp = a['is_temp'] == true;
+        final isPermanent = a['permanent'] == true || a['permanent'] == 1;
+        final validityRaw = a['validity'];
+        if (isTemp && !isPermanent && validityRaw is num && validityRaw > 0 && validityRaw.toInt() <= nowSecs) {
+          continue;
+        }
+
+        final badge = isTemp
+            ? (isPermanent ? 'Burner · Perm' : 'Burner')
+            : 'Alias';
+        final opt = _ComposeSenderOption(
+          account: acc,
+          address: addr,
+          isAlias: true,
+          isBurner: isTemp,
+          badge: badge,
+        );
+        if (seenKeys.add(opt.optionKey)) {
+          options.add(opt);
+        }
+      }
+    }
+
+    // Preserve explicit initialFromAddress (e.g., while async alias metadata finishes loading)
+    final cleanInitFrom = widget.initialFromAddress?.trim() ?? '';
+    if (cleanInitFrom.isNotEmpty && cleanInitFrom.contains('@')) {
+      final fallbackKey = '${widget.account.id}::${cleanInitFrom.toLowerCase()}';
+      if (!seenKeys.contains(fallbackKey)) {
+        options.add(
+          _ComposeSenderOption(
+            account: widget.account,
+            address: cleanInitFrom,
+            isAlias: true,
+            isBurner: true,
+            badge: 'Burner / Alias',
+          ),
+        );
+      }
+    }
+
+    return options;
+  }
+
+  _ComposeSenderOption get _selectedSender {
+    final opts = _senderOptions;
+    for (final opt in opts) {
+      if (opt.optionKey == _selectedSenderKey) return opt;
+    }
+    return opts.first;
   }
 
   void _onRichChanged() {
@@ -420,8 +579,12 @@ class _ComposeDialogState extends State<ComposeDialog> {
     try {
       final htmlPayload = _outgoingHtmlPayload();
       final plainPayload = _currentPlainPayload();
-      final resp = await rust_api.sendEmailMessage(
-        accountId: _selectedAccount.id,
+      final sender = _selectedSender;
+      final fromAddressOverride = sender.isAlias ? sender.address : null;
+      final fromNameOverride = sender.isBurner ? '' : null;
+      final sendFn = widget.sendEmailOverride ?? rust_api.sendEmailMessage;
+      final resp = await sendFn(
+        accountId: sender.account.id,
         toAddresses: to,
         ccAddresses: cc,
         bccAddresses: bcc,
@@ -429,6 +592,8 @@ class _ComposeDialogState extends State<ComposeDialog> {
         bodyPlain: plainPayload,
         bodyHtml: htmlPayload,
         replyToMessageId: widget.replyToMessageId,
+        fromAddressOverride: fromAddressOverride,
+        fromNameOverride: fromNameOverride,
       );
       if (!mounted) return;
       Navigator.of(context).pop(resp);
@@ -450,6 +615,8 @@ class _ComposeDialogState extends State<ComposeDialog> {
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.of(context).size.width >= 760;
+    final senderOptions = _senderOptions;
+    final activeSender = _selectedSender;
 
     return Scaffold(
       backgroundColor: MailMasterTheme.surfaceDark,
@@ -464,7 +631,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
           icon: const Icon(Icons.close_rounded, size: 21),
         ),
         title: Text(
-          isWide ? 'Compose (${_selectedAccount.email})' : 'Compose',
+          isWide ? 'Compose (${activeSender.address})' : 'Compose',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           overflow: TextOverflow.ellipsis,
         ),
@@ -541,38 +708,83 @@ class _ComposeDialogState extends State<ComposeDialog> {
             ),
             child: Column(
               children: [
-                if (_availableAccounts.length > 1)
+                if (senderOptions.length > 1)
                   DropdownButtonFormField<String>(
                     key: const Key('compose_from_selector'),
-                    initialValue: _selectedAccount.id,
+                    initialValue: activeSender.optionKey,
                     isExpanded: true,
                     isDense: true,
                     decoration: const InputDecoration(
                       labelText: 'From',
                       isDense: true,
                     ),
-                    items: _availableAccounts
+                    items: senderOptions
                         .map(
-                          (acc) => DropdownMenuItem<String>(
-                            value: acc.id,
-                            child: Text(
-                              _formatAccountLabel(acc),
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13),
-                            ),
+                          (opt) => DropdownMenuItem<String>(
+                            value: opt.optionKey,
+                            child: opt.isAlias
+                                ? Row(
+                                    children: [
+                                      Icon(
+                                        opt.isBurner
+                                            ? Icons.local_fire_department_rounded
+                                            : Icons.alternate_email_rounded,
+                                        size: 15,
+                                        color: opt.isBurner
+                                            ? MailMasterTheme.warnAmber
+                                            : MailMasterTheme.accentCyan,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          opt.address,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                                        ),
+                                      ),
+                                      if (opt.badge != null)
+                                        Container(
+                                          margin: const EdgeInsets.only(left: 6),
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: (opt.isBurner
+                                                    ? MailMasterTheme.warnAmber
+                                                    : MailMasterTheme.accentCyan)
+                                                .withValues(alpha: 0.16),
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            opt.badge!,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: opt.isBurner
+                                                  ? MailMasterTheme.warnAmber
+                                                  : MailMasterTheme.accentCyan,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  )
+                                : Text(
+                                    _formatAccountLabel(opt.account),
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
                           ),
                         )
                         .toList(),
                     onChanged: _sending
                         ? null
-                        : (selectedId) {
-                            if (selectedId == null) return;
-                            final next = _availableAccounts.firstWhere(
-                              (a) => a.id == selectedId,
-                              orElse: () => _selectedAccount,
+                        : (selectedKey) {
+                            if (selectedKey == null) return;
+                            final next = senderOptions.firstWhere(
+                              (o) => o.optionKey == selectedKey,
+                              orElse: () => activeSender,
                             );
                             setState(() {
-                              _selectedAccount = next;
+                              _selectedAccount = next.account;
+                              _selectedSenderKey = next.optionKey;
                               _recipientSuggestions = [];
                               _error = null;
                             });
@@ -586,11 +798,28 @@ class _ComposeDialogState extends State<ComposeDialog> {
                       isDense: true,
                     ),
                     child: Text(
-                      _formatAccountLabel(_selectedAccount),
+                      _formatAccountLabel(activeSender.account),
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 13, color: Colors.white70),
                     ),
                   ),
+                if (activeSender.isBurner) ...[
+                  const SizedBox(height: 5),
+                  Row(
+                    key: const Key('compose_burner_privacy_note'),
+                    children: const [
+                      Icon(Icons.shield_outlined, size: 14, color: MailMasterTheme.warnAmber),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Sending as burner alias · Your real display name is omitted from From:',
+                          style: TextStyle(fontSize: 11.5, color: MailMasterTheme.warnAmber),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Row(
                   children: [

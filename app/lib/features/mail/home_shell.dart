@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -65,6 +66,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   rust_api.AppUpdateInfoDto? _updateInfo;
   bool _checkingUpdate = false;
   String? _updateError;
+  final Map<String, List<Map<String, dynamic>>> _accountAliasesById = {};
 
   bool get _syncing => _syncingNotifier.value;
   DateTime? get _lastSyncedAt => _lastSyncedAtNotifier.value;
@@ -582,6 +584,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _streamSyncActiveFolder(silent: true);
         // Warm Outlook-style remembered contacts from Sent folder + CardDAV silently in background
         rust_api.syncAccountContacts(accountId: active.id).ignore();
+        _refreshAccountAliasesIfMailcow(active);
       }
       // Start RFC 2177 IMAP IDLE live push watchers & periodic auto-refresh timer
       _reconcileSyncEngine();
@@ -701,7 +704,65 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (autoSync && _isRealAccount(acc)) {
       _streamSyncActiveFolder(silent: true);
       rust_api.syncAccountContacts(accountId: acc.id).ignore();
+      _refreshAccountAliasesIfMailcow(acc);
     }
+  }
+
+  bool _canUseMailcowAliases(rust_api.AccountDto acc) {
+    if (acc.hasMailcowApiKey) return true;
+    final hasBase = (acc.mailcowBaseUrl ?? '').trim().isNotEmpty || acc.accountKind == 'mailcow';
+    return hasBase && acc.authMethod == 'oauth2' && acc.hasOauthTokens;
+  }
+
+  Future<void> _refreshAccountAliasesIfMailcow(rust_api.AccountDto acc) async {
+    if (!_canUseMailcowAliases(acc)) return;
+    try {
+      final raw = await rust_api.mailcowListAliasesJson(accountId: acc.id);
+      final parsed = (jsonDecode(raw) as List<dynamic>).cast<Map<String, dynamic>>();
+      if (!mounted) return;
+      _accountAliasesById[acc.id] = parsed;
+    } catch (_) {}
+  }
+
+  String _extractBareAddress(String raw) {
+    final trimmed = raw.trim();
+    final open = trimmed.lastIndexOf('<');
+    final close = trimmed.lastIndexOf('>');
+    if (open != -1 && close > open) {
+      return trimmed.substring(open + 1, close).trim().toLowerCase();
+    }
+    return trimmed.toLowerCase();
+  }
+
+  Set<String> _activeSendableAliasSet(rust_api.AccountDto? acc) {
+    if (acc == null) return const {};
+    final aliases = _accountAliasesById[acc.id];
+    if (aliases == null || aliases.isEmpty) return const {};
+    final own = acc.email.trim().toLowerCase();
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final out = <String>{};
+    for (final a in aliases) {
+      final addr = (a['address'] ?? '').toString().trim().toLowerCase();
+      if (addr.isEmpty || !addr.contains('@') || addr.startsWith('@') || addr == own) continue;
+      if (a['active'] == false || a['active'] == 0) continue;
+      if (a['sender_allowed'] == false || a['sender_allowed'] == 0) continue;
+      final isTemp = a['is_temp'] == true;
+      final perm = a['permanent'] == true || a['permanent'] == 1;
+      final val = a['validity'];
+      if (isTemp && !perm && val is num && val > 0 && val.toInt() <= nowSecs) continue;
+      out.add(addr);
+    }
+    return out;
+  }
+
+  String? _matchingAliasForRecipients(rust_api.AccountDto? acc, Iterable<String> recipients) {
+    final owned = _activeSendableAliasSet(acc);
+    if (owned.isEmpty) return null;
+    for (final raw in recipients) {
+      final bare = _extractBareAddress(raw);
+      if (owned.contains(bare)) return bare;
+    }
+    return null;
   }
 
   Future<void> _openAddAccount() async {
@@ -1106,6 +1167,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _openCompose({
+    String? initialFromAddress,
+    List<Map<String, dynamic>>? initialAliases,
     String? initialTo,
     String? initialCc,
     String? initialSubject,
@@ -1117,6 +1180,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       await _openAddAccount();
       return;
     }
+    if (initialAliases != null && initialAliases.isNotEmpty) {
+      _accountAliasesById[acc.id] = List<Map<String, dynamic>>.from(initialAliases);
+    }
+    final cachedAliases = initialAliases ?? _accountAliasesById[acc.id];
     final isWide = MediaQuery.of(context).size.width >= 900;
     String? res;
     if (isWide) {
@@ -1132,6 +1199,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             child: ComposeDialog(
               account: acc,
               accounts: _accounts,
+              initialFromAddress: initialFromAddress,
+              initialAliases: cachedAliases,
               initialTo: initialTo,
               initialCc: initialCc,
               initialSubject: initialSubject,
@@ -1148,6 +1217,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           builder: (_) => ComposeDialog(
             account: acc,
             accounts: _accounts,
+            initialFromAddress: initialFromAddress,
+            initialAliases: cachedAliases,
             initialTo: initialTo,
             initialCc: initialCc,
             initialSubject: initialSubject,
@@ -1168,11 +1239,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final target = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
         ? detail.replyTo!.trim()
         : detail.fromAddress;
+    final matchedAlias = _matchingAliasForRecipients(
+      _activeAccount,
+      [...detail.toAddresses, ...detail.ccAddresses],
+    );
     final subj = detail.subject.toLowerCase().startsWith('re:')
         ? detail.subject
         : 'Re: ${detail.subject}';
     final quoted = detail.bodyText.split('\n').map((line) => '> $line').join('\n');
     _openCompose(
+      initialFromAddress: matchedAlias,
       initialTo: target,
       initialSubject: subj,
       initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
@@ -1182,6 +1258,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void _replyAllToDetail(rust_api.MessageDetailDto detail) {
     final own = (_activeAccount?.email ?? '').trim().toLowerCase();
+    final ownedAliases = _activeSendableAliasSet(_activeAccount);
+    final matchedAlias = _matchingAliasForRecipients(
+      _activeAccount,
+      [...detail.toAddresses, ...detail.ccAddresses],
+    );
     final primary = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
         ? detail.replyTo!.trim()
         : detail.fromAddress.trim();
@@ -1192,9 +1273,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     void addUnique(String raw, List<String> dest) {
       final clean = raw.trim();
-      final lower = clean.toLowerCase();
-      if (clean.isEmpty || lower == own || seen.contains(lower)) return;
-      seen.add(lower);
+      final bare = _extractBareAddress(clean);
+      if (clean.isEmpty || bare == own || ownedAliases.contains(bare) || seen.contains(bare)) return;
+      seen.add(bare);
       dest.add(clean);
     }
 
@@ -1215,6 +1296,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         : 'Re: ${detail.subject}';
     final quoted = detail.bodyText.split('\n').map((line) => '> $line').join('\n');
     _openCompose(
+      initialFromAddress: matchedAlias,
       initialTo: toList.join(', '),
       initialCc: ccList.isNotEmpty ? ccList.join(', ') : null,
       initialSubject: subj,
@@ -2342,7 +2424,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             ),
           )
         else if (_navIndex == 4)
-          Expanded(child: MailcowToolsView(account: _activeAccount))
+          Expanded(
+            child: MailcowToolsView(
+              account: _activeAccount,
+              onComposeAsAlias: (addr, aliases) => _openCompose(
+                initialFromAddress: addr,
+                initialAliases: aliases,
+              ),
+            ),
+          )
         else if (_navIndex == 5)
           Expanded(child: _buildThreatScannerPane())
         else if (_navIndex == 6)
@@ -2402,7 +2492,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       );
     }
     if (_navIndex == 4) {
-      return MailcowToolsView(account: _activeAccount);
+      return MailcowToolsView(
+        account: _activeAccount,
+        onComposeAsAlias: (addr, aliases) => _openCompose(
+          initialFromAddress: addr,
+          initialAliases: aliases,
+        ),
+      );
     }
     if (_navIndex == 5) {
       return _buildThreatScannerPane();

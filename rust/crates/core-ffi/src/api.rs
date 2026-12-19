@@ -4451,9 +4451,58 @@ async fn send_email_and_archive_sent(
     }
 }
 
-/// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO mailmaster.client`),
-/// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc, and
-/// RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
+/// Resolve and validate the outgoing `From` display name and address for SMTP submission.
+///
+/// Allows sending as a verified burner `spamalias` or permanent alias owned by the account while
+/// keeping SMTP SASL authentication bound to the primary account credentials. Passing
+/// `from_name_override = Some("")` omits the user's real display name for burner privacy.
+fn resolve_outgoing_sender(
+    account_display_name: &str,
+    account_email: &str,
+    from_address_override: Option<&str>,
+    from_name_override: Option<&str>,
+) -> Result<(String, String), String> {
+    let effective_addr = match from_address_override.map(str::trim).filter(|s| !s.is_empty()) {
+        None => account_email.trim().to_owned(),
+        Some(raw) => {
+            if raw.chars().any(|c| c == '\r' || c == '\n' || c.is_control() || c.is_whitespace()) {
+                return Err("Invalid From alias address: contains whitespace or control characters".into());
+            }
+            let bare = raw
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(raw)
+                .trim();
+            let mut parts = bare.split('@');
+            let (local, domain, extra) = (parts.next(), parts.next(), parts.next());
+            if local.unwrap_or("").is_empty()
+                || domain.unwrap_or("").is_empty()
+                || !domain.unwrap_or("").contains('.')
+                || extra.is_some()
+            {
+                return Err(format!("Invalid From alias address '{bare}'"));
+            }
+            bare.to_owned()
+        }
+    };
+
+    let effective_name = match from_name_override {
+        Some(name) => name
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect::<String>()
+            .trim()
+            .to_owned(),
+        None => account_display_name.trim().to_owned(),
+    };
+
+    Ok((effective_name, effective_addr))
+}
+
+/// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO [127.0.0.1]`),
+/// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc,
+/// burner/alias `From` identities, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_email_message(
     account_id: String,
     to_addresses: Vec<String>,
@@ -4463,6 +4512,8 @@ pub async fn send_email_message(
     body_plain: String,
     body_html: Option<String>,
     reply_to_message_id: Option<String>,
+    from_address_override: Option<String>,
+    from_name_override: Option<String>,
 ) -> Result<String, String> {
     let store = get_store()?;
     let accounts = store.list_accounts().map_err(|e| e.to_string())?;
@@ -4520,9 +4571,16 @@ pub async fn send_email_message(
         .cloned()
         .collect();
 
+    let (effective_from_name, effective_from_address) = resolve_outgoing_sender(
+        &acc.display_name,
+        &acc.email,
+        from_address_override.as_deref(),
+        from_name_override.as_deref(),
+    )?;
+
     let email = smtp::OutgoingEmail {
-        from_name: acc.display_name.clone(),
-        from_address: acc.email.clone(),
+        from_name: effective_from_name,
+        from_address: effective_from_address.clone(),
         to_addresses,
         cc_addresses,
         bcc_addresses,
@@ -4547,7 +4605,10 @@ pub async fn send_email_message(
     let mut newly_remembered = Vec::new();
     for raw_rcpt in all_recipients {
         let (disp, addr) = split_name_and_email(&raw_rcpt);
-        if addr.is_empty() || addr.eq_ignore_ascii_case(&acc.email) {
+        if addr.is_empty()
+            || addr.eq_ignore_ascii_case(&acc.email)
+            || addr.eq_ignore_ascii_case(&effective_from_address)
+        {
             continue;
         }
         if let Ok(Some(row)) = store.record_contact_interaction(
@@ -6097,5 +6158,52 @@ mod idle_tests {
         assert_eq!(compute_spam_burst_pacing(1205, 4, 200), (16, 4));
         assert_eq!(compute_spam_burst_pacing(1405, 5, 200), (30, 4));
         assert_eq!(compute_spam_burst_pacing(1605, 9, 200), (30, 4));
+    }
+
+    #[test]
+    fn resolve_outgoing_sender_supports_burner_privacy_and_blocks_header_injection() {
+        // Default primary account
+        let (n0, a0) = resolve_outgoing_sender("Jason Russell", "jrussell@xtremission.com", None, None)
+            .expect("default sender");
+        assert_eq!(n0, "Jason Russell");
+        assert_eq!(a0, "jrussell@xtremission.com");
+
+        // Burner alias with blank name override omits real identity
+        let (n1, a1) = resolve_outgoing_sender(
+            "Jason Russell",
+            "jrussell@xtremission.com",
+            Some("  burner99@xtremission.com "),
+            Some(""),
+        )
+        .expect("burner sender");
+        assert_eq!(n1, "");
+        assert_eq!(a1, "burner99@xtremission.com");
+
+        // Regular alias inherits display name when override is None
+        let (n2, a2) = resolve_outgoing_sender(
+            "Jason Russell",
+            "jrussell@xtremission.com",
+            Some("<sales@xtremission.com>"),
+            None,
+        )
+        .expect("named alias sender");
+        assert_eq!(n2, "Jason Russell");
+        assert_eq!(a2, "sales@xtremission.com");
+
+        // Rejects header injection / malformed addresses
+        assert!(resolve_outgoing_sender(
+            "Jason Russell",
+            "jrussell@xtremission.com",
+            Some("evil@xtremission.com\r\nBcc: leak@attacker.test"),
+            Some(""),
+        )
+        .is_err());
+        assert!(resolve_outgoing_sender(
+            "Jason Russell",
+            "jrussell@xtremission.com",
+            Some("not-an-email"),
+            Some(""),
+        )
+        .is_err());
     }
 }
