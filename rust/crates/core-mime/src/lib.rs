@@ -1071,17 +1071,26 @@ pub fn sanitize_outgoing_html(raw_html: &str) -> String {
         .tags(HashSet::from([
             "p", "br", "div", "span", "h1", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
             "u", "s", "del", "ins", "sub", "sup", "code", "pre", "blockquote", "ul", "ol", "li",
-            "a", "hr", "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+            "a", "hr", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "img",
         ]))
         .generic_attributes(HashSet::from(["style"]))
         .tag_attributes(HashMap::from([
             ("a", HashSet::from(["href", "title"])),
+            ("img", HashSet::from(["src", "alt", "width", "height"])),
             ("td", HashSet::from(["colspan", "rowspan", "align"])),
             ("th", HashSet::from(["colspan", "rowspan", "align"])),
             ("table", HashSet::from(["cellpadding", "cellspacing", "border"])),
         ]))
-        .url_schemes(HashSet::from(["https", "http", "mailto"]))
-        .attribute_filter(|_element, attribute, value| {
+        .url_schemes(HashSet::from(["https", "http", "mailto", "cid"]))
+        .attribute_filter(|element, attribute, value| {
+            if element == "img" && attribute == "src" {
+                let lower = value.trim().to_ascii_lowercase();
+                // Outgoing composed HTML only embeds local CID inline images (never remote trackers or data: URIs)
+                if lower.starts_with("cid:") {
+                    return Some(value.trim().to_owned().into());
+                }
+                return None;
+            }
             if attribute != "style" {
                 return Some(value.into());
             }
@@ -1114,8 +1123,12 @@ fn filter_safe_inline_css(style: &str) -> String {
         "padding",
         "padding-left",
         "margin",
+        "margin-top",
         "line-height",
         "width",
+        "max-width",
+        "height",
+        "display",
     ];
     let mut kept = Vec::new();
     for decl in style.split(';') {
@@ -1350,5 +1363,20 @@ mod tests {
         assert_eq!(r1.compute_thread_key().as_deref(), Some("ref:root-001@example.com"));
         assert_eq!(r2.compute_thread_key().as_deref(), Some("ref:root-001@example.com"));
         assert_eq!(r2.references.len(), 2);
+    }
+
+    #[test]
+    fn sanitize_outgoing_html_preserves_cid_inline_images_and_strips_remote_trackers() {
+        let html = concat!(
+            "<p>Hello</p>",
+            "<img src=\"cid:photo1@xtremission.com\" alt=\"Photo\" style=\"max-width:100%;height:auto;display:block;\">",
+            "<img src=\"https://tracker.evil/pixel.gif\" width=\"1\" height=\"1\">",
+            "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">"
+        );
+        let cleaned = sanitize_outgoing_html(html);
+        assert!(cleaned.contains("cid:photo1@xtremission.com"), "got: {cleaned}");
+        assert!(cleaned.contains("max-width: 100%") || cleaned.contains("max-width:100%"), "got: {cleaned}");
+        assert!(!cleaned.contains("tracker.evil"), "remote img src must be stripped: {cleaned}");
+        assert!(!cleaned.contains("data:image"), "data: URI must be stripped: {cleaned}");
     }
 }

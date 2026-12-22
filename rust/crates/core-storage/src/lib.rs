@@ -114,6 +114,36 @@ pub struct StoredOAuthCredentials {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeDraftAttachmentRecord {
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub blob_id: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeDraftRow {
+    pub id: String,
+    pub account_id: String,
+    pub from_address: Option<String>,
+    pub from_name: Option<String>,
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub bcc_addresses: Vec<String>,
+    pub subject: String,
+    pub body_plain: String,
+    pub body_html: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    pub attachments: Vec<ComposeDraftAttachmentRecord>,
+    pub imap_folder: Option<String>,
+    pub imap_uid: Option<u32>,
+    pub imap_message_id: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderRow {
     pub id: String,
     pub account_id: String,
@@ -913,6 +943,25 @@ impl EncryptedStore {
             }
 
             // Virtual FTS5 tables do not support FK cascades — prune via indexed rowid map first.
+            if let Ok(rows) = db.query(
+                "SELECT attachments_json FROM compose_drafts WHERE account_id = ?1",
+                &[account_id.into()],
+            ) {
+                for r in rows {
+                    if let Ok(raw_json) = r.get_text(0) {
+                        if let Ok(atts) =
+                            serde_json::from_str::<Vec<ComposeDraftAttachmentRecord>>(&raw_json)
+                        {
+                            for a in atts {
+                                if !a.blob_id.is_empty() {
+                                    blob_ids.push(a.blob_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let _ = db.execute(
                 "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM messages_fts_map WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1))",
                 &[account_id.into()],
@@ -1729,6 +1778,188 @@ impl EncryptedStore {
         purpose: &str,
     ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         Ok(self.vault.read(&self.master_key, blob_id, purpose)?)
+    }
+
+    pub fn shred_quarantine_blob(&self, blob_id: &str) -> Result<(), StorageError> {
+        Ok(self.vault.shred(blob_id)?)
+    }
+
+    fn parse_compose_draft_row(r: &sqlcipher::SqlRow) -> Result<ComposeDraftRow, StorageError> {
+        let to_json = r.get_text(4)?;
+        let cc_json = r.get_text(5)?;
+        let bcc_json = r.get_text(6)?;
+        let att_json = r.get_text(11)?;
+        Ok(ComposeDraftRow {
+            id: r.get_text(0)?,
+            account_id: r.get_text(1)?,
+            from_address: r.get_opt_text(2)?,
+            from_name: r.get_opt_text(3)?,
+            to_addresses: serde_json::from_str(&to_json).unwrap_or_default(),
+            cc_addresses: serde_json::from_str(&cc_json).unwrap_or_default(),
+            bcc_addresses: serde_json::from_str(&bcc_json).unwrap_or_default(),
+            subject: r.get_text(7)?,
+            body_plain: r.get_text(8)?,
+            body_html: r.get_opt_text(9)?,
+            reply_to_message_id: r.get_opt_text(10)?,
+            attachments: serde_json::from_str(&att_json).unwrap_or_default(),
+            imap_folder: r.get_opt_text(12)?,
+            imap_uid: r.get_opt_i64(13)?.map(|v| v as u32),
+            imap_message_id: r.get_opt_text(14)?,
+            updated_at: r.get_i64(15)?,
+        })
+    }
+
+    /// Upsert an encrypted compose draft in SQLCipher and securely shred any attachment blobs
+    /// that were removed since the prior save.
+    pub fn upsert_compose_draft(&self, draft: &ComposeDraftRow) -> Result<(), StorageError> {
+        let to_json = serde_json::to_string(&draft.to_addresses)?;
+        let cc_json = serde_json::to_string(&draft.cc_addresses)?;
+        let bcc_json = serde_json::to_string(&draft.bcc_addresses)?;
+        let att_json = serde_json::to_string(&draft.attachments)?;
+
+        let keep_blobs: std::collections::HashSet<&str> = draft
+            .attachments
+            .iter()
+            .map(|a| a.blob_id.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut stale_blobs: Vec<String> = Vec::new();
+
+        {
+            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            if let Ok(rows) = db.query(
+                "SELECT attachments_json FROM compose_drafts WHERE id = ?1 LIMIT 1",
+                &[draft.id.as_str().into()],
+            ) {
+                if let Some(first) = rows.first() {
+                    if let Ok(prev_json) = first.get_text(0) {
+                        if let Ok(prev_atts) =
+                            serde_json::from_str::<Vec<ComposeDraftAttachmentRecord>>(&prev_json)
+                        {
+                            for prev in prev_atts {
+                                if !prev.blob_id.is_empty() && !keep_blobs.contains(prev.blob_id.as_str()) {
+                                    stale_blobs.push(prev.blob_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            db.execute(
+                r#"INSERT INTO compose_drafts (
+                    id, account_id, from_address, from_name, to_json, cc_json, bcc_json,
+                    subject, body_plain, body_html, reply_to_message_id, attachments_json,
+                    imap_folder, imap_uid, imap_message_id, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ON CONFLICT(id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    from_address = excluded.from_address,
+                    from_name = excluded.from_name,
+                    to_json = excluded.to_json,
+                    cc_json = excluded.cc_json,
+                    bcc_json = excluded.bcc_json,
+                    subject = excluded.subject,
+                    body_plain = excluded.body_plain,
+                    body_html = excluded.body_html,
+                    reply_to_message_id = excluded.reply_to_message_id,
+                    attachments_json = excluded.attachments_json,
+                    imap_folder = COALESCE(excluded.imap_folder, compose_drafts.imap_folder),
+                    imap_uid = COALESCE(excluded.imap_uid, compose_drafts.imap_uid),
+                    imap_message_id = COALESCE(excluded.imap_message_id, compose_drafts.imap_message_id),
+                    updated_at = excluded.updated_at"#,
+                &[
+                    draft.id.as_str().into(),
+                    draft.account_id.as_str().into(),
+                    draft.from_address.as_deref().map(str::to_owned).into(),
+                    draft.from_name.as_deref().map(str::to_owned).into(),
+                    to_json.into(),
+                    cc_json.into(),
+                    bcc_json.into(),
+                    draft.subject.as_str().into(),
+                    draft.body_plain.as_str().into(),
+                    draft.body_html.as_deref().map(str::to_owned).into(),
+                    draft.reply_to_message_id.as_deref().map(str::to_owned).into(),
+                    att_json.into(),
+                    draft.imap_folder.as_deref().map(str::to_owned).into(),
+                    draft.imap_uid.map(|u| u as i64).into(),
+                    draft.imap_message_id.as_deref().map(str::to_owned).into(),
+                    draft.updated_at.into(),
+                ],
+            )?;
+        }
+
+        for bid in stale_blobs {
+            let _ = self.vault.shred(&bid);
+        }
+        Ok(())
+    }
+
+    pub fn update_compose_draft_imap_meta(
+        &self,
+        draft_id: &str,
+        imap_folder: &str,
+        imap_message_id: &str,
+    ) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute(
+            "UPDATE compose_drafts SET imap_folder = ?2, imap_message_id = ?3 WHERE id = ?1",
+            &[draft_id.into(), imap_folder.into(), imap_message_id.into()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_compose_draft(&self, draft_id: &str) -> Result<Option<ComposeDraftRow>, StorageError> {
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, from_address, from_name, to_json, cc_json, bcc_json,
+                      subject, body_plain, body_html, reply_to_message_id, attachments_json,
+                      imap_folder, imap_uid, imap_message_id, updated_at
+               FROM compose_drafts WHERE id = ?1 LIMIT 1"#,
+            &[draft_id.into()],
+        )?;
+        match rows.first() {
+            Some(r) => Ok(Some(Self::parse_compose_draft_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_compose_drafts(&self, account_id: &str) -> Result<Vec<ComposeDraftRow>, StorageError> {
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query(
+            r#"SELECT id, account_id, from_address, from_name, to_json, cc_json, bcc_json,
+                      subject, body_plain, body_html, reply_to_message_id, attachments_json,
+                      imap_folder, imap_uid, imap_message_id, updated_at
+               FROM compose_drafts WHERE account_id = ?1
+               ORDER BY updated_at DESC"#,
+            &[account_id.into()],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(Self::parse_compose_draft_row(&r)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete a compose draft from SQLCipher and securely shred all of its encrypted attachment blobs.
+    /// Returns the deleted draft row (so callers can also remove its synced copy from IMAP `\Drafts`).
+    pub fn delete_compose_draft(
+        &self,
+        draft_id: &str,
+    ) -> Result<Option<ComposeDraftRow>, StorageError> {
+        let existing = self.get_compose_draft(draft_id)?;
+        {
+            let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+            db.execute("DELETE FROM compose_drafts WHERE id = ?1", &[draft_id.into()])?;
+        }
+        if let Some(ref d) = existing {
+            for att in &d.attachments {
+                if !att.blob_id.is_empty() {
+                    let _ = self.vault.shred(&att.blob_id);
+                }
+            }
+        }
+        Ok(existing)
     }
 
     pub fn is_known_contact(&self, email: &str) -> Result<bool, StorageError> {
@@ -3136,6 +3367,112 @@ mod tests {
                 .expect("fts search post-migration delete")
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_drafts_roundtrip_and_shred_orphaned_attachment_blobs() {
+        let dir = std::env::temp_dir().join(format!("mailmaster_drafts_test_{}", uuid::Uuid::new_v4()));
+        let mk = MasterKey::generate();
+        let store = EncryptedStore::open(&dir, mk).expect("open store");
+        let acc = AccountRecord {
+            id: "acc-draft".into(),
+            display_name: "Jason Russell".into(),
+            email: "jrussell@xtremission.com".into(),
+            account_kind: "mailcow".into(),
+            auth_method: "password".into(),
+            imap_host: "mail.xtremission.com".into(),
+            imap_port: 993,
+            imap_tls_mode: "implicit_tls".into(),
+            smtp_host: "mail.xtremission.com".into(),
+            smtp_port: 465,
+            smtp_tls_mode: "implicit_tls".into(),
+            username: "jrussell@xtremission.com".into(),
+            oauth_provider: None,
+            oauth_auth_url: None,
+            oauth_token_url: None,
+            oauth_userinfo_url: None,
+            oauth_client_id: None,
+            oauth_scopes: None,
+            oauth_sasl_mechanism: "xoauth2".into(),
+            oauth_expires_at: None,
+            mailcow_base_url: None,
+            sieve_host: None,
+            sieve_port: None,
+            caldav_url: None,
+            carddav_url: None,
+            pinned_spki_sha256: None,
+            trusted_authserv_id: None,
+            has_mailcow_api_key: false,
+            has_oauth_tokens: false,
+        };
+        store
+            .upsert_account(&acc, AccountSecretsInput::default())
+            .expect("insert account");
+
+        let b1 = store
+            .store_quarantine_blob("draft_att", b"%PDF-1.7 first")
+            .expect("store b1");
+        let b2 = store
+            .store_quarantine_blob("draft_att", b"\x89PNG\r\n\x1a\n second")
+            .expect("store b2");
+
+        let mut draft = ComposeDraftRow {
+            id: "draft-1".into(),
+            account_id: "acc-draft".into(),
+            from_address: Some("burner1@xtremission.com".into()),
+            from_name: Some(String::new()),
+            to_addresses: vec!["friend@example.org".into()],
+            cc_addresses: vec![],
+            bcc_addresses: vec!["audit@example.org".into()],
+            subject: "Draft with media".into(),
+            body_plain: "Hello draft".into(),
+            body_html: Some("<p>Hello <strong>draft</strong></p>".into()),
+            reply_to_message_id: None,
+            attachments: vec![
+                ComposeDraftAttachmentRecord {
+                    filename: "doc.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size_bytes: 14,
+                    blob_id: b1.blob_id.clone(),
+                    inline: false,
+                },
+                ComposeDraftAttachmentRecord {
+                    filename: "pic.png".into(),
+                    content_type: "image/png".into(),
+                    size_bytes: 15,
+                    blob_id: b2.blob_id.clone(),
+                    inline: true,
+                },
+            ],
+            imap_folder: None,
+            imap_uid: None,
+            imap_message_id: None,
+            updated_at: 1_700_000_010,
+        };
+        store.upsert_compose_draft(&draft).expect("upsert draft");
+
+        let listed = store.list_compose_drafts("acc-draft").expect("list drafts");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].attachments.len(), 2);
+        assert_eq!(listed[0].from_address.as_deref(), Some("burner1@xtremission.com"));
+
+        // Removing b1 from draft shreds b1 on disk while keeping b2 intact
+        draft.attachments.remove(0);
+        draft.updated_at = 1_700_000_020;
+        store.upsert_compose_draft(&draft).expect("update draft");
+        assert!(store.read_quarantine_blob(&b1.blob_id, "draft_att").is_err());
+        assert!(store.read_quarantine_blob(&b2.blob_id, "draft_att").is_ok());
+
+        // Deleting draft removes row and shreds remaining b2 blob
+        let removed = store
+            .delete_compose_draft("draft-1")
+            .expect("delete draft")
+            .expect("draft existed");
+        assert_eq!(removed.id, "draft-1");
+        assert!(store.get_compose_draft("draft-1").expect("get").is_none());
+        assert!(store.read_quarantine_blob(&b2.blob_id, "draft_att").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

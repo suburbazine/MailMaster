@@ -1320,6 +1320,162 @@ pub async fn append_sent_message(
     Ok(resolved)
 }
 
+async fn resolve_drafts_folder(
+    session: &mut async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    preferred_drafts_folder: Option<&str>,
+) -> String {
+    if let Some(pref) = preferred_drafts_folder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return pref.to_owned();
+    }
+    if let Ok(list) = list_folders_on_session(session).await {
+        if let Some(found) = list.into_iter().find(|f| f.role == "drafts") {
+            return found.imap_name;
+        }
+    }
+    let fallback = "Drafts".to_owned();
+    let _ = session.create(&fallback).await;
+    let _ = session.subscribe(&fallback).await;
+    fallback
+}
+
+async fn delete_drafts_by_msgid_on_session(
+    session: &mut async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    folder: &str,
+    message_id: &str,
+) -> u32 {
+    let clean_mid = message_id
+        .trim()
+        .replace(['\r', '\n', '"', '\\'], "");
+    if clean_mid.is_empty() {
+        return 0;
+    }
+    if session.select(folder).await.is_err() {
+        return 0;
+    }
+    let query = format!("HEADER Message-ID \"{clean_mid}\"");
+    let uids = match tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        session.uid_search(&query),
+    )
+    .await
+    {
+        Ok(Ok(set)) => set,
+        _ => return 0,
+    };
+    if uids.is_empty() {
+        return 0;
+    }
+    let uid_list: Vec<u32> = uids.into_iter().collect();
+    let seq = compress_uid_ranges(&uid_list);
+    if let Ok(mut st) = session.uid_store(&seq, "+FLAGS.SILENT (\\Deleted)").await {
+        while st.try_next().await.ok().flatten().is_some() {}
+    }
+    if let Ok(exp) = session.uid_expunge(&seq).await {
+        tokio::pin!(exp);
+        while exp.try_next().await.ok().flatten().is_some() {}
+    } else if let Ok(exp) = session.expunge().await {
+        tokio::pin!(exp);
+        while exp.try_next().await.ok().flatten().is_some() {}
+    }
+    uid_list.len() as u32
+}
+
+/// Persist or replace a work-in-progress draft inside the account's canonical `\Drafts` IMAP folder
+/// with `(\Draft \Seen)` flags. When `previous_message_id` is provided, expunges the superseded
+/// server draft first so periodic auto-save never leaves duplicate drafts behind.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_draft_to_imap(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    preferred_drafts_folder: Option<&str>,
+    previous_message_id: Option<&str>,
+    raw_rfc5322: &[u8],
+    pinned_cert_sha256: Option<String>,
+) -> Result<String, String> {
+    let (mut session, _tls) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+
+    let folder = resolve_drafts_folder(&mut session, preferred_drafts_folder).await;
+    if let Some(prev_mid) = previous_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = delete_drafts_by_msgid_on_session(&mut session, &folder, prev_mid).await;
+    }
+
+    let append_first = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        session.append(&folder, Some("(\\Draft \\Seen)"), None, raw_rfc5322),
+    )
+    .await;
+
+    let final_folder = match append_first {
+        Ok(Ok(())) => folder,
+        _ => {
+            let discovered = resolve_drafts_folder(&mut session, None).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                session.append(&discovered, Some("(\\Draft \\Seen)"), None, raw_rfc5322),
+            )
+            .await
+            .map_err(|_| format!("Timed out appending draft to {discovered}"))?
+            .map_err(|e| format!("IMAP APPEND draft to {discovered} failed: {e}"))?;
+            discovered
+        }
+    };
+
+    let _ = session.logout().await;
+    Ok(final_folder)
+}
+
+/// Remove a previously synced draft from the account's IMAP `\Drafts` folder (called on Send or Discard).
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_draft_from_imap(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth: &ImapAuth,
+    drafts_folder: Option<&str>,
+    message_id: Option<&str>,
+    imap_uid: Option<u32>,
+    pinned_cert_sha256: Option<String>,
+) -> Result<u32, String> {
+    let (mut session, _tls) =
+        connect_and_login(host, port, username, auth, pinned_cert_sha256, 20).await?;
+    let folder = resolve_drafts_folder(&mut session, drafts_folder).await;
+    let mut removed = 0u32;
+
+    if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        removed = delete_drafts_by_msgid_on_session(&mut session, &folder, mid).await;
+    }
+    if removed == 0 {
+        if let Some(uid) = imap_uid.filter(|&u| u > 0) {
+            if session.select(&folder).await.is_ok() {
+                let seq = uid.to_string();
+                if let Ok(mut st) = session.uid_store(&seq, "+FLAGS.SILENT (\\Deleted)").await {
+                    while st.try_next().await.ok().flatten().is_some() {}
+                }
+                if let Ok(exp) = session.uid_expunge(&seq).await {
+                    tokio::pin!(exp);
+                    while exp.try_next().await.ok().flatten().is_some() {}
+                } else if let Ok(exp) = session.expunge().await {
+                    tokio::pin!(exp);
+                    while exp.try_next().await.ok().flatten().is_some() {}
+                }
+                removed = 1;
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(removed)
+}
+
 /// Stream every message across all selected IMAP folders on an account over a single reused TLS
 /// session so the caller's threat engine can audit the entire mailbox cleanly.
 ///

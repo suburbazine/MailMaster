@@ -1,11 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme.dart';
 import '../../src/rust/api.dart' as rust_api;
 import 'rich_html_editor.dart';
+
+const int _maxAttachmentCount = 25;
+const int _maxSingleAttachmentBytes = 25 * 1024 * 1024;
+const int _maxTotalAttachmentBytes = 25 * 1024 * 1024;
+const int _maxInlinePreviewLoadBytes = 8 * 1024 * 1024;
 
 typedef ComposeSendCallback = Future<String> Function({
   required String accountId,
@@ -18,7 +27,163 @@ typedef ComposeSendCallback = Future<String> Function({
   String? replyToMessageId,
   String? fromAddressOverride,
   String? fromNameOverride,
+  List<rust_api.OutgoingAttachmentInputDto>? attachments,
+  String? draftId,
 });
+
+typedef ComposeSaveDraftCallback = Future<rust_api.ComposeDraftDto> Function({
+  String? draftId,
+  required String accountId,
+  String? fromAddress,
+  String? fromName,
+  required List<String> toAddresses,
+  required List<String> ccAddresses,
+  required List<String> bccAddresses,
+  required String subject,
+  required String bodyPlain,
+  String? bodyHtml,
+  String? replyToMessageId,
+  List<rust_api.OutgoingAttachmentInputDto>? attachments,
+  required bool syncToImap,
+});
+
+typedef ComposeDeleteDraftCallback = Future<bool> Function({
+  required String draftId,
+  required bool deleteFromImap,
+});
+
+typedef ComposePickAttachmentsCallback = Future<List<rust_api.OutgoingAttachmentInputDto>> Function(
+  String mode,
+);
+
+class _PendingAttachment {
+  final String localId;
+  final String filename;
+  final String? filePath;
+  final Uint8List? bytes;
+  final String? blobId;
+  final String contentType;
+  final int sizeBytes;
+  final bool inline;
+  final Uint8List? previewBytes;
+
+  const _PendingAttachment({
+    required this.localId,
+    required this.filename,
+    this.filePath,
+    this.bytes,
+    this.blobId,
+    required this.contentType,
+    required this.sizeBytes,
+    required this.inline,
+    this.previewBytes,
+  });
+
+  bool get isInlineImageCandidate {
+    final ct = contentType.toLowerCase();
+    if (ct == 'image/png' ||
+        ct == 'image/jpeg' ||
+        ct == 'image/gif' ||
+        ct == 'image/webp' ||
+        ct == 'image/bmp') {
+      return true;
+    }
+    final lower = filename.toLowerCase();
+    return lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.bmp');
+  }
+
+  _PendingAttachment copyWith({
+    String? blobId,
+    String? contentType,
+    int? sizeBytes,
+    bool? inline,
+    Uint8List? previewBytes,
+    bool clearTransientBytes = false,
+  }) {
+    return _PendingAttachment(
+      localId: localId,
+      filename: filename,
+      filePath: filePath,
+      bytes: clearTransientBytes ? null : bytes,
+      blobId: blobId ?? this.blobId,
+      contentType: contentType ?? this.contentType,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      inline: inline ?? this.inline,
+      previewBytes: previewBytes ?? this.previewBytes,
+    );
+  }
+
+  rust_api.OutgoingAttachmentInputDto toDto() {
+    return rust_api.OutgoingAttachmentInputDto(
+      filename: filename,
+      filePath: blobId != null ? null : filePath,
+      bytes: blobId != null ? null : bytes,
+      blobId: blobId,
+      contentType: contentType,
+      inline: inline && isInlineImageCandidate,
+    );
+  }
+}
+
+String _inferMimeFromFilename(String filename) {
+  final lower = filename.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.txt') || lower.endsWith('.log')) return 'text/plain';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.doc') || lower.endsWith('.docx')) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (lower.endsWith('.xls') || lower.endsWith('.xlsx')) {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (lower.endsWith('.ppt') || lower.endsWith('.pptx')) {
+    return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
+  return 'application/octet-stream';
+}
+
+String _formatAttachmentBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
+IconData _iconForAttachment(_PendingAttachment att) {
+  final ct = att.contentType.toLowerCase();
+  if (ct.startsWith('image/')) return Icons.image_outlined;
+  if (ct.startsWith('video/')) return Icons.videocam_outlined;
+  if (ct.startsWith('audio/')) return Icons.audiotrack_rounded;
+  if (ct == 'application/pdf') return Icons.picture_as_pdf_outlined;
+  if (ct.contains('zip') || ct.contains('archive') || ct.contains('tar') || ct.contains('gzip')) {
+    return Icons.folder_zip_outlined;
+  }
+  if (ct.contains('spreadsheet') || ct.contains('csv')) return Icons.table_chart_outlined;
+  if (ct.startsWith('text/') || ct.contains('json') || ct.contains('wordprocessing')) {
+    return Icons.description_outlined;
+  }
+  return Icons.attach_file_rounded;
+}
 
 class _ComposeSenderOption {
   final rust_api.AccountDto account;
@@ -46,6 +211,8 @@ class _ComposeSenderOption {
 ///   Bulleted/Numbered Lists, Blockquote, Code Block, Hyperlinks, Tables, Dividers, Clear).
 /// - Synchronized HTML Source mode for direct HTML editing/pasting.
 /// - Live Safe Preview tab backed by Rust `ammonia` HTML sanitization + plain-text fallback.
+/// - Cross-platform file, photo/video media, and inline CID image attachments (`multipart/mixed`
+///   & `multipart/related`), plus debounced encrypted SQLCipher & IMAP `\Drafts` auto-saving.
 /// - Sends authentic RFC 2046 `multipart/alternative` (HTML + Plain Text) with To/Cc/Bcc
 ///   and optional Mailcow burner (`spamalias`) or permanent alias `From` identities.
 class ComposeDialog extends StatefulWidget {
@@ -53,8 +220,14 @@ class ComposeDialog extends StatefulWidget {
   final List<rust_api.AccountDto> accounts;
   final String? initialFromAddress;
   final List<Map<String, dynamic>>? initialAliases;
+  final rust_api.ComposeDraftDto? initialDraft;
   final Future<List<Map<String, dynamic>>> Function(String accountId)? loadAliasesOverride;
   final ComposeSendCallback? sendEmailOverride;
+  final ComposePickAttachmentsCallback? pickAttachmentsOverride;
+  final ComposeSaveDraftCallback? saveDraftOverride;
+  final ComposeDeleteDraftCallback? deleteDraftOverride;
+  final Duration autoSaveDebounce;
+  final Duration imapDraftSyncInterval;
   final String? initialTo;
   final String? initialCc;
   final String? initialSubject;
@@ -67,8 +240,14 @@ class ComposeDialog extends StatefulWidget {
     this.accounts = const [],
     this.initialFromAddress,
     this.initialAliases,
+    this.initialDraft,
     this.loadAliasesOverride,
     this.sendEmailOverride,
+    this.pickAttachmentsOverride,
+    this.saveDraftOverride,
+    this.deleteDraftOverride,
+    this.autoSaveDebounce = const Duration(milliseconds: 1500),
+    this.imapDraftSyncInterval = const Duration(seconds: 15),
     this.initialTo,
     this.initialCc,
     this.initialSubject,
@@ -99,6 +278,26 @@ class _ComposeDialogState extends State<ComposeDialog> {
   bool _htmlSourceModified = false;
   bool _sending = false;
   String? _error;
+
+  // Outgoing attachments & inline CID photos
+  final List<_PendingAttachment> _attachments = [];
+  int _attachmentSeq = 0;
+
+  // Automatic encrypted draft + IMAP \Drafts sync state
+  String? _draftId;
+  String? _replyToMessageId;
+  bool _draftDirty = false;
+  bool _imapSyncDirty = false;
+  bool _savingDraft = false;
+  bool _suppressDirtyTracking = false;
+  DateTime? _lastSavedAt;
+  bool _lastSaveSyncedImap = false;
+  Timer? _autoSaveTimer;
+  Timer? _imapSyncTimer;
+  Future<bool>? _inFlightSave;
+  int _draftMutationSeq = 0;
+  String _lastRichText = '';
+  String _lastRichHtml = '';
 
   Map<String, dynamic>? _previewData;
   bool _loadingPreview = false;
@@ -133,23 +332,89 @@ class _ComposeDialogState extends State<ComposeDialog> {
   @override
   void initState() {
     super.initState();
+    _suppressDirtyTracking = true;
+    final draft = widget.initialDraft;
+
     _selectedAccount = widget.account;
+    if (draft != null && widget.accounts.isNotEmpty) {
+      for (final acc in widget.accounts) {
+        if (acc.id == draft.accountId) {
+          _selectedAccount = acc;
+          break;
+        }
+      }
+    }
+
     if (widget.initialAliases != null && widget.initialAliases!.isNotEmpty) {
       _aliasesByAccountId[widget.account.id] = List<Map<String, dynamic>>.from(widget.initialAliases!);
     }
-    final cleanInitFrom = widget.initialFromAddress?.trim() ?? '';
+
+    final cleanInitFrom = (draft?.fromAddress ?? widget.initialFromAddress)?.trim() ?? '';
     _selectedSenderKey = cleanInitFrom.isNotEmpty
-        ? '${widget.account.id}::${cleanInitFrom.toLowerCase()}'
-        : '${widget.account.id}::${widget.account.email.trim().toLowerCase()}';
-    // Strictly blank on fresh compose; only populated when replying/forwarding an opened message.
-    _toCtrl = TextEditingController(text: widget.initialTo ?? '');
-    if (widget.initialCc != null && widget.initialCc!.trim().isNotEmpty) {
-      _ccCtrl.text = widget.initialCc!;
+        ? '${_selectedAccount.id}::${cleanInitFrom.toLowerCase()}'
+        : '${_selectedAccount.id}::${_selectedAccount.email.trim().toLowerCase()}';
+
+    _draftId = draft?.id;
+    _replyToMessageId = draft?.replyToMessageId ?? widget.replyToMessageId;
+
+    // Strictly blank on fresh compose; only populated when replying/forwarding or resuming a saved draft.
+    final initTo = draft != null ? draft.toAddresses.join(', ') : (widget.initialTo ?? '');
+    final initCc = draft != null ? draft.ccAddresses.join(', ') : (widget.initialCc ?? '');
+    final initBcc = draft != null ? draft.bccAddresses.join(', ') : '';
+    final initSubject = draft != null ? draft.subject : (widget.initialSubject ?? '');
+    final initBodyPlain = draft != null ? draft.bodyPlain : (widget.initialBodyPlain ?? '');
+
+    _toCtrl = TextEditingController(text: initTo);
+    if (initCc.trim().isNotEmpty) {
+      _ccCtrl.text = initCc;
       _showCcBcc = true;
     }
-    _subjectCtrl = TextEditingController(text: widget.initialSubject ?? '');
-    _richCtrl = RichHtmlEditorController(initialText: widget.initialBodyPlain ?? '');
+    if (initBcc.trim().isNotEmpty) {
+      _bccCtrl.text = initBcc;
+      _showCcBcc = true;
+    }
+    _subjectCtrl = TextEditingController(text: initSubject);
+    _richCtrl = RichHtmlEditorController(initialText: initBodyPlain);
+    if (draft?.bodyHtml != null && draft!.bodyHtml!.trim().isNotEmpty) {
+      _richCtrl.loadHtml(draft.bodyHtml!);
+      _htmlSourceCtrl.text = draft.bodyHtml!;
+    }
+    _lastRichText = _richCtrl.text;
+    _lastRichHtml = _richCtrl.hasRichFormatting ? _richCtrl.toHtml() : '';
+
+    if (draft != null) {
+      _lastSavedAt = DateTime.fromMillisecondsSinceEpoch(draft.updatedAt.toInt() * 1000);
+      _lastSaveSyncedImap = draft.imapUid != null || (draft.imapMessageId ?? '').isNotEmpty;
+      for (final a in draft.attachments) {
+        final item = _PendingAttachment(
+          localId: 'att-${++_attachmentSeq}',
+          filename: a.filename,
+          blobId: a.blobId,
+          contentType: a.contentType,
+          sizeBytes: a.sizeBytes.toInt(),
+          inline: a.inline,
+        );
+        _attachments.add(item);
+        if (item.isInlineImageCandidate) {
+          _hydrateDraftAttachmentPreview(item);
+        }
+      }
+    }
+
+    _toCtrl.addListener(_onEnvelopeFieldChanged);
+    _ccCtrl.addListener(_onEnvelopeFieldChanged);
+    _bccCtrl.addListener(_onEnvelopeFieldChanged);
+    _subjectCtrl.addListener(_onEnvelopeFieldChanged);
     _richCtrl.addListener(_onRichChanged);
+    _suppressDirtyTracking = false;
+
+    if (widget.imapDraftSyncInterval > Duration.zero) {
+      _imapSyncTimer = Timer.periodic(widget.imapDraftSyncInterval, (_) {
+        if (!mounted || _sending || _savingDraft || !_imapSyncDirty || !_hasDraftContent) return;
+        unawaited(_saveDraft(syncToImap: true, silent: true));
+      });
+    }
+
     _loadAliasesForAvailableAccounts();
   }
 
@@ -234,14 +499,14 @@ class _ComposeDialogState extends State<ComposeDialog> {
       }
     }
 
-    // Preserve explicit initialFromAddress (e.g., while async alias metadata finishes loading)
-    final cleanInitFrom = widget.initialFromAddress?.trim() ?? '';
+    // Preserve explicit initialFromAddress or resumed draft fromAddress while aliases finish loading.
+    final cleanInitFrom = (widget.initialDraft?.fromAddress ?? widget.initialFromAddress)?.trim() ?? '';
     if (cleanInitFrom.isNotEmpty && cleanInitFrom.contains('@')) {
-      final fallbackKey = '${widget.account.id}::${cleanInitFrom.toLowerCase()}';
+      final fallbackKey = '${_selectedAccount.id}::${cleanInitFrom.toLowerCase()}';
       if (!seenKeys.contains(fallbackKey)) {
         options.add(
           _ComposeSenderOption(
-            account: widget.account,
+            account: _selectedAccount,
             address: cleanInitFrom,
             isAlias: true,
             isBurner: true,
@@ -262,13 +527,425 @@ class _ComposeDialogState extends State<ComposeDialog> {
     return opts.first;
   }
 
+  bool get _hasDraftContent {
+    if (_attachments.isNotEmpty) return true;
+    if (_toCtrl.text.trim().isNotEmpty) return true;
+    if (_ccCtrl.text.trim().isNotEmpty) return true;
+    if (_bccCtrl.text.trim().isNotEmpty) return true;
+    if (_subjectCtrl.text.trim().isNotEmpty) return true;
+    if (_richCtrl.text.trim().isNotEmpty) return true;
+    if (_htmlSourceModified && _htmlSourceCtrl.text.trim().isNotEmpty) return true;
+    return false;
+  }
+
+  int get _totalAttachmentBytes =>
+      _attachments.fold<int>(0, (sum, item) => sum + item.sizeBytes);
+
+  bool get _hasInlineAttachments =>
+      _attachments.any((a) => a.inline && a.isInlineImageCandidate);
+
+  void _onEnvelopeFieldChanged() {
+    if (_suppressDirtyTracking) return;
+    _markDraftDirty();
+  }
+
   void _onRichChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final curText = _richCtrl.text;
+    final curHtml = _richCtrl.hasRichFormatting ? _richCtrl.toHtml() : '';
+    final contentChanged = curText != _lastRichText || curHtml != _lastRichHtml;
+    _lastRichText = curText;
+    _lastRichHtml = curHtml;
+    setState(() {});
+    if (!_suppressDirtyTracking && contentChanged) {
+      _markDraftDirty();
+    }
+  }
+
+  void _markDraftDirty() {
+    if (_suppressDirtyTracking || _sending) return;
+    _draftMutationSeq++;
+    _draftDirty = true;
+    _imapSyncDirty = true;
+    _autoSaveTimer?.cancel();
+    if (!_hasDraftContent && _draftId == null) return;
+    if (widget.autoSaveDebounce <= Duration.zero) {
+      unawaited(_saveDraft(syncToImap: false, silent: true));
+      return;
+    }
+    _autoSaveTimer = Timer(widget.autoSaveDebounce, () {
+      if (!mounted || _sending || !_hasDraftContent) return;
+      unawaited(_saveDraft(syncToImap: false, silent: true));
+    });
+  }
+
+  Future<void> _hydrateDraftAttachmentPreview(_PendingAttachment item) async {
+    final blobId = item.blobId;
+    if (blobId == null || item.sizeBytes > _maxInlinePreviewLoadBytes) return;
+    try {
+      final raw = await rust_api.readDraftAttachmentBytes(blobId: blobId);
+      if (!mounted) return;
+      final idx = _attachments.indexWhere((a) => a.localId == item.localId);
+      if (idx < 0) return;
+      setState(() {
+        _attachments[idx] = _attachments[idx].copyWith(previewBytes: raw);
+      });
+    } catch (_) {
+      // Non-blocking: attachment still displays cleanly with an image icon fallback.
+    }
+  }
+
+  Future<bool> _saveDraft({required bool syncToImap, bool silent = true}) async {
+    if (_sending) return false;
+    if (!_hasDraftContent) return false;
+    if (_inFlightSave != null) {
+      await _inFlightSave;
+      if (!mounted || _sending) return false;
+      if (!_draftDirty && (!syncToImap || !_imapSyncDirty)) return true;
+    }
+
+    final saveFuture = _performSaveDraft(syncToImap: syncToImap, silent: silent);
+    _inFlightSave = saveFuture;
+    try {
+      return await saveFuture;
+    } finally {
+      if (identical(_inFlightSave, saveFuture)) {
+        _inFlightSave = null;
+      }
+    }
+  }
+
+  Future<bool> _performSaveDraft({required bool syncToImap, required bool silent}) async {
+    final startSeq = _draftMutationSeq;
+    final snapshotAttachmentIds = _attachments.map((a) => a.localId).toList();
+    final attachmentDtos = _attachments.map((a) => a.toDto()).toList();
+    final sender = _selectedSender;
+    final fromAddress = sender.isAlias ? sender.address : null;
+    final fromName = sender.isBurner ? '' : null;
+    final htmlPayload = _outgoingHtmlPayload();
+    final plainPayload = _currentPlainPayload();
+
+    if (mounted) {
+      setState(() => _savingDraft = true);
+    }
+
+    try {
+      final saveFn = widget.saveDraftOverride ?? rust_api.saveComposeDraft;
+      final saved = await saveFn(
+        draftId: _draftId,
+        accountId: sender.account.id,
+        fromAddress: fromAddress,
+        fromName: fromName,
+        toAddresses: _parseAddressList(_toCtrl.text),
+        ccAddresses: _parseAddressList(_ccCtrl.text),
+        bccAddresses: _parseAddressList(_bccCtrl.text),
+        subject: _subjectCtrl.text.trim(),
+        bodyPlain: plainPayload,
+        bodyHtml: htmlPayload,
+        replyToMessageId: _replyToMessageId,
+        attachments: attachmentDtos,
+        syncToImap: syncToImap,
+      );
+      if (!mounted) return true;
+      setState(() {
+        _draftId = saved.id;
+        _savingDraft = false;
+        _lastSavedAt = DateTime.fromMillisecondsSinceEpoch(saved.updatedAt.toInt() * 1000);
+        if (syncToImap || saved.imapUid != null || (saved.imapMessageId ?? '').isNotEmpty) {
+          _lastSaveSyncedImap = true;
+        }
+        // Adopt sealed EncryptedBlobVault blob IDs so subsequent auto-saves and Send avoid re-copying bytes.
+        if (saved.attachments.length == snapshotAttachmentIds.length) {
+          for (var i = 0; i < snapshotAttachmentIds.length; i++) {
+            final localId = snapshotAttachmentIds[i];
+            final idx = _attachments.indexWhere((a) => a.localId == localId);
+            if (idx >= 0) {
+              final savedAtt = saved.attachments[i];
+              _attachments[idx] = _attachments[idx].copyWith(
+                blobId: savedAtt.blobId,
+                contentType: savedAtt.contentType,
+                sizeBytes: savedAtt.sizeBytes.toInt(),
+                inline: savedAtt.inline,
+                clearTransientBytes: true,
+              );
+            }
+          }
+        }
+        if (_draftMutationSeq == startSeq) {
+          _draftDirty = false;
+          if (syncToImap) {
+            _imapSyncDirty = false;
+          }
+        }
+      });
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      setState(() {
+        _savingDraft = false;
+        if (!silent) {
+          _error = 'Draft save failed: $e';
+        }
+      });
+      return false;
+    }
+  }
+
+  Future<void> _discardDraftAndClose({bool confirmFirst = false}) async {
+    if (_sending) return;
+    if (confirmFirst) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: MailMasterTheme.surfaceDark,
+          title: const Text('Discard Draft?'),
+          content: const Text(
+            'This removes the draft and securely shreds any attached draft files from MailMaster and IMAP Drafts.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep Editing')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: MailMasterTheme.criticalRed),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Discard Draft'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
+    _autoSaveTimer?.cancel();
+    _imapSyncTimer?.cancel();
+    if (_inFlightSave != null) {
+      await _inFlightSave;
+    }
+    final existingId = _draftId;
+    if (existingId != null) {
+      try {
+        final delFn = widget.deleteDraftOverride ?? rust_api.deleteComposeDraft;
+        await delFn(draftId: existingId, deleteFromImap: true);
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _handleCloseRequested() async {
+    if (_sending) return;
+    if (!_hasDraftContent && _draftId == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: MailMasterTheme.surfaceDark,
+        title: const Text('Save Draft Before Closing?'),
+        content: Text(
+          _draftId != null
+              ? 'Your message is automatically saved as an encrypted draft. Sync it to IMAP Drafts before closing, or discard it permanently?'
+              : 'Save this unsent message to your encrypted Drafts folder so you can finish it later?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'keep'),
+            child: const Text('Keep Editing'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: MailMasterTheme.criticalRed),
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            child: const Text('Discard Draft'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('Save Draft & Close'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || action == null || action == 'keep') return;
+    if (action == 'discard') {
+      await _discardDraftAndClose(confirmFirst: false);
+      return;
+    }
+    if (action == 'save') {
+      _autoSaveTimer?.cancel();
+      _imapSyncTimer?.cancel();
+      await _saveDraft(syncToImap: true, silent: true);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _pickAttachments(String mode) async {
+    if (_sending) return;
+    setState(() => _error = null);
+    final forceInline = mode == 'inline_image';
+
+    try {
+      final additions = <_PendingAttachment>[];
+      var runningCount = _attachments.length;
+      var runningBytes = _totalAttachmentBytes;
+      final skippedReasons = <String>[];
+
+      if (widget.pickAttachmentsOverride != null) {
+        final picked = await widget.pickAttachmentsOverride!(mode);
+        for (final dto in picked) {
+          if (runningCount >= _maxAttachmentCount) {
+            skippedReasons.add('Maximum $_maxAttachmentCount attachments reached.');
+            break;
+          }
+          var size = dto.bytes?.length ?? 0;
+          if (size == 0 && dto.filePath != null && dto.filePath!.isNotEmpty) {
+            final f = File(dto.filePath!);
+            if (f.existsSync()) {
+              size = f.lengthSync();
+            }
+          }
+          if (size > _maxSingleAttachmentBytes) {
+            skippedReasons.add('${dto.filename} exceeds 25 MB limit.');
+            continue;
+          }
+          if (runningBytes + size > _maxTotalAttachmentBytes) {
+            skippedReasons.add('${dto.filename} exceeds 25 MB total attachment limit.');
+            continue;
+          }
+          final ct = (dto.contentType ?? '').trim().isNotEmpty
+              ? dto.contentType!.trim()
+              : _inferMimeFromFilename(dto.filename);
+          final candidate = _PendingAttachment(
+            localId: 'att-${++_attachmentSeq}',
+            filename: dto.filename,
+            filePath: dto.filePath,
+            bytes: dto.bytes,
+            blobId: dto.blobId,
+            contentType: ct,
+            sizeBytes: size,
+            inline: forceInline || dto.inline,
+            previewBytes: dto.bytes,
+          );
+          additions.add(
+            candidate.copyWith(inline: candidate.inline && candidate.isInlineImageCandidate),
+          );
+          runningCount++;
+          runningBytes += size;
+        }
+      } else {
+        final fileType = switch (mode) {
+          'media' => FileType.media,
+          'inline_image' => FileType.image,
+          _ => FileType.any,
+        };
+        final dialogTitle = switch (mode) {
+          'media' => 'Attach Photos or Videos',
+          'inline_image' => 'Insert Inline Photo',
+          _ => 'Attach Files',
+        };
+        final pickedFiles = await FilePicker.pickFiles(
+          dialogTitle: dialogTitle,
+          type: fileType,
+        );
+        if (!mounted || pickedFiles.isEmpty) return;
+
+        for (final pf in pickedFiles) {
+          if (runningCount >= _maxAttachmentCount) {
+            skippedReasons.add('Maximum $_maxAttachmentCount attachments reached.');
+            break;
+          }
+          final diskPath = pf.path;
+          final hasDiskFile = diskPath != null && diskPath.isNotEmpty && File(diskPath).existsSync();
+          int? size = pf.lengthSync();
+          size ??= hasDiskFile ? File(diskPath).lengthSync() : await pf.length();
+          if (size != null && size > _maxSingleAttachmentBytes) {
+            skippedReasons.add('${pf.name} exceeds 25 MB limit.');
+            continue;
+          }
+          if (size != null && runningBytes + size > _maxTotalAttachmentBytes) {
+            skippedReasons.add('${pf.name} exceeds 25 MB total attachment limit.');
+            continue;
+          }
+
+          Uint8List? inMemoryBytes;
+          if (!hasDiskFile) {
+            inMemoryBytes = await pf.readAsBytes();
+            size = inMemoryBytes.length;
+            if (size > _maxSingleAttachmentBytes) {
+              skippedReasons.add('${pf.name} exceeds 25 MB limit.');
+              continue;
+            }
+            if (runningBytes + size > _maxTotalAttachmentBytes) {
+              skippedReasons.add('${pf.name} exceeds 25 MB total attachment limit.');
+              continue;
+            }
+          }
+
+          final effectiveSize = size ?? 0;
+          final ct = _inferMimeFromFilename(pf.name);
+          final candidate = _PendingAttachment(
+            localId: 'att-${++_attachmentSeq}',
+            filename: pf.name,
+            filePath: hasDiskFile ? diskPath : null,
+            bytes: inMemoryBytes,
+            contentType: ct,
+            sizeBytes: effectiveSize,
+            inline: forceInline,
+            previewBytes: inMemoryBytes,
+          );
+          additions.add(
+            candidate.copyWith(inline: candidate.inline && candidate.isInlineImageCandidate),
+          );
+          runningCount++;
+          runningBytes += effectiveSize;
+        }
+      }
+
+      if (!mounted) return;
+      if (additions.isNotEmpty || skippedReasons.isNotEmpty) {
+        setState(() {
+          _attachments.addAll(additions);
+          if (skippedReasons.isNotEmpty) {
+            _error = skippedReasons.join(' ');
+          }
+        });
+        if (additions.isNotEmpty) {
+          _markDraftDirty();
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = 'Could not attach file(s): $e');
+    }
+  }
+
+  void _toggleAttachmentInline(String localId) {
+    final idx = _attachments.indexWhere((a) => a.localId == localId);
+    if (idx < 0 || !_attachments[idx].isInlineImageCandidate) return;
+    setState(() {
+      _attachments[idx] = _attachments[idx].copyWith(inline: !_attachments[idx].inline);
+    });
+    _markDraftDirty();
+  }
+
+  void _removeAttachment(String localId) {
+    setState(() {
+      _attachments.removeWhere((a) => a.localId == localId);
+      _error = null;
+    });
+    _markDraftDirty();
   }
 
   @override
   void dispose() {
+    _autoSaveTimer?.cancel();
+    _imapSyncTimer?.cancel();
     _autocompleteDebounce?.cancel();
+    _toCtrl.removeListener(_onEnvelopeFieldChanged);
+    _ccCtrl.removeListener(_onEnvelopeFieldChanged);
+    _bccCtrl.removeListener(_onEnvelopeFieldChanged);
+    _subjectCtrl.removeListener(_onEnvelopeFieldChanged);
     _richCtrl.removeListener(_onRichChanged);
     _toCtrl.dispose();
     _ccCtrl.dispose();
@@ -575,6 +1252,11 @@ class _ComposeDialogState extends State<ComposeDialog> {
       _sending = true;
       _error = null;
     });
+    _autoSaveTimer?.cancel();
+    _imapSyncTimer?.cancel();
+    if (_inFlightSave != null) {
+      await _inFlightSave;
+    }
 
     try {
       final htmlPayload = _outgoingHtmlPayload();
@@ -582,6 +1264,9 @@ class _ComposeDialogState extends State<ComposeDialog> {
       final sender = _selectedSender;
       final fromAddressOverride = sender.isAlias ? sender.address : null;
       final fromNameOverride = sender.isBurner ? '' : null;
+      final attachmentDtos = _attachments.isEmpty
+          ? null
+          : _attachments.map((a) => a.toDto()).toList();
       final sendFn = widget.sendEmailOverride ?? rust_api.sendEmailMessage;
       final resp = await sendFn(
         accountId: sender.account.id,
@@ -591,9 +1276,11 @@ class _ComposeDialogState extends State<ComposeDialog> {
         subject: cleanSubject,
         bodyPlain: plainPayload,
         bodyHtml: htmlPayload,
-        replyToMessageId: widget.replyToMessageId,
+        replyToMessageId: _replyToMessageId,
         fromAddressOverride: fromAddressOverride,
         fromNameOverride: fromNameOverride,
+        attachments: attachmentDtos,
+        draftId: _draftId,
       );
       if (!mounted) return;
       Navigator.of(context).pop(resp);
@@ -617,8 +1304,16 @@ class _ComposeDialogState extends State<ComposeDialog> {
     final isWide = MediaQuery.of(context).size.width >= 760;
     final senderOptions = _senderOptions;
     final activeSender = _selectedSender;
+    final canPopDirectly = !_sending && !_hasDraftContent && _draftId == null;
 
-    return Scaffold(
+    return PopScope(
+      canPop: canPopDirectly,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _handleCloseRequested();
+        }
+      },
+      child: Scaffold(
       backgroundColor: MailMasterTheme.surfaceDark,
       appBar: AppBar(
         toolbarHeight: 50,
@@ -626,8 +1321,9 @@ class _ComposeDialogState extends State<ComposeDialog> {
         scrolledUnderElevation: 0,
         backgroundColor: MailMasterTheme.surfaceElevated,
         leading: IconButton(
-          tooltip: 'Discard Draft',
-          onPressed: _sending ? null : () => Navigator.of(context).pop(),
+          key: const Key('compose_close_button'),
+          tooltip: 'Close Composer',
+          onPressed: _sending ? null : _handleCloseRequested,
           icon: const Icon(Icons.close_rounded, size: 21),
         ),
         title: Text(
@@ -636,6 +1332,60 @@ class _ComposeDialogState extends State<ComposeDialog> {
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          PopupMenuButton<String>(
+            key: const Key('compose_attach_button'),
+            enabled: !_sending,
+            tooltip: 'Attach files, photos, videos, or inline images',
+            onSelected: _pickAttachments,
+            itemBuilder: (_) => const [
+              PopupMenuItem<String>(
+                value: 'files',
+                child: Row(
+                  children: [
+                    Icon(Icons.attach_file_rounded, size: 17),
+                    SizedBox(width: 8),
+                    Flexible(child: Text('Attach Files…', overflow: TextOverflow.ellipsis)),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'media',
+                child: Row(
+                  children: [
+                    Icon(Icons.perm_media_outlined, size: 17),
+                    SizedBox(width: 8),
+                    Flexible(child: Text('Attach Photos & Videos…', overflow: TextOverflow.ellipsis)),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'inline_image',
+                child: Row(
+                  children: [
+                    Icon(Icons.add_photo_alternate_outlined, size: 17, color: MailMasterTheme.accentCyan),
+                    SizedBox(width: 8),
+                    Flexible(child: Text('Insert Inline Photo…', overflow: TextOverflow.ellipsis)),
+                  ],
+                ),
+              ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              child: Badge(
+                isLabelVisible: _attachments.isNotEmpty,
+                label: Text('${_attachments.length}', style: const TextStyle(fontSize: 10)),
+                backgroundColor: MailMasterTheme.accentCyan,
+                child: const Icon(Icons.attach_file_rounded, size: 20),
+              ),
+            ),
+          ),
+          if (_draftId != null || _hasDraftContent)
+            IconButton(
+              key: const Key('compose_discard_draft_button'),
+              tooltip: 'Discard Draft',
+              onPressed: _sending ? null : () => _discardDraftAndClose(confirmFirst: true),
+              icon: const Icon(Icons.delete_outline_rounded, size: 20, color: MailMasterTheme.criticalRed),
+            ),
           if (isWide) ...[
             SegmentedButton<_EditorTab>(
               segments: const [
@@ -782,12 +1532,26 @@ class _ComposeDialogState extends State<ComposeDialog> {
                               (o) => o.optionKey == selectedKey,
                               orElse: () => activeSender,
                             );
+                            final previousAccountId = _selectedAccount.id;
+                            final switchedAccount = previousAccountId != next.account.id;
+                            final priorDraftId = switchedAccount ? _draftId : null;
                             setState(() {
                               _selectedAccount = next.account;
                               _selectedSenderKey = next.optionKey;
                               _recipientSuggestions = [];
                               _error = null;
+                              if (switchedAccount) {
+                                _draftId = null;
+                                _lastSaveSyncedImap = false;
+                              }
                             });
+                            if (priorDraftId != null) {
+                              final delFn = widget.deleteDraftOverride ?? rust_api.deleteComposeDraft;
+                              unawaited(
+                                delFn(draftId: priorDraftId, deleteFromImap: true).catchError((_) => false),
+                              );
+                            }
+                            _markDraftDirty();
                           },
                   )
                 else
@@ -968,6 +1732,9 @@ class _ComposeDialogState extends State<ComposeDialog> {
           // Rich Formatting Toolbar (visible in Rich mode)
           if (_activeTab == _EditorTab.rich) _buildFormattingToolbar(),
 
+          // Outgoing Attachments & Inline Media Strip
+          if (_attachments.isNotEmpty) _buildAttachmentsBar(),
+
           // Main Editor Body Area
           Expanded(
             child: switch (_activeTab) {
@@ -977,6 +1744,7 @@ class _ComposeDialogState extends State<ComposeDialog> {
             },
           ),
         ],
+      ),
       ),
     );
   }
@@ -1203,12 +1971,22 @@ class _ComposeDialogState extends State<ComposeDialog> {
               onPressed: () => _richCtrl.setBlockType(RichBlockType.codeBlock),
             ),
             _toolDivider(),
-            // Insert Link, Table, Divider, Clear Formatting
+            // Insert Link, Table, Divider, Attachments, Inline Photo, Clear Formatting
             _toolBtn(
               icon: Icons.link_rounded,
               tooltip: 'Insert Hyperlink',
               active: st.linkUrl != null,
               onPressed: _promptInsertLink,
+            ),
+            _toolBtn(
+              icon: Icons.add_photo_alternate_outlined,
+              tooltip: 'Insert Inline Photo',
+              onPressed: _sending ? null : () => _pickAttachments('inline_image'),
+            ),
+            _toolBtn(
+              icon: Icons.attach_file_rounded,
+              tooltip: 'Attach Files',
+              onPressed: _sending ? null : () => _pickAttachments('files'),
             ),
             _toolBtn(
               icon: Icons.table_chart_outlined,
@@ -1227,6 +2005,235 @@ class _ComposeDialogState extends State<ComposeDialog> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildAttachmentThumb(_PendingAttachment att, {double size = 28}) {
+    if (att.isInlineImageCandidate) {
+      if (att.previewBytes != null) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: Image.memory(
+            att.previewBytes!,
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => Icon(Icons.image_outlined, size: size * 0.72, color: MailMasterTheme.accentCyan),
+          ),
+        );
+      }
+      if (att.filePath != null && att.filePath!.isNotEmpty && File(att.filePath!).existsSync()) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: Image.file(
+            File(att.filePath!),
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => Icon(Icons.image_outlined, size: size * 0.72, color: MailMasterTheme.accentCyan),
+          ),
+        );
+      }
+    }
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: MailMasterTheme.accentCyan.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Icon(_iconForAttachment(att), size: size * 0.62, color: MailMasterTheme.accentCyan),
+    );
+  }
+
+  Widget _buildAttachmentsBar() {
+    final totalBytes = _totalAttachmentBytes;
+    return Container(
+      key: const Key('compose_attachments_bar'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+      decoration: const BoxDecoration(
+        color: MailMasterTheme.surfaceDark,
+        border: Border(bottom: BorderSide(color: MailMasterTheme.borderDark)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.attach_file_rounded, size: 14, color: MailMasterTheme.accentCyan),
+              const SizedBox(width: 5),
+              Text(
+                '${_attachments.length} ${_attachments.length == 1 ? 'attachment' : 'attachments'} · ${_formatAttachmentBytes(totalBytes)} / 25 MB',
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white70),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _sending ? null : () => _pickAttachments('files'),
+                icon: const Icon(Icons.add_rounded, size: 15),
+                label: const Text('Add', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: _attachments.map((att) {
+                return Container(
+                  key: Key('compose_attachment_${att.filename}'),
+                  margin: const EdgeInsets.only(right: 8),
+                  padding: const EdgeInsets.fromLTRB(6, 5, 4, 5),
+                  decoration: BoxDecoration(
+                    color: MailMasterTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: att.inline
+                          ? MailMasterTheme.accentCyan.withValues(alpha: 0.6)
+                          : MailMasterTheme.borderDark,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildAttachmentThumb(att, size: 28),
+                      const SizedBox(width: 7),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 165),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              att.filename,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                            ),
+                            Text(
+                              _formatAttachmentBytes(att.sizeBytes),
+                              style: const TextStyle(fontSize: 10.5, color: Colors.white54),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (att.isInlineImageCandidate) ...[
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: att.inline
+                              ? 'Embedded inline in email body (tap to switch to File attachment)'
+                              : 'Sent as file attachment (tap to embed Inline in body)',
+                          child: InkWell(
+                            key: Key('compose_attachment_inline_toggle_${att.filename}'),
+                            borderRadius: BorderRadius.circular(4),
+                            onTap: _sending ? null : () => _toggleAttachmentInline(att.localId),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: (att.inline ? MailMasterTheme.accentCyan : Colors.white24)
+                                    .withValues(alpha: att.inline ? 0.2 : 0.14),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                att.inline ? 'Inline' : 'File',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: att.inline ? MailMasterTheme.accentCyan : Colors.white70,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 2),
+                      IconButton(
+                        key: Key('compose_attachment_remove_${att.filename}'),
+                        tooltip: 'Remove ${att.filename}',
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.all(2),
+                        constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                        onPressed: _sending ? null : () => _removeAttachment(att.localId),
+                        icon: const Icon(Icons.close_rounded, size: 15, color: Colors.white60),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _mimeStructureSummary() {
+    final hasRegularFiles = _attachments.any((a) => !a.inline || !a.isInlineImageCandidate);
+    final hasInline = _hasInlineAttachments;
+    final hasHtml = _outgoingHtmlPayload() != null || hasInline;
+    if (hasRegularFiles && hasInline) {
+      return 'RFC 2046 multipart/mixed + inline CID photos + plain text';
+    }
+    if (hasRegularFiles) {
+      return hasHtml
+          ? 'RFC 2046 multipart/mixed (HTML + Plain Text + ${_attachments.length} file${_attachments.length == 1 ? '' : 's'})'
+          : 'RFC 2046 multipart/mixed (Plain Text + ${_attachments.length} file${_attachments.length == 1 ? '' : 's'})';
+    }
+    if (hasInline) {
+      return 'RFC 2387 multipart/related (Inline CID photo + Plain Text)';
+    }
+    return hasHtml
+        ? 'RFC 2046 multipart/alternative (Sanitized Rich HTML + Plain Text)'
+        : 'Clean RFC 5322 text/plain (Rich formatting ready)';
+  }
+
+  Widget _buildDraftStatusBadge() {
+    String? text;
+    Color color = Colors.white54;
+    IconData icon = Icons.cloud_done_outlined;
+
+    if (_savingDraft) {
+      text = 'Saving draft…';
+      color = MailMasterTheme.accentCyan;
+      icon = Icons.sync_rounded;
+    } else if (_lastSavedAt != null) {
+      final hhmm = DateFormat('HH:mm').format(_lastSavedAt!.toLocal());
+      text = _lastSaveSyncedImap ? 'Draft synced · $hhmm' : 'Draft saved · $hhmm';
+      color = _draftDirty ? MailMasterTheme.warnAmber : MailMasterTheme.safeGreen;
+      icon = _lastSaveSyncedImap ? Icons.cloud_done_outlined : Icons.lock_outline_rounded;
+    } else if (_draftDirty && _hasDraftContent) {
+      text = 'Unsaved changes';
+      color = MailMasterTheme.warnAmber;
+      icon = Icons.edit_note_rounded;
+    }
+
+    if (text == null) return const SizedBox.shrink();
+    return Container(
+      key: const Key('compose_draft_status'),
+      margin: const EdgeInsets.only(right: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 12, color: color),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
+          ),
+        ],
       ),
     );
   }
@@ -1274,13 +2281,14 @@ class _ComposeDialogState extends State<ComposeDialog> {
             children: [
               const Icon(Icons.verified_user_outlined, size: 14, color: MailMasterTheme.safeGreen),
               const SizedBox(width: 6),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'Sends RFC 2046 multipart/alternative (Sanitized Rich HTML + Plain Text)',
-                  style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                  _mimeStructureSummary(),
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white60),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              _buildDraftStatusBadge(),
               Text(
                 '${_richCtrl.text.length} chars',
                 style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: Colors.white54),
@@ -1313,7 +2321,10 @@ class _ComposeDialogState extends State<ComposeDialog> {
               maxLines: null,
               minLines: null,
               textAlignVertical: TextAlignVertical.top,
-              onChanged: (_) => _htmlSourceModified = true,
+              onChanged: (_) {
+                _htmlSourceModified = true;
+                _markDraftDirty();
+              },
               style: const TextStyle(
                 fontFamily: 'monospace',
                 fontSize: 13.5,
@@ -1363,14 +2374,62 @@ class _ComposeDialogState extends State<ComposeDialog> {
             color: MailMasterTheme.surfaceElevated,
             child: Padding(
               padding: const EdgeInsets.all(16),
-              child: blocks.isEmpty
+              child: (blocks.isEmpty && !_hasInlineAttachments)
                   ? const Text('(Empty email body)', style: TextStyle(color: Colors.white54))
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: blocks.map(_renderPreviewBlock).toList(),
+                      children: [
+                        ...blocks.map(_renderPreviewBlock),
+                        for (final img in _attachments.where((a) => a.inline && a.isInlineImageCandidate)) ...[
+                          const SizedBox(height: 10),
+                          if (img.previewBytes != null)
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 280),
+                                child: Image.memory(img.previewBytes!, fit: BoxFit.contain),
+                              ),
+                            )
+                          else if (img.filePath != null && File(img.filePath!).existsSync())
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 280),
+                                child: Image.file(File(img.filePath!), fit: BoxFit.contain),
+                              ),
+                            )
+                          else
+                            Text(
+                              '[Inline Image: ${img.filename}]',
+                              style: const TextStyle(color: MailMasterTheme.accentCyan, fontSize: 12.5),
+                            ),
+                        ],
+                      ],
                     ),
             ),
           ),
+          if (_attachments.any((a) => !a.inline || !a.isInlineImageCandidate)) ...[
+            const SizedBox(height: 12),
+            const Text(
+              'Attached Files',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.white70),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: _attachments
+                  .where((a) => !a.inline || !a.isInlineImageCandidate)
+                  .map(
+                    (a) => Chip(
+                      avatar: Icon(_iconForAttachment(a), size: 16, color: MailMasterTheme.accentCyan),
+                      label: Text('${a.filename} (${_formatAttachmentBytes(a.sizeBytes)})'),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
           const SizedBox(height: 16),
           const Text(
             'Plain-Text Fallback (RFC 2046 multipart/alternative)',

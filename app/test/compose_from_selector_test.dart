@@ -214,6 +214,8 @@ void main() {
             replyToMessageId,
             fromAddressOverride,
             fromNameOverride,
+            attachments,
+            draftId,
           }) async {
             sentCalled = true;
             sentFromAddr = fromAddressOverride;

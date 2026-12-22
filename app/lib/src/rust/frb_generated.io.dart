@@ -70,6 +70,9 @@ abstract class MailMasterBridgeApiImplPlatform
   CalendarEventDto dco_decode_box_autoadd_calendar_event_dto(dynamic raw);
 
   @protected
+  ComposeDraftDto dco_decode_box_autoadd_compose_draft_dto(dynamic raw);
+
+  @protected
   ContactDto dco_decode_box_autoadd_contact_dto(dynamic raw);
 
   @protected
@@ -95,6 +98,9 @@ abstract class MailMasterBridgeApiImplPlatform
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
   CalendarDto dco_decode_calendar_dto(dynamic raw);
 
   @protected
@@ -102,6 +108,14 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   CalendarSyncOutcomeDto dco_decode_calendar_sync_outcome_dto(dynamic raw);
+
+  @protected
+  ComposeDraftAttachmentDto dco_decode_compose_draft_attachment_dto(
+    dynamic raw,
+  );
+
+  @protected
+  ComposeDraftDto dco_decode_compose_draft_dto(dynamic raw);
 
   @protected
   ContactDto dco_decode_contact_dto(dynamic raw);
@@ -149,6 +163,14 @@ abstract class MailMasterBridgeApiImplPlatform
   List<CalendarEventDto> dco_decode_list_calendar_event_dto(dynamic raw);
 
   @protected
+  List<ComposeDraftAttachmentDto> dco_decode_list_compose_draft_attachment_dto(
+    dynamic raw,
+  );
+
+  @protected
+  List<ComposeDraftDto> dco_decode_list_compose_draft_dto(dynamic raw);
+
+  @protected
   List<ContactDto> dco_decode_list_contact_dto(dynamic raw);
 
   @protected
@@ -164,6 +186,10 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   List<MessageSummaryDto> dco_decode_list_message_summary_dto(dynamic raw);
+
+  @protected
+  List<OutgoingAttachmentInputDto>
+  dco_decode_list_outgoing_attachment_input_dto(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
@@ -198,6 +224,9 @@ abstract class MailMasterBridgeApiImplPlatform
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
+  ComposeDraftDto? dco_decode_opt_box_autoadd_compose_draft_dto(dynamic raw);
+
+  @protected
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
 
   @protected
@@ -213,7 +242,19 @@ abstract class MailMasterBridgeApiImplPlatform
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  List<OutgoingAttachmentInputDto>?
+  dco_decode_opt_list_outgoing_attachment_input_dto(dynamic raw);
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  OutgoingAttachmentInputDto dco_decode_outgoing_attachment_input_dto(
+    dynamic raw,
+  );
 
   @protected
   RuleExecutionDto dco_decode_rule_execution_dto(dynamic raw);
@@ -299,6 +340,11 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  ComposeDraftDto sse_decode_box_autoadd_compose_draft_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ContactDto sse_decode_box_autoadd_contact_dto(SseDeserializer deserializer);
 
   @protected
@@ -328,6 +374,9 @@ abstract class MailMasterBridgeApiImplPlatform
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   CalendarDto sse_decode_calendar_dto(SseDeserializer deserializer);
 
   @protected
@@ -337,6 +386,14 @@ abstract class MailMasterBridgeApiImplPlatform
   CalendarSyncOutcomeDto sse_decode_calendar_sync_outcome_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  ComposeDraftAttachmentDto sse_decode_compose_draft_attachment_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComposeDraftDto sse_decode_compose_draft_dto(SseDeserializer deserializer);
 
   @protected
   ContactDto sse_decode_contact_dto(SseDeserializer deserializer);
@@ -396,6 +453,16 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  List<ComposeDraftAttachmentDto> sse_decode_list_compose_draft_attachment_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ComposeDraftDto> sse_decode_list_compose_draft_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<ContactDto> sse_decode_list_contact_dto(SseDeserializer deserializer);
 
   @protected
@@ -413,6 +480,10 @@ abstract class MailMasterBridgeApiImplPlatform
   List<MessageSummaryDto> sse_decode_list_message_summary_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<OutgoingAttachmentInputDto>
+  sse_decode_list_outgoing_attachment_input_dto(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -455,6 +526,11 @@ abstract class MailMasterBridgeApiImplPlatform
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
+  ComposeDraftDto? sse_decode_opt_box_autoadd_compose_draft_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
 
   @protected
@@ -472,7 +548,21 @@ abstract class MailMasterBridgeApiImplPlatform
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  List<OutgoingAttachmentInputDto>?
+  sse_decode_opt_list_outgoing_attachment_input_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  OutgoingAttachmentInputDto sse_decode_outgoing_attachment_input_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   RuleExecutionDto sse_decode_rule_execution_dto(SseDeserializer deserializer);
@@ -586,6 +676,12 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_compose_draft_dto(
+    ComposeDraftDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_contact_dto(
     ContactDto self,
     SseSerializer serializer,
@@ -622,6 +718,9 @@ abstract class MailMasterBridgeApiImplPlatform
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_calendar_dto(CalendarDto self, SseSerializer serializer);
 
   @protected
@@ -633,6 +732,18 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_calendar_sync_outcome_dto(
     CalendarSyncOutcomeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_compose_draft_attachment_dto(
+    ComposeDraftAttachmentDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_compose_draft_dto(
+    ComposeDraftDto self,
     SseSerializer serializer,
   );
 
@@ -712,6 +823,18 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_compose_draft_attachment_dto(
+    List<ComposeDraftAttachmentDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_compose_draft_dto(
+    List<ComposeDraftDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_contact_dto(
     List<ContactDto> self,
     SseSerializer serializer,
@@ -738,6 +861,12 @@ abstract class MailMasterBridgeApiImplPlatform
   @protected
   void sse_encode_list_message_summary_dto(
     List<MessageSummaryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_outgoing_attachment_input_dto(
+    List<OutgoingAttachmentInputDto> self,
     SseSerializer serializer,
   );
 
@@ -793,6 +922,12 @@ abstract class MailMasterBridgeApiImplPlatform
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_compose_draft_dto(
+    ComposeDraftDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);
 
   @protected
@@ -811,8 +946,23 @@ abstract class MailMasterBridgeApiImplPlatform
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_list_outgoing_attachment_input_dto(
+    List<OutgoingAttachmentInputDto>? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_list_prim_u_8_strict(
     Uint8List? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_outgoing_attachment_input_dto(
+    OutgoingAttachmentInputDto self,
     SseSerializer serializer,
   );
 

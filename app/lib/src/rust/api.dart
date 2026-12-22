@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `compute_spam_burst_pacing`, `contact_row_to_vcard`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_spam_report_config_internal`, `move_messages_to_folder_internal`, `parse_email_addresses_json`, `push_remembered_contacts_best_effort`, `reserve_spam_burst_pacing`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `resolve_outgoing_sender`, `sanitize_export_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `compute_spam_burst_pacing`, `contact_row_to_vcard`, `detect_outgoing_mime_type`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `is_inline_embeddable_image_mime`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_single_attachment_bytes`, `load_spam_report_config_internal`, `move_messages_to_folder_internal`, `parse_email_addresses_json`, `prepare_outgoing_attachments`, `push_remembered_contacts_best_effort`, `reserve_spam_burst_pacing`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `resolve_outgoing_sender`, `sanitize_export_filename`, `sanitize_outgoing_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`, `SpamBurstTracker`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -576,7 +576,8 @@ Future<String> previewOutgoingHtmlJson({required String rawHtml}) =>
 
 /// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO [127.0.0.1]`),
 /// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc,
-/// burner/alias `From` identities, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
+/// burner/alias `From` identities, file/media attachments, inline CID images,
+/// draft cleanup, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
 Future<String> sendEmailMessage({
   required String accountId,
   required List<String> toAddresses,
@@ -588,6 +589,8 @@ Future<String> sendEmailMessage({
   String? replyToMessageId,
   String? fromAddressOverride,
   String? fromNameOverride,
+  List<OutgoingAttachmentInputDto>? attachments,
+  String? draftId,
 }) => MailMasterBridge.instance.api.crateApiSendEmailMessage(
   accountId: accountId,
   toAddresses: toAddresses,
@@ -599,7 +602,76 @@ Future<String> sendEmailMessage({
   replyToMessageId: replyToMessageId,
   fromAddressOverride: fromAddressOverride,
   fromNameOverride: fromNameOverride,
+  attachments: attachments,
+  draftId: draftId,
 );
+
+/// Auto-save or manually save a compose draft into encrypted SQLCipher (storing any new
+/// attachments securely in `EncryptedBlobVault` so drafts survive app restarts and Android
+/// cache eviction), with optional best-effort sync to the account's IMAP `\Drafts` folder.
+Future<ComposeDraftDto> saveComposeDraft({
+  String? draftId,
+  required String accountId,
+  String? fromAddress,
+  String? fromName,
+  required List<String> toAddresses,
+  required List<String> ccAddresses,
+  required List<String> bccAddresses,
+  required String subject,
+  required String bodyPlain,
+  String? bodyHtml,
+  String? replyToMessageId,
+  List<OutgoingAttachmentInputDto>? attachments,
+  required bool syncToImap,
+}) => MailMasterBridge.instance.api.crateApiSaveComposeDraft(
+  draftId: draftId,
+  accountId: accountId,
+  fromAddress: fromAddress,
+  fromName: fromName,
+  toAddresses: toAddresses,
+  ccAddresses: ccAddresses,
+  bccAddresses: bccAddresses,
+  subject: subject,
+  bodyPlain: bodyPlain,
+  bodyHtml: bodyHtml,
+  replyToMessageId: replyToMessageId,
+  attachments: attachments,
+  syncToImap: syncToImap,
+);
+
+/// List all locally saved encrypted compose drafts for an account (newest first).
+Future<List<ComposeDraftDto>> listAccountDrafts({required String accountId}) =>
+    MailMasterBridge.instance.api.crateApiListAccountDrafts(
+      accountId: accountId,
+    );
+
+/// Fetch a single saved compose draft by ID.
+Future<ComposeDraftDto?> getComposeDraft({required String draftId}) =>
+    MailMasterBridge.instance.api.crateApiGetComposeDraft(draftId: draftId);
+
+/// Read decrypted bytes of a saved draft attachment (used for inline image thumbnails in Compose).
+Future<Uint8List> readDraftAttachmentBytes({required String blobId}) =>
+    MailMasterBridge.instance.api.crateApiReadDraftAttachmentBytes(
+      blobId: blobId,
+    );
+
+/// Permanently discard a saved compose draft (shreds encrypted blobs and optionally removes its
+/// synced copy from the server's IMAP `\Drafts` folder).
+Future<bool> deleteComposeDraft({
+  required String draftId,
+  required bool deleteFromImap,
+}) => MailMasterBridge.instance.api.crateApiDeleteComposeDraft(
+  draftId: draftId,
+  deleteFromImap: deleteFromImap,
+);
+
+/// Open a server-synced IMAP message from the `Drafts` folder as an editable `ComposeDraftDto`
+/// (reusing an existing linked local draft if one matches by `Message-ID`, or importing its
+/// recipients, body, and attachments into a new editable draft).
+Future<ComposeDraftDto> loadImapMessageAsDraft({required String messageId}) =>
+    MailMasterBridge.instance.api.crateApiLoadImapMessageAsDraft(
+      messageId: messageId,
+    );
 
 /// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)
 /// or an optional sealed Mailcow admin API key.
@@ -1351,6 +1423,120 @@ class CalendarSyncOutcomeDto {
           note == other.note;
 }
 
+class ComposeDraftAttachmentDto {
+  final String filename;
+  final String contentType;
+  final BigInt sizeBytes;
+  final String blobId;
+  final bool inline;
+
+  const ComposeDraftAttachmentDto({
+    required this.filename,
+    required this.contentType,
+    required this.sizeBytes,
+    required this.blobId,
+    required this.inline,
+  });
+
+  @override
+  int get hashCode =>
+      filename.hashCode ^
+      contentType.hashCode ^
+      sizeBytes.hashCode ^
+      blobId.hashCode ^
+      inline.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComposeDraftAttachmentDto &&
+          runtimeType == other.runtimeType &&
+          filename == other.filename &&
+          contentType == other.contentType &&
+          sizeBytes == other.sizeBytes &&
+          blobId == other.blobId &&
+          inline == other.inline;
+}
+
+class ComposeDraftDto {
+  final String id;
+  final String accountId;
+  final String? fromAddress;
+  final String? fromName;
+  final List<String> toAddresses;
+  final List<String> ccAddresses;
+  final List<String> bccAddresses;
+  final String subject;
+  final String bodyPlain;
+  final String? bodyHtml;
+  final String? replyToMessageId;
+  final List<ComposeDraftAttachmentDto> attachments;
+  final String? imapFolder;
+  final int? imapUid;
+  final String? imapMessageId;
+  final PlatformInt64 updatedAt;
+
+  const ComposeDraftDto({
+    required this.id,
+    required this.accountId,
+    this.fromAddress,
+    this.fromName,
+    required this.toAddresses,
+    required this.ccAddresses,
+    required this.bccAddresses,
+    required this.subject,
+    required this.bodyPlain,
+    this.bodyHtml,
+    this.replyToMessageId,
+    required this.attachments,
+    this.imapFolder,
+    this.imapUid,
+    this.imapMessageId,
+    required this.updatedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      accountId.hashCode ^
+      fromAddress.hashCode ^
+      fromName.hashCode ^
+      toAddresses.hashCode ^
+      ccAddresses.hashCode ^
+      bccAddresses.hashCode ^
+      subject.hashCode ^
+      bodyPlain.hashCode ^
+      bodyHtml.hashCode ^
+      replyToMessageId.hashCode ^
+      attachments.hashCode ^
+      imapFolder.hashCode ^
+      imapUid.hashCode ^
+      imapMessageId.hashCode ^
+      updatedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComposeDraftDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          accountId == other.accountId &&
+          fromAddress == other.fromAddress &&
+          fromName == other.fromName &&
+          toAddresses == other.toAddresses &&
+          ccAddresses == other.ccAddresses &&
+          bccAddresses == other.bccAddresses &&
+          subject == other.subject &&
+          bodyPlain == other.bodyPlain &&
+          bodyHtml == other.bodyHtml &&
+          replyToMessageId == other.replyToMessageId &&
+          attachments == other.attachments &&
+          imapFolder == other.imapFolder &&
+          imapUid == other.imapUid &&
+          imapMessageId == other.imapMessageId &&
+          updatedAt == other.updatedAt;
+}
+
 class ContactDto {
   final String id;
   final String accountId;
@@ -2018,6 +2204,55 @@ class OAuthStartResultDto {
           authorizeUrl == other.authorizeUrl &&
           redirectUri == other.redirectUri &&
           state == other.state;
+}
+
+class OutgoingAttachmentInputDto {
+  final String filename;
+
+  /// Local filesystem path (preferred on desktop & Android cached paths to avoid copying large buffers over FFI).
+  final String? filePath;
+
+  /// Optional raw bytes (used when platform pickers return in-memory buffers without a readable disk path).
+  final Uint8List? bytes;
+
+  /// Optional encrypted `EncryptedBlobVault` blob ID from a previously auto-saved draft.
+  final String? blobId;
+
+  /// Optional MIME hint; Rust detects the authoritative MIME type from magic bytes + filename extension.
+  final String? contentType;
+
+  /// When `true` and the file is a raster image, embeds inline via RFC 2387 `multipart/related` `cid:`.
+  final bool inline;
+
+  const OutgoingAttachmentInputDto({
+    required this.filename,
+    this.filePath,
+    this.bytes,
+    this.blobId,
+    this.contentType,
+    required this.inline,
+  });
+
+  @override
+  int get hashCode =>
+      filename.hashCode ^
+      filePath.hashCode ^
+      bytes.hashCode ^
+      blobId.hashCode ^
+      contentType.hashCode ^
+      inline.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OutgoingAttachmentInputDto &&
+          runtimeType == other.runtimeType &&
+          filename == other.filename &&
+          filePath == other.filePath &&
+          bytes == other.bytes &&
+          blobId == other.blobId &&
+          contentType == other.contentType &&
+          inline == other.inline;
 }
 
 class RuleExecutionDto {

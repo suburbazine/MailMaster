@@ -39,6 +39,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   List<rust_api.FolderDto> _folders = [];
   String _activeFolderImapName = 'INBOX';
   List<rust_api.MessageSummaryDto> _messages = [];
+  List<rust_api.ComposeDraftDto> _accountDrafts = [];
   String? _selectedMessageId;
 
   int _navIndex = 0; // 0 = Mail, 1 = Calendar, 2 = Contacts, 3 = Rules & Organize, 4 = Mailcow Security Center, 5 = Threat Scanner, 6 = Settings
@@ -561,12 +562,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       rust_api.AccountDto? active = accounts.isNotEmpty ? accounts.first : null;
       List<rust_api.FolderDto> folders = [];
       List<rust_api.MessageSummaryDto> msgs = [];
+      List<rust_api.ComposeDraftDto> drafts = [];
       if (active != null) {
         folders = await rust_api.listAccountFolders(accountId: active.id);
         msgs = await rust_api.listFolderMessages(
           folderId: '${active.id}:$_activeFolderImapName',
           limit: 50000,
         );
+        try {
+          drafts = await rust_api.listAccountDrafts(accountId: active.id);
+        } catch (_) {}
       }
       if (!mounted) return;
       setState(() {
@@ -575,6 +580,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _accounts = accounts;
         _activeAccount = active;
         _folders = folders;
+        _accountDrafts = drafts;
         _resetMessageBuffer(msgs);
         _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
         _booting = false;
@@ -684,12 +690,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       folderId: '${acc.id}:$folder',
       limit: 50000,
     );
+    List<rust_api.ComposeDraftDto> drafts = [];
+    try {
+      drafts = await rust_api.listAccountDrafts(accountId: acc.id);
+    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _activeAccount = acc;
       _activeFolderImapName = folder;
       _accountsWithNewMail.remove(acc.id);
       _folders = folders;
+      _accountDrafts = drafts;
       _resetMessageBuffer(msgs);
       _selectedMessageId = msgs.isNotEmpty ? msgs.first.id : null;
       _searchingServer = false;
@@ -839,6 +850,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         setState(() {
           _activeAccount = null;
           _folders = [];
+          _accountDrafts = [];
           _activeFolderImapName = 'INBOX';
           _resetMessageBuffer(const []);
           _selectedMessageId = null;
@@ -1166,9 +1178,62 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _loadAccountDrafts(rust_api.AccountDto? acc) async {
+    if (acc == null) {
+      if (mounted && _accountDrafts.isNotEmpty) {
+        setState(() => _accountDrafts = []);
+      }
+      return;
+    }
+    try {
+      final drafts = await rust_api.listAccountDrafts(accountId: acc.id);
+      if (!mounted || _activeAccount?.id != acc.id) return;
+      setState(() => _accountDrafts = drafts);
+    } catch (_) {}
+  }
+
+  Future<void> _editImapDraftDetail(rust_api.MessageDetailDto detail) async {
+    try {
+      final draft = await rust_api.loadImapMessageAsDraft(messageId: detail.id);
+      if (!mounted) return;
+      await _openCompose(initialDraft: draft);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Could not open draft for editing: $e'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _discardSavedDraft(rust_api.ComposeDraftDto draft) async {
+    try {
+      await rust_api.deleteComposeDraft(draftId: draft.id, deleteFromImap: true);
+      await _loadAccountDrafts(_activeAccount);
+      if (_isInDraftsFolder && _activeAccount != null && _isRealAccount(_activeAccount!)) {
+        unawaited(_streamSyncActiveFolder(silent: true));
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Draft discarded.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Could not discard draft: $e'),
+        ),
+      );
+    }
+  }
+
   Future<void> _openCompose({
     String? initialFromAddress,
     List<Map<String, dynamic>>? initialAliases,
+    rust_api.ComposeDraftDto? initialDraft,
     String? initialTo,
     String? initialCc,
     String? initialSubject,
@@ -1201,6 +1266,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               accounts: _accounts,
               initialFromAddress: initialFromAddress,
               initialAliases: cachedAliases,
+              initialDraft: initialDraft,
               initialTo: initialTo,
               initialCc: initialCc,
               initialSubject: initialSubject,
@@ -1219,6 +1285,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             accounts: _accounts,
             initialFromAddress: initialFromAddress,
             initialAliases: cachedAliases,
+            initialDraft: initialDraft,
             initialTo: initialTo,
             initialCc: initialCc,
             initialSubject: initialSubject,
@@ -1227,6 +1294,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
         ),
       );
+    }
+    await _loadAccountDrafts(_activeAccount);
+    if (_isInDraftsFolder && _activeAccount != null && _isRealAccount(_activeAccount!)) {
+      unawaited(_streamSyncActiveFolder(silent: true));
     }
     if (res != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1324,9 +1395,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       folderId: '${acc.id}:$_activeFolderImapName',
       limit: 50000,
     );
+    List<rust_api.ComposeDraftDto> drafts = _accountDrafts;
+    try {
+      drafts = await rust_api.listAccountDrafts(accountId: acc.id);
+    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _folders = folders;
+      _accountDrafts = drafts;
       _resetMessageBuffer(msgs);
       _selectedIds.removeWhere((id) => !_messageMap.containsKey(id));
       if (_selectedIds.isEmpty) _selectionMode = false;
@@ -1340,6 +1416,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final lower = _activeFolderImapName.toLowerCase();
     if (lower.contains('junk') || lower.contains('spam')) return true;
     return _folders.any((f) => f.imapName == _activeFolderImapName && f.role == 'junk');
+  }
+
+  bool get _isInDraftsFolder {
+    final lower = _activeFolderImapName.toLowerCase();
+    if (lower == 'drafts' ||
+        lower.endsWith('/drafts') ||
+        lower.endsWith('.drafts') ||
+        lower.contains('draft')) {
+      return true;
+    }
+    return _folders.any((f) => f.imapName == _activeFolderImapName && f.role == 'drafts');
   }
 
   Future<T?> _runBulkAction<T>(
@@ -2157,6 +2244,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       selected: selected,
                       leading: Icon(_folderIcon(f.role), size: 18),
                       title: Text(f.displayName, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                      trailing: (f.role == 'drafts' && _accountDrafts.isNotEmpty)
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: palette.accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '${_accountDrafts.length}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: palette.accent,
+                                ),
+                              ),
+                            )
+                          : null,
                       onTap: () async {
                         if (closeDrawer) Navigator.of(context).pop();
                         if (_activeAccount != null) {
@@ -2217,11 +2321,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ? MessageViewer(
             messageId: _selectedMessageId!,
             isInSpamFolder: _isInSpamFolder,
+            isInDraftsFolder: _isInDraftsFolder,
             activeAccountEmail: _activeAccount?.email,
             folders: _folders,
             onReply: _replyToDetail,
             onReplyAll: _replyAllToDetail,
             onForward: _forwardDetail,
+            onEditDraft: _editImapDraftDetail,
             onReportSpam: (d) => _reportSpamIds([d.id]),
             onNotSpam: (d, wl) => _markNotSpamIds([d.id], whitelistSender: wl),
             onMoveToFolder: (d, folder) => _moveIdsToFolder([d.id], folder),
@@ -3053,8 +3159,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             );
           },
         ),
+        if (_isInDraftsFolder &&
+            _accountDrafts.isNotEmpty &&
+            _activeSearchQuery.isEmpty &&
+            visible.isNotEmpty)
+          _buildSavedDraftsSection(palette: palette, maxHeight: 220),
         Expanded(
-          child: visible.isEmpty
+          child: (visible.isEmpty && !(_isInDraftsFolder && _accountDrafts.isNotEmpty && _activeSearchQuery.isEmpty))
               ? ListenableBuilder(
                   listenable: Listenable.merge([_syncingNotifier, _syncStatusNotifier]),
                   builder: (_, _) {
@@ -3135,7 +3246,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     );
                   },
                 )
-              : RefreshIndicator(
+              : (visible.isEmpty && _isInDraftsFolder && _accountDrafts.isNotEmpty)
+                  ? _buildSavedDraftsSection(palette: palette, maxHeight: null)
+                  : RefreshIndicator(
                   onRefresh: _streamSyncActiveFolder,
                   child: switch (prefs.viewMode) {
                     MessageListViewMode.flat => _buildFlatMessageListView(
@@ -3165,6 +3278,162 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildSavedDraftsSection({
+    required MailMasterPalette palette,
+    double? maxHeight,
+  }) {
+    final list = ListView.separated(
+      shrinkWrap: maxHeight != null,
+      itemCount: _accountDrafts.length,
+      separatorBuilder: (_, _) => Divider(height: 1, color: palette.border),
+      itemBuilder: (ctx, idx) {
+        final d = _accountDrafts[idx];
+        final dt = DateTime.fromMillisecondsSinceEpoch(d.updatedAt.toInt() * 1000).toLocal();
+        final timeStr = DateFormat('MMM d · HH:mm').format(dt);
+        final recipientLine = d.toAddresses.isNotEmpty
+            ? 'To: ${d.toAddresses.join(', ')}'
+            : '(No recipients yet)';
+        final snippet = d.bodyPlain.trim().replaceAll(RegExp(r'\s+'), ' ');
+        final syncedImap = d.imapUid != null || (d.imapMessageId ?? '').isNotEmpty;
+
+        return InkWell(
+          key: Key('saved_draft_row_${d.id}'),
+          onTap: () => _openCompose(initialDraft: d),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(Icons.edit_note_rounded, size: 19, color: palette.accent),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              d.subject.trim().isEmpty ? '(No Subject)' : d.subject.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            timeStr,
+                            style: TextStyle(fontSize: 11, color: palette.textMuted),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        recipientLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontFamily: 'monospace',
+                          color: palette.accent,
+                        ),
+                      ),
+                      if (snippet.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          snippet,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: palette.textSecondary),
+                        ),
+                      ],
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          _miniTag(
+                            syncedImap ? 'SYNCED DRAFT' : 'LOCAL DRAFT',
+                            syncedImap ? MailMasterTheme.safeGreen : palette.accent,
+                          ),
+                          if (d.attachments.isNotEmpty)
+                            _miniTag(
+                              '${d.attachments.length} ${d.attachments.length == 1 ? 'ATTACHMENT' : 'ATTACHMENTS'}',
+                              MailMasterTheme.warnAmber,
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Discard Draft',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 18, color: MailMasterTheme.criticalRed),
+                  onPressed: () => _discardSavedDraft(d),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    final content = Column(
+      mainAxisSize: maxHeight != null ? MainAxisSize.min : MainAxisSize.max,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: palette.surfaceElevated,
+            border: Border(bottom: BorderSide(color: palette.border)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.lock_outline_rounded, size: 14, color: palette.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Saved Drafts (${_accountDrafts.length}) · Tap to resume editing',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: palette.accent,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (maxHeight != null)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: list,
+          )
+        else
+          Expanded(child: list),
+      ],
+    );
+
+    return Container(
+      key: const Key('saved_drafts_section'),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(bottom: BorderSide(color: palette.border)),
+      ),
+      child: content,
+    );
+  }
+
   void _openMessage(rust_api.MessageSummaryDto m, {required bool openDetailPage}) {
     if (_selectionMode) {
       setState(() {
@@ -3186,6 +3455,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 messageId: m.id,
                 showBackButton: true,
                 isInSpamFolder: _isInSpamFolder,
+                isInDraftsFolder: _isInDraftsFolder,
                 activeAccountEmail: _activeAccount?.email,
                 folders: _folders,
                 onReply: (detail) {
@@ -3199,6 +3469,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 onForward: (detail) {
                   Navigator.of(detailCtx).pop();
                   _forwardDetail(detail);
+                },
+                onEditDraft: (detail) async {
+                  Navigator.of(detailCtx).pop();
+                  await _editImapDraftDetail(detail);
                 },
                 onReportSpam: (detail) async {
                   await _reportSpamIds([detail.id]);

@@ -20,11 +20,13 @@ class MessageViewer extends StatefulWidget {
   final String messageId;
   final bool showBackButton;
   final bool isInSpamFolder;
+  final bool isInDraftsFolder;
   final String? activeAccountEmail;
   final List<rust_api.FolderDto> folders;
   final void Function(rust_api.MessageDetailDto detail)? onReply;
   final void Function(rust_api.MessageDetailDto detail)? onReplyAll;
   final void Function(rust_api.MessageDetailDto detail)? onForward;
+  final Future<void> Function(rust_api.MessageDetailDto detail)? onEditDraft;
   final Future<void> Function(rust_api.MessageDetailDto detail)? onReportSpam;
   final Future<void> Function(rust_api.MessageDetailDto detail, bool whitelistSender)? onNotSpam;
   final Future<void> Function(rust_api.MessageDetailDto detail, String targetFolderImapName)? onMoveToFolder;
@@ -38,11 +40,13 @@ class MessageViewer extends StatefulWidget {
     required this.messageId,
     this.showBackButton = false,
     this.isInSpamFolder = false,
+    this.isInDraftsFolder = false,
     this.activeAccountEmail,
     this.folders = const [],
     this.onReply,
     this.onReplyAll,
     this.onForward,
+    this.onEditDraft,
     this.onReportSpam,
     this.onNotSpam,
     this.onMoveToFolder,
@@ -727,8 +731,19 @@ class _MessageViewerState extends State<MessageViewer> {
                 ),
               ),
               const SizedBox(width: 8),
-              // Primary Default Reply Action (Reply All when group conversation, else Reply)
-              if (isGroup && widget.onReplyAll != null)
+              // Primary Default Action: Continue Editing when viewing a Draft, else Reply All / Reply
+              if (widget.isInDraftsFolder && widget.onEditDraft != null)
+                FilledButton.icon(
+                  key: const Key('message_viewer_edit_draft_button'),
+                  onPressed: _busyAction ? null : () => _runAsyncAction(() => widget.onEditDraft!(detail)),
+                  icon: const Icon(Icons.edit_note_rounded, size: 16),
+                  label: const Text('Continue Editing', style: TextStyle(fontSize: 12)),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  ),
+                )
+              else if (isGroup && widget.onReplyAll != null)
                 FilledButton.icon(
                   onPressed: () => widget.onReplyAll!(detail),
                   icon: const Icon(Icons.reply_all_rounded, size: 15),

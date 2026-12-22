@@ -176,5 +176,26 @@ CREATE TABLE IF NOT EXISTS caldav_events (
     UNIQUE(account_id, event_uid)
 );
 
+CREATE TABLE IF NOT EXISTS compose_drafts (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    from_address TEXT,
+    from_name TEXT,
+    to_json TEXT NOT NULL,
+    cc_json TEXT NOT NULL,
+    bcc_json TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_plain TEXT NOT NULL,
+    body_html TEXT,
+    reply_to_message_id TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    imap_folder TEXT,
+    imap_uid INTEGER,
+    imap_message_id TEXT,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_compose_drafts_account ON compose_drafts(account_id, updated_at DESC);
+
 INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '1');
 "#;

@@ -25,8 +25,8 @@ use core_security::analyze_message;
 use core_security::attachments::{cdr_transcode_image, export_with_motw, inspect_attachment};
 use core_storage::{
     split_name_and_email, AccountRecord, AccountSecretsInput, AccountThreatRow, AccountUpdateInput,
-    AddressBookRow, CalendarEventRow, CalendarRow, ContactRow, ContactSuggestionRow,
-    EncryptedStore, FolderRow, MailRuleRow, MessageSummaryRow,
+    AddressBookRow, CalendarEventRow, CalendarRow, ComposeDraftAttachmentRecord, ComposeDraftRow,
+    ContactRow, ContactSuggestionRow, EncryptedStore, FolderRow, MailRuleRow, MessageSummaryRow,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -4451,6 +4451,261 @@ async fn send_email_and_archive_sent(
     }
 }
 
+const MAX_OUTGOING_ATTACHMENT_COUNT: usize = 25;
+const MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const MAX_OUTGOING_TOTAL_ATTACHMENTS_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingAttachmentInputDto {
+    pub filename: String,
+    /// Local filesystem path (preferred on desktop & Android cached paths to avoid copying large buffers over FFI).
+    pub file_path: Option<String>,
+    /// Optional raw bytes (used when platform pickers return in-memory buffers without a readable disk path).
+    pub bytes: Option<Vec<u8>>,
+    /// Optional encrypted `EncryptedBlobVault` blob ID from a previously auto-saved draft.
+    pub blob_id: Option<String>,
+    /// Optional MIME hint; Rust detects the authoritative MIME type from magic bytes + filename extension.
+    pub content_type: Option<String>,
+    /// When `true` and the file is a raster image, embeds inline via RFC 2387 `multipart/related` `cid:`.
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeDraftAttachmentDto {
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub blob_id: String,
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeDraftDto {
+    pub id: String,
+    pub account_id: String,
+    pub from_address: Option<String>,
+    pub from_name: Option<String>,
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub bcc_addresses: Vec<String>,
+    pub subject: String,
+    pub body_plain: String,
+    pub body_html: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    pub attachments: Vec<ComposeDraftAttachmentDto>,
+    pub imap_folder: Option<String>,
+    pub imap_uid: Option<u32>,
+    pub imap_message_id: Option<String>,
+    pub updated_at: i64,
+}
+
+impl From<ComposeDraftRow> for ComposeDraftDto {
+    fn from(r: ComposeDraftRow) -> Self {
+        Self {
+            id: r.id,
+            account_id: r.account_id,
+            from_address: r.from_address,
+            from_name: r.from_name,
+            to_addresses: r.to_addresses,
+            cc_addresses: r.cc_addresses,
+            bcc_addresses: r.bcc_addresses,
+            subject: r.subject,
+            body_plain: r.body_plain,
+            body_html: r.body_html,
+            reply_to_message_id: r.reply_to_message_id,
+            attachments: r
+                .attachments
+                .into_iter()
+                .map(|a| ComposeDraftAttachmentDto {
+                    filename: a.filename,
+                    content_type: a.content_type,
+                    size_bytes: a.size_bytes,
+                    blob_id: a.blob_id,
+                    inline: a.inline,
+                })
+                .collect(),
+            imap_folder: r.imap_folder,
+            imap_uid: r.imap_uid,
+            imap_message_id: r.imap_message_id,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+fn sanitize_outgoing_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw.trim());
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && c != '/' && c != '\\' && c != '"' && c != '\r' && c != '\n')
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".to_owned()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn detect_outgoing_mime_type(filename: &str, bytes: &[u8], hint: Option<&str>) -> String {
+    if let Some(kind) = infer::get(bytes) {
+        return kind.mime_type().to_owned();
+    }
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let by_ext = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "heic" | "heif" => Some("image/heic"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "txt" | "log" | "ini" | "cfg" => Some("text/plain"),
+        "md" => Some("text/markdown"),
+        "csv" => Some("text/csv"),
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "html" | "htm" => Some("text/html"),
+        "zip" => Some("application/zip"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "7z" => Some("application/x-7z-compressed"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ics" => Some("text/calendar"),
+        "vcf" => Some("text/vcard"),
+        _ => None,
+    };
+    if let Some(m) = by_ext {
+        return m.to_owned();
+    }
+    if let Some(h) = hint.map(str::trim).filter(|s| s.contains('/') && !s.contains('\r') && !s.contains('\n')) {
+        return h.to_owned();
+    }
+    "application/octet-stream".to_owned()
+}
+
+fn is_inline_embeddable_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+    )
+}
+
+fn load_single_attachment_bytes(
+    store: Option<&EncryptedStore>,
+    item: &OutgoingAttachmentInputDto,
+) -> Result<Vec<u8>, String> {
+    if let Some(ref raw) = item.bytes {
+        if raw.len() > MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Attachment '{}' exceeds the 25 MB per-file limit.",
+                item.filename
+            ));
+        }
+        return Ok(raw.clone());
+    }
+    if let Some(ref bid) = item.blob_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(st) = store {
+            let buf = st
+                .read_quarantine_blob(bid, "draft_att")
+                .or_else(|_| st.read_quarantine_blob(bid, "attachment"))
+                .map_err(|e| format!("Failed reading saved attachment '{}': {e}", item.filename))?;
+            if buf.len() > MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES {
+                return Err(format!(
+                    "Attachment '{}' exceeds the 25 MB per-file limit.",
+                    item.filename
+                ));
+            }
+            return Ok(buf.to_vec());
+        }
+    }
+    if let Some(path) = item.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Cannot read attachment '{}': {e}", item.filename))?;
+        if !meta.is_file() {
+            return Err(format!("Attachment '{}' is not a readable file.", item.filename));
+        }
+        if meta.len() as usize > MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Attachment '{}' ({:.1} MB) exceeds the 25 MB per-file limit.",
+                item.filename,
+                meta.len() as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        return std::fs::read(path)
+            .map_err(|e| format!("Failed reading attachment '{}': {e}", item.filename));
+    }
+    Err(format!(
+        "Attachment '{}' has no file path, inline bytes, or saved draft blob.",
+        item.filename
+    ))
+}
+
+fn prepare_outgoing_attachments(
+    store: Option<&EncryptedStore>,
+    inputs: &[OutgoingAttachmentInputDto],
+    sender_domain: &str,
+) -> Result<Vec<smtp::OutgoingAttachment>, String> {
+    if inputs.len() > MAX_OUTGOING_ATTACHMENT_COUNT {
+        return Err(format!(
+            "Too many attachments ({}; maximum is {MAX_OUTGOING_ATTACHMENT_COUNT}).",
+            inputs.len()
+        ));
+    }
+    let clean_domain = if sender_domain.trim().is_empty() {
+        "mailmaster.local"
+    } else {
+        sender_domain.trim()
+    };
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(inputs.len());
+    for item in inputs {
+        let safe_name = sanitize_outgoing_filename(&item.filename);
+        let data = load_single_attachment_bytes(store, item)?;
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_OUTGOING_TOTAL_ATTACHMENTS_BYTES {
+            return Err(format!(
+                "Total attachments ({:.1} MB) exceed the 25 MB email size limit.",
+                total_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        let mime = detect_outgoing_mime_type(&safe_name, &data, item.content_type.as_deref());
+        let inline_cid = if item.inline && is_inline_embeddable_image_mime(&mime) {
+            Some(format!("mm-{}@{clean_domain}", Uuid::new_v4()))
+        } else {
+            None
+        };
+        out.push(smtp::OutgoingAttachment {
+            filename: safe_name,
+            content_type: mime,
+            data,
+            inline_content_id: inline_cid,
+        });
+    }
+    Ok(out)
+}
+
 /// Resolve and validate the outgoing `From` display name and address for SMTP submission.
 ///
 /// Allows sending as a verified burner `spamalias` or permanent alias owned by the account while
@@ -4501,7 +4756,8 @@ fn resolve_outgoing_sender(
 
 /// Send an email through hardened Rust SMTPS/STARTTLS (`EHLO [127.0.0.1]`),
 /// supporting both Password/App Password and OAuth2 (`XOAUTH2`) accounts, Bcc,
-/// burner/alias `From` identities, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
+/// burner/alias `From` identities, file/media attachments, inline CID images,
+/// draft cleanup, and RFC 2046 `multipart/alternative` rich HTML + plain-text fallback.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_email_message(
     account_id: String,
@@ -4514,6 +4770,8 @@ pub async fn send_email_message(
     reply_to_message_id: Option<String>,
     from_address_override: Option<String>,
     from_name_override: Option<String>,
+    attachments: Option<Vec<OutgoingAttachmentInputDto>>,
+    draft_id: Option<String>,
 ) -> Result<String, String> {
     let store = get_store()?;
     let accounts = store.list_accounts().map_err(|e| e.to_string())?;
@@ -4578,6 +4836,23 @@ pub async fn send_email_message(
         from_name_override.as_deref(),
     )?;
 
+    let sender_domain = effective_from_address
+        .split('@')
+        .nth(1)
+        .unwrap_or("mailmaster.local")
+        .to_owned();
+    let raw_att_inputs = attachments.unwrap_or_default();
+    let prepared_attachments = if raw_att_inputs.is_empty() {
+        Vec::new()
+    } else {
+        let store_bg = store.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_outgoing_attachments(Some(&store_bg), &raw_att_inputs, &sender_domain)
+        })
+        .await
+        .map_err(|e| format!("Attachment worker failed: {e}"))??
+    };
+
     let email = smtp::OutgoingEmail {
         from_name: effective_from_name,
         from_address: effective_from_address.clone(),
@@ -4590,9 +4865,29 @@ pub async fn send_email_message(
         calendar_ics: None,
         in_reply_to,
         references,
+        attachments: prepared_attachments,
     };
     let send_res =
         send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
+
+    // If sent from a saved draft, remove the local encrypted draft & shred its blobs + clean IMAP Drafts.
+    if let Some(did) = draft_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(removed)) = store.delete_compose_draft(did) {
+            if removed.imap_message_id.is_some() || removed.imap_uid.is_some() {
+                let _ = imap::delete_draft_from_imap(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    &acc.username,
+                    &imap_auth,
+                    removed.imap_folder.as_deref(),
+                    removed.imap_message_id.as_deref(),
+                    removed.imap_uid,
+                    acc.pinned_spki_sha256.clone(),
+                )
+                .await;
+            }
+        }
+    }
 
     // Outlook-style memory list: automatically remember every recipient we explicitly sent to
     // and best-effort sync to our CardDAV `mailmaster-collected/` address book across devices.
@@ -4627,6 +4922,397 @@ pub async fn send_email_message(
     }
 
     Ok(send_res)
+}
+
+/// Auto-save or manually save a compose draft into encrypted SQLCipher (storing any new
+/// attachments securely in `EncryptedBlobVault` so drafts survive app restarts and Android
+/// cache eviction), with optional best-effort sync to the account's IMAP `\Drafts` folder.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_compose_draft(
+    draft_id: Option<String>,
+    account_id: String,
+    from_address: Option<String>,
+    from_name: Option<String>,
+    to_addresses: Vec<String>,
+    cc_addresses: Vec<String>,
+    bcc_addresses: Vec<String>,
+    subject: String,
+    body_plain: String,
+    body_html: Option<String>,
+    reply_to_message_id: Option<String>,
+    attachments: Option<Vec<OutgoingAttachmentInputDto>>,
+    sync_to_imap: bool,
+) -> Result<ComposeDraftDto, String> {
+    let store = get_store()?;
+    let acc = store
+        .list_accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found".to_owned())?;
+
+    let effective_id = draft_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let existing = store
+        .get_compose_draft(&effective_id)
+        .map_err(|e| e.to_string())?;
+    let existing_by_blob: HashMap<String, ComposeDraftAttachmentRecord> = existing
+        .as_ref()
+        .map(|d| {
+            d.attachments
+                .iter()
+                .map(|a| (a.blob_id.clone(), a.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let raw_inputs = attachments.unwrap_or_default();
+    let store_bg = store.clone();
+    let stored_attachments = tokio::task::spawn_blocking(move || -> Result<Vec<ComposeDraftAttachmentRecord>, String> {
+        if raw_inputs.len() > MAX_OUTGOING_ATTACHMENT_COUNT {
+            return Err(format!(
+                "Too many attachments ({}; maximum is {MAX_OUTGOING_ATTACHMENT_COUNT}).",
+                raw_inputs.len()
+            ));
+        }
+        let mut total = 0usize;
+        let mut out = Vec::with_capacity(raw_inputs.len());
+        for item in &raw_inputs {
+            let safe_name = sanitize_outgoing_filename(&item.filename);
+            // Reuse existing encrypted blob if already persisted in this draft (zero redundant disk I/O on keystrokes!)
+            if let Some(bid) = item.blob_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(prev) = existing_by_blob.get(bid) {
+                    total = total.saturating_add(prev.size_bytes as usize);
+                    if total > MAX_OUTGOING_TOTAL_ATTACHMENTS_BYTES {
+                        return Err("Total draft attachments exceed the 25 MB limit.".into());
+                    }
+                    out.push(ComposeDraftAttachmentRecord {
+                        filename: safe_name,
+                        content_type: prev.content_type.clone(),
+                        size_bytes: prev.size_bytes,
+                        blob_id: prev.blob_id.clone(),
+                        inline: item.inline && is_inline_embeddable_image_mime(&prev.content_type),
+                    });
+                    continue;
+                }
+            }
+            let data = load_single_attachment_bytes(Some(&store_bg), item)?;
+            total = total.saturating_add(data.len());
+            if total > MAX_OUTGOING_TOTAL_ATTACHMENTS_BYTES {
+                return Err(format!(
+                    "Total attachments ({:.1} MB) exceed the 25 MB limit.",
+                    total as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            let mime = detect_outgoing_mime_type(&safe_name, &data, item.content_type.as_deref());
+            let meta = store_bg
+                .store_quarantine_blob("draft_att", &data)
+                .map_err(|e| format!("Failed encrypting draft attachment '{safe_name}': {e}"))?;
+            out.push(ComposeDraftAttachmentRecord {
+                filename: safe_name,
+                content_type: mime.clone(),
+                size_bytes: meta.plaintext_size as u64,
+                blob_id: meta.blob_id,
+                inline: item.inline && is_inline_embeddable_image_mime(&mime),
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("Draft attachment worker failed: {e}"))??;
+
+    let clean_html = body_html
+        .as_deref()
+        .map(sanitize_outgoing_html)
+        .filter(|h| !h.trim().is_empty());
+    let now = chrono::Utc::now().timestamp();
+
+    let mut row = ComposeDraftRow {
+        id: effective_id.clone(),
+        account_id: acc.id.clone(),
+        from_address: from_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        from_name,
+        to_addresses,
+        cc_addresses,
+        bcc_addresses,
+        subject,
+        body_plain,
+        body_html: clean_html,
+        reply_to_message_id: reply_to_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        attachments: stored_attachments,
+        imap_folder: existing.as_ref().and_then(|e| e.imap_folder.clone()),
+        imap_uid: existing.as_ref().and_then(|e| e.imap_uid),
+        imap_message_id: existing.as_ref().and_then(|e| e.imap_message_id.clone()),
+        updated_at: now,
+    };
+
+    let store_save = store.clone();
+    let row_clone = row.clone();
+    tokio::task::spawn_blocking(move || store_save.upsert_compose_draft(&row_clone))
+        .await
+        .map_err(|e| format!("Draft DB write failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    // Best-effort IMAP `\Drafts` sync when requested on real accounts (replaces prior server copy).
+    if sync_to_imap && acc.imap_host != "mail.example.com" {
+        if let Ok((imap_auth, _)) = resolve_imap_and_smtp_auth(&store, &acc).await {
+            let (eff_name, eff_addr) = resolve_outgoing_sender(
+                &acc.display_name,
+                &acc.email,
+                row.from_address.as_deref(),
+                row.from_name.as_deref(),
+            )
+            .unwrap_or_else(|_| (acc.display_name.clone(), acc.email.clone()));
+            let sender_dom = eff_addr
+                .split('@')
+                .nth(1)
+                .unwrap_or("mailmaster.local")
+                .to_owned();
+            let store_read = store.clone();
+            let draft_atts = row.attachments.clone();
+            let smtp_atts = tokio::task::spawn_blocking(move || {
+                let mut v = Vec::with_capacity(draft_atts.len());
+                for a in draft_atts {
+                    if let Ok(bytes) = store_read.read_quarantine_blob(&a.blob_id, "draft_att") {
+                        let cid = if a.inline && is_inline_embeddable_image_mime(&a.content_type) {
+                            Some(format!("mm-{}@{sender_dom}", Uuid::new_v4()))
+                        } else {
+                            None
+                        };
+                        v.push(smtp::OutgoingAttachment {
+                            filename: a.filename,
+                            content_type: a.content_type,
+                            data: bytes.to_vec(),
+                            inline_content_id: cid,
+                        });
+                    }
+                }
+                v
+            })
+            .await
+            .unwrap_or_default();
+
+            let draft_email = smtp::OutgoingEmail {
+                from_name: eff_name,
+                from_address: eff_addr,
+                to_addresses: row.to_addresses.clone(),
+                cc_addresses: row.cc_addresses.clone(),
+                bcc_addresses: row.bcc_addresses.clone(),
+                subject: row.subject.clone(),
+                body_plain: row.body_plain.clone(),
+                body_html: row.body_html.clone(),
+                calendar_ics: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                attachments: smtp_atts,
+            };
+            if let Ok((raw_bytes, new_mid)) = smtp::build_draft_rfc5322_bytes(&draft_email) {
+                let pref_folder = row.imap_folder.clone().or_else(|| {
+                    store
+                        .list_folders(&acc.id)
+                        .ok()
+                        .and_then(|fs| fs.into_iter().find(|f| f.role == "drafts").map(|f| f.imap_name))
+                });
+                if let Ok(synced_folder) = imap::sync_draft_to_imap(
+                    &acc.imap_host,
+                    acc.imap_port,
+                    &acc.username,
+                    &imap_auth,
+                    pref_folder.as_deref(),
+                    row.imap_message_id.as_deref(),
+                    &raw_bytes,
+                    acc.pinned_spki_sha256.clone(),
+                )
+                .await
+                {
+                    let _ = store.update_compose_draft_imap_meta(&row.id, &synced_folder, &new_mid);
+                    row.imap_folder = Some(synced_folder);
+                    row.imap_message_id = Some(new_mid);
+                }
+            }
+        }
+    }
+
+    Ok(ComposeDraftDto::from(row))
+}
+
+/// List all locally saved encrypted compose drafts for an account (newest first).
+pub async fn list_account_drafts(account_id: String) -> Result<Vec<ComposeDraftDto>, String> {
+    let store = get_store()?;
+    let rows = tokio::task::spawn_blocking(move || store.list_compose_drafts(&account_id))
+        .await
+        .map_err(|e| format!("Draft list worker failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(ComposeDraftDto::from).collect())
+}
+
+/// Fetch a single saved compose draft by ID.
+pub async fn get_compose_draft(draft_id: String) -> Result<Option<ComposeDraftDto>, String> {
+    let store = get_store()?;
+    let row = tokio::task::spawn_blocking(move || store.get_compose_draft(&draft_id))
+        .await
+        .map_err(|e| format!("Draft fetch worker failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    Ok(row.map(ComposeDraftDto::from))
+}
+
+/// Read decrypted bytes of a saved draft attachment (used for inline image thumbnails in Compose).
+pub async fn read_draft_attachment_bytes(blob_id: String) -> Result<Vec<u8>, String> {
+    let store = get_store()?;
+    tokio::task::spawn_blocking(move || {
+        store
+            .read_quarantine_blob(&blob_id, "draft_att")
+            .or_else(|_| store.read_quarantine_blob(&blob_id, "attachment"))
+            .map(|z| z.to_vec())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Attachment preview worker failed: {e}"))?
+}
+
+/// Permanently discard a saved compose draft (shreds encrypted blobs and optionally removes its
+/// synced copy from the server's IMAP `\Drafts` folder).
+pub async fn delete_compose_draft(
+    draft_id: String,
+    delete_from_imap: bool,
+) -> Result<bool, String> {
+    let store = get_store()?;
+    let store_bg = store.clone();
+    let did = draft_id.clone();
+    let removed = tokio::task::spawn_blocking(move || store_bg.delete_compose_draft(&did))
+        .await
+        .map_err(|e| format!("Draft delete worker failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    let Some(draft) = removed else {
+        return Ok(false);
+    };
+
+    if delete_from_imap && (draft.imap_message_id.is_some() || draft.imap_uid.is_some()) {
+        if let Ok(accounts) = store.list_accounts() {
+            if let Some(acc) = accounts.into_iter().find(|a| a.id == draft.account_id) {
+                if acc.imap_host != "mail.example.com" {
+                    if let Ok((imap_auth, _)) = resolve_imap_and_smtp_auth(&store, &acc).await {
+                        let _ = imap::delete_draft_from_imap(
+                            &acc.imap_host,
+                            acc.imap_port,
+                            &acc.username,
+                            &imap_auth,
+                            draft.imap_folder.as_deref(),
+                            draft.imap_message_id.as_deref(),
+                            draft.imap_uid,
+                            acc.pinned_spki_sha256.clone(),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Open a server-synced IMAP message from the `Drafts` folder as an editable `ComposeDraftDto`
+/// (reusing an existing linked local draft if one matches by `Message-ID`, or importing its
+/// recipients, body, and attachments into a new editable draft).
+pub async fn load_imap_message_as_draft(message_id: String) -> Result<ComposeDraftDto, String> {
+    let store = get_store()?;
+    let detail = get_message_detail(message_id.clone())?;
+    let locator = store
+        .get_message_imap_locator(&message_id)
+        .map_err(|e| e.to_string())?;
+    let (acc_id, imap_folder, imap_uid) = locator.ok_or_else(|| "Draft message not found".to_owned())?;
+
+    let mut raw_body_html: Option<String> = None;
+    let mut raw_msg_id: Option<String> = None;
+    let mut copied_atts = Vec::new();
+    if let Ok(Some(full_row)) = store.get_message_full_detail(&message_id) {
+        if let Some(ref bid) = full_row.raw_eml_blob_id {
+            if let Ok(raw_bytes) = store.read_quarantine_blob(bid, "raw_eml") {
+                if let Ok(parsed) = parse_email_bounded(&raw_bytes) {
+                    raw_msg_id = parsed.message_id;
+                    raw_body_html = parsed
+                        .safe_doc
+                        .sanitized_html_fallback
+                        .as_deref()
+                        .map(sanitize_outgoing_html)
+                        .filter(|h| !h.trim().is_empty());
+                    for att in parsed.attachments {
+                        if att.bytes.len() > MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES {
+                            continue;
+                        }
+                        if let Ok(meta) = store.store_quarantine_blob("draft_att", &att.bytes) {
+                            copied_atts.push(ComposeDraftAttachmentRecord {
+                                filename: sanitize_outgoing_filename(&att.filename),
+                                content_type: att.declared_mime,
+                                size_bytes: meta.plaintext_size as u64,
+                                blob_id: meta.blob_id,
+                                inline: att.is_inline,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let existing_list = store
+        .list_compose_drafts(&acc_id)
+        .map_err(|e| e.to_string())?;
+    if let Some(found) = existing_list.into_iter().find(|d| {
+        (d.imap_uid == Some(imap_uid) && d.imap_folder.as_deref() == Some(imap_folder.as_str()))
+            || (raw_msg_id.is_some() && d.imap_message_id == raw_msg_id)
+    }) {
+        for att in &copied_atts {
+            let _ = store.shred_quarantine_blob(&att.blob_id);
+        }
+        return Ok(ComposeDraftDto::from(found));
+    }
+
+    let draft_row = ComposeDraftRow {
+        id: Uuid::new_v4().to_string(),
+        account_id: acc_id,
+        from_address: if detail.from_address.trim().is_empty() {
+            None
+        } else {
+            Some(detail.from_address)
+        },
+        from_name: if detail.from_display.trim().is_empty() {
+            None
+        } else {
+            Some(detail.from_display)
+        },
+        to_addresses: detail.to_addresses,
+        cc_addresses: detail.cc_addresses,
+        bcc_addresses: Vec::new(),
+        subject: detail.subject,
+        body_plain: detail.body_text,
+        body_html: raw_body_html,
+        reply_to_message_id: None,
+        attachments: copied_atts,
+        imap_folder: Some(imap_folder),
+        imap_uid: Some(imap_uid),
+        imap_message_id: raw_msg_id,
+        updated_at: chrono::Utc::now().timestamp(),
+    };
+    store
+        .upsert_compose_draft(&draft_row)
+        .map_err(|e| e.to_string())?;
+    Ok(ComposeDraftDto::from(draft_row))
 }
 
 /// List Mailcow Quarantine items (JSON array) using OAuth2 per-mailbox Bearer auth (zero API keys)
@@ -6093,6 +6779,7 @@ pub async fn respond_to_calendar_invite(
             calendar_ics: Some(("REPLY".into(), reply_ics)),
             in_reply_to: None,
             references: Vec::new(),
+            attachments: Vec::new(),
         };
         send_email_and_archive_sent(&store, &acc, &imap_auth, &smtp_auth, &email).await?;
         return Ok(format!("{label} and sent RSVP reply to {organizer}"));
@@ -6205,5 +6892,54 @@ mod idle_tests {
             Some(""),
         )
         .is_err());
+    }
+
+    #[test]
+    fn prepare_outgoing_attachments_detects_mime_sanitizes_names_and_enforces_limits() {
+        let png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        let inputs = vec![
+            OutgoingAttachmentInputDto {
+                filename: "../../secret/photo.png".into(),
+                file_path: None,
+                bytes: Some(png_bytes),
+                blob_id: None,
+                content_type: None,
+                inline: true,
+            },
+            OutgoingAttachmentInputDto {
+                filename: "notes.pdf".into(),
+                file_path: None,
+                bytes: Some(b"%PDF-1.7\nbody".to_vec()),
+                blob_id: None,
+                content_type: None,
+                inline: true, // Non-image must NEVER become inline CID
+            },
+        ];
+        let prepared =
+            prepare_outgoing_attachments(None, &inputs, "xtremission.com").expect("prepared");
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].filename, "photo.png");
+        assert_eq!(prepared[0].content_type, "image/png");
+        assert!(prepared[0]
+            .inline_content_id
+            .as_deref()
+            .is_some_and(|c| c.ends_with("@xtremission.com")));
+        assert_eq!(prepared[1].filename, "notes.pdf");
+        assert_eq!(prepared[1].content_type, "application/pdf");
+        assert!(prepared[1].inline_content_id.is_none());
+
+        // Over-limit single attachment is rejected cleanly
+        let huge = vec![OutgoingAttachmentInputDto {
+            filename: "huge.bin".into(),
+            file_path: None,
+            bytes: Some(vec![0u8; MAX_OUTGOING_SINGLE_ATTACHMENT_BYTES + 1]),
+            blob_id: None,
+            content_type: None,
+            inline: false,
+        }];
+        assert!(prepare_outgoing_attachments(None, &huge, "xtremission.com").is_err());
     }
 }
