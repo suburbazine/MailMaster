@@ -2,6 +2,18 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.14] - 2026-12-22
+
+### Added
+- **Outgoing File, Media & Inline CID Image Attachments (`core-mime` + `core-protocols/smtp.rs` + `core-ffi` + `ComposeDialog`):**
+  - Added cross-platform native file, photo/video media, and inline image pickers (`file_picker` 13.6.3 supporting Windows Win32 dialogs and zero-permission Android SAF streams) with an interactive **Attach** menu and formatting toolbar shortcuts.
+  - Upgraded Rust's RFC 5322/2046/2387 MIME builder to compose authentic `multipart/mixed` file attachments and `multipart/related` inline `cid:` images alongside `multipart/alternative` sanitized HTML + plain text, with magic-byte MIME detection (`infer`), filename sanitization, 25 MB / 25-file caps, inline-vs-file toggling, thumbnail previews, zero-WebView safe preview rendering, and full `Sent` archiving.
+  - Updated outgoing HTML sanitization (`core-mime`) to permit `<img src="cid:...">` inline references while stripping remote `http(s):` and `data:` tracking URLs.
+- **Automatic Encrypted Draft Saving & Resuming (`core-storage` + `core-protocols/imap.rs` + `core-ffi` + `ComposeDialog` + `HomeShell` + `MessageViewer`):**
+  - Added an encrypted SQLCipher `compose_drafts` table and `EncryptedBlobVault` persistence for draft attachments with automatic secure blob shredding when attachments are removed or drafts are discarded/sent.
+  - Added debounced local auto-save while composing (~1.5s), periodic and save-on-close IMAP `\Drafts` syncing (`APPEND (\Draft \Seen)` replacing superseded drafts by `Message-ID` so auto-save never duplicates server drafts), a live footer draft status indicator, unsent-draft close confirmation, and automatic local + IMAP draft cleanup on Send or Discard.
+  - Added a **Saved Drafts** section and count badge in the `Drafts` folder for instant tap-to-resume (even offline) plus a **Continue Editing** button in `MessageViewer` for resuming server-synced IMAP drafts via `loadImapMessageAsDraft`.
+
 ## [0.2.13] - 2026-12-19
 
 ### Added
