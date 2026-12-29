@@ -2,6 +2,19 @@
 
 All notable changes to MailMaster are documented in this file.
 
+## [0.2.15] - 2026-12-29
+
+### Added
+- **Zero-Knowledge E2EE Cross-Device Account Vault Sync (`core-crypto` + `core-storage` + `core-mailcow` + `core-ffi` + `AccountVaultSyncCard` + `SettingsView` + `HomeShell`):**
+  - Added client-side zero-knowledge encrypted sync (`Argon2id` 64 MiB / 3-iteration KDF + `XChaCha20-Poly1305` `MMV1` envelope with AAD bound to the owner mailbox & KDF salt + signed revision rollback checks) so external IMAP/SMTP and Gmail OAuth2 accounts authenticated once on one device relay automatically to all signed-in MailMaster devices through the user's primary Mailcow OAuth2 hub without the server ever seeing plaintext passwords or tokens.
+  - Added optimistic Compare-And-Swap (`expected_revision`) conflict merging, deletion tombstone propagation, automatic propagation of rotated external OAuth2 refresh tokens, hub-session isolation (never overwriting each device's own Xtremission OAuth2 session), atomic passphrase rotation, and an OS-CSPRNG 120-bit recovery passphrase generator.
+  - Added the **Cross-Device Encrypted Account Sync** card in **Settings** plus automatic background sync on launch/account edits and a one-click **Unlock** discovery banner on newly signed-in devices.
+
+### Fixed
+- **RFC 5322 `Reply-To:` Superseding `From:` in Replies & Group Detection (`reply_helpers.dart` + `MessageViewer` + `HomeShell`):**
+  - Shared RFC 5322 §3.6.2 reply-recipient helpers now ensure `Reply-To:` cleanly replaces `From:` (instead of counting both), preventing 1-on-1 emails from transactional `noreply@...` senders with portal `Reply-To:` addresses from being misclassified as group conversations or accidentally sending a bounced copy to `noreply@...` on Reply All.
+  - Normalized display names (`"Name" <user@domain>`) and filtered owned burner/permanent aliases consistently during group-conversation detection and Reply All recipient construction.
+
 ## [0.2.14] - 2026-12-22
 
 ### Added

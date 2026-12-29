@@ -15,12 +15,14 @@ import '../contacts/contacts_view.dart';
 import '../mailcow_tools/mailcow_tools_view.dart';
 import '../rules/mail_rules_view.dart';
 import '../security/threat_scanner_view.dart';
+import '../settings/account_vault_sync_card.dart';
 import '../settings/settings_view.dart';
 import '../updates/update_banner.dart';
 import 'compose_dialog.dart';
 import 'mail_context_menu.dart';
 import 'message_grouping.dart';
 import 'message_viewer.dart';
+import 'reply_helpers.dart';
 import 'spam_reporting_dialogs.dart';
 
 enum _InboxFilter { all, unread, starred, attachments, highRisk }
@@ -67,6 +69,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   rust_api.AppUpdateInfoDto? _updateInfo;
   bool _checkingUpdate = false;
   String? _updateError;
+  rust_api.AccountVaultSyncStatusDto? _accountVaultStatus;
+  bool _dismissedRemoteVaultPrompt = false;
   final Map<String, List<Map<String, dynamic>>> _accountAliasesById = {};
 
   bool get _syncing => _syncingNotifier.value;
@@ -596,6 +600,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _reconcileSyncEngine();
       // Silently check GitHub Releases for a newer signed MailMaster build
       _checkForUpdates(silent: true);
+      // Silently check / sync Zero-Knowledge E2EE Account Sync Vault across devices
+      unawaited(_refreshAccountVaultStatusAndAutoSync());
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -735,15 +741,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
-  String _extractBareAddress(String raw) {
-    final trimmed = raw.trim();
-    final open = trimmed.lastIndexOf('<');
-    final close = trimmed.lastIndexOf('>');
-    if (open != -1 && close > open) {
-      return trimmed.substring(open + 1, close).trim().toLowerCase();
-    }
-    return trimmed.toLowerCase();
-  }
+  String _extractBareAddress(String raw) => extractBareEmailAddress(raw);
 
   Set<String> _activeSendableAliasSet(rust_api.AccountDto? acc) {
     if (acc == null) return const {};
@@ -776,6 +774,102 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     return null;
   }
 
+  Future<void> _reloadAccountsAfterVaultSync() async {
+    final accounts = await rust_api.listAccounts();
+    if (!mounted) return;
+    final currentId = _activeAccount?.id;
+    final refreshedActive = currentId != null
+        ? accounts.cast<rust_api.AccountDto?>().firstWhere(
+              (a) => a?.id == currentId,
+              orElse: () => accounts.isNotEmpty ? accounts.first : null,
+            )
+        : (accounts.isNotEmpty ? accounts.first : null);
+    setState(() {
+      _accounts = accounts;
+      _activeAccount = refreshedActive;
+    });
+    _reconcileSyncEngine();
+    for (final acc in accounts) {
+      if (_isRealAccount(acc)) {
+        _refreshAccountAliasesIfMailcow(acc);
+      }
+    }
+  }
+
+  Future<void> _refreshAccountVaultStatusAndAutoSync({bool silent = true}) async {
+    try {
+      final st = await rust_api.getAccountVaultSyncStatus(checkRemote: true);
+      if (!mounted) return;
+      setState(() => _accountVaultStatus = st);
+      if (st.enabledLocally) {
+        final res = await rust_api.syncAccountVaultNow(
+          hubAccountId: st.hubAccountId,
+          deviceName: defaultMailMasterDeviceLabel(),
+        );
+        if (!mounted) return;
+        final updatedSt = await rust_api.getAccountVaultSyncStatus(checkRemote: false);
+        if (!mounted) return;
+        setState(() => _accountVaultStatus = updatedSt);
+        if (res.importedCount > 0 || res.updatedCount > 0 || res.removedCount > 0) {
+          await _reloadAccountsAfterVaultSync();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Synced email accounts across devices: ${res.summary}')),
+            );
+          }
+        }
+      }
+    } catch (_) {
+      if (!silent && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Background account vault sync could not reach server.')),
+        );
+      }
+    }
+  }
+
+  Future<void> _unlockRemoteAccountVaultFromBanner() async {
+    final st = _accountVaultStatus;
+    final hubId = st?.hubAccountId;
+    if (st == null || hubId == null) return;
+    final pass = await showAccountVaultPassphraseDialog(
+      context,
+      title: 'Unlock Synced Email Accounts',
+      description:
+          'Found an encrypted Account Sync Vault (Rev ${st.remoteRevision}) on ${st.hubHost ?? 'your server'}. Enter your Sync Passphrase to decrypt and import your other email accounts onto this device.',
+      confirmButtonLabel: 'Unlock & Import',
+      requireConfirmation: false,
+      allowGenerateStrong: false,
+    );
+    if (pass == null || !mounted) return;
+    try {
+      final res = await rust_api.setupOrUnlockAccountVaultSync(
+        hubAccountId: hubId,
+        passphrase: pass,
+        deviceName: defaultMailMasterDeviceLabel(),
+      );
+      if (!mounted) return;
+      await _reloadAccountsAfterVaultSync();
+      final updatedSt = await rust_api.getAccountVaultSyncStatus(checkRemote: true);
+      if (!mounted) return;
+      setState(() {
+        _accountVaultStatus = updatedSt;
+        _dismissedRemoteVaultPrompt = true;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.summary)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: MailMasterTheme.criticalRed,
+          content: Text('Unlock failed: $e'),
+        ),
+      );
+    }
+  }
+
   Future<void> _openAddAccount() async {
     final added = await showDialog<rust_api.AccountDto>(
       context: context,
@@ -786,6 +880,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() => _accounts = accounts);
     await _selectAccount(added, folder: 'INBOX', autoSync: true);
+    unawaited(_refreshAccountVaultStatusAndAutoSync());
   }
 
   Future<void> _openEditAccount(rust_api.AccountDto account) async {
@@ -806,6 +901,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
     });
     _reconcileSyncEngine();
+    unawaited(_refreshAccountVaultStatusAndAutoSync());
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Updated account settings for ${updated.email}')),
     );
@@ -842,6 +938,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _accountsWithNewMail.remove(account.id);
     });
     _reconcileSyncEngine();
+    unawaited(_refreshAccountVaultStatusAndAutoSync());
 
     if (wasActive) {
       if (remaining.isNotEmpty) {
@@ -1038,6 +1135,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               showBackButton: true,
               isInSpamFolder: hit.folderRole == 'junk',
               activeAccountEmail: _activeAccount?.email,
+              ownedAliases: _activeSendableAliasSet(_activeAccount),
               folders: _folders,
               onReply: (detail) {
                 Navigator.of(detailCtx).pop();
@@ -1307,9 +1405,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _replyToDetail(rust_api.MessageDetailDto detail) {
-    final target = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
-        ? detail.replyTo!.trim()
-        : detail.fromAddress;
+    final targets = computeReplyToAddresses(
+      fromAddress: detail.fromAddress,
+      replyTo: detail.replyTo,
+    );
+    final target = targets.isNotEmpty ? targets.join(', ') : detail.fromAddress;
     final matchedAlias = _matchingAliasForRecipients(
       _activeAccount,
       [...detail.toAddresses, ...detail.ccAddresses],
@@ -1328,39 +1428,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _replyAllToDetail(rust_api.MessageDetailDto detail) {
-    final own = (_activeAccount?.email ?? '').trim().toLowerCase();
     final ownedAliases = _activeSendableAliasSet(_activeAccount);
     final matchedAlias = _matchingAliasForRecipients(
       _activeAccount,
       [...detail.toAddresses, ...detail.ccAddresses],
     );
-    final primary = (detail.replyTo != null && detail.replyTo!.trim().isNotEmpty)
-        ? detail.replyTo!.trim()
-        : detail.fromAddress.trim();
-
-    final seen = <String>{};
-    final toList = <String>[];
-    final ccList = <String>[];
-
-    void addUnique(String raw, List<String> dest) {
-      final clean = raw.trim();
-      final bare = _extractBareAddress(clean);
-      if (clean.isEmpty || bare == own || ownedAliases.contains(bare) || seen.contains(bare)) return;
-      seen.add(bare);
-      dest.add(clean);
-    }
-
-    addUnique(primary, toList);
-    addUnique(detail.fromAddress, toList);
-    for (final a in detail.toAddresses) {
-      addUnique(a, toList);
-    }
-    for (final a in detail.ccAddresses) {
-      addUnique(a, ccList);
-    }
-    if (toList.isEmpty && primary.isNotEmpty) {
-      toList.add(primary);
-    }
+    final recipients = computeReplyAllRecipients(
+      fromAddress: detail.fromAddress,
+      replyTo: detail.replyTo,
+      toAddresses: detail.toAddresses,
+      ccAddresses: detail.ccAddresses,
+      activeAccountEmail: _activeAccount?.email,
+      ownedAliases: ownedAliases,
+    );
 
     final subj = detail.subject.toLowerCase().startsWith('re:')
         ? detail.subject
@@ -1368,8 +1448,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     final quoted = detail.bodyText.split('\n').map((line) => '> $line').join('\n');
     _openCompose(
       initialFromAddress: matchedAlias,
-      initialTo: toList.join(', '),
-      initialCc: ccList.isNotEmpty ? ccList.join(', ') : null,
+      initialTo: recipients.to.join(', '),
+      initialCc: recipients.cc.isNotEmpty ? recipients.cc.join(', ') : null,
       initialSubject: subj,
       initialBodyPlain: '\n\n--- On reply to ${detail.fromAddress} ---\n$quoted',
       replyToMessageId: detail.id,
@@ -1927,6 +2007,48 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               summaryMarkdown: _updateInfo!.summaryMarkdown,
               onDismiss: _dismissUpdateBanner,
             ),
+          if (!_dismissedRemoteVaultPrompt &&
+              _accountVaultStatus != null &&
+              _accountVaultStatus!.hubAvailable &&
+              !_accountVaultStatus!.enabledLocally &&
+              _accountVaultStatus!.remoteExists == true)
+            Container(
+              key: const Key('remote_vault_unlock_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: palette.accent.withValues(alpha: 0.14),
+                border: Border(bottom: BorderSide(color: palette.accent.withValues(alpha: 0.45))),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.enhanced_encryption_rounded, size: 18, color: palette.accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Synced email accounts found on ${_accountVaultStatus!.hubHost ?? 'your server'} — unlock to import them onto this device.',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: palette.textPrimary),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    ),
+                    onPressed: _unlockRemoteAccountVaultFromBanner,
+                    child: const Text('Unlock', style: TextStyle(fontSize: 12)),
+                  ),
+                  IconButton(
+                    tooltip: 'Dismiss',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => setState(() => _dismissedRemoteVaultPrompt = true),
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: isWide ? _buildDesktopBody(prefs, palette) : _buildMobileBody(prefs, palette),
           ),
@@ -2323,6 +2445,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             isInSpamFolder: _isInSpamFolder,
             isInDraftsFolder: _isInDraftsFolder,
             activeAccountEmail: _activeAccount?.email,
+            ownedAliases: _activeSendableAliasSet(_activeAccount),
             folders: _folders,
             onReply: _replyToDetail,
             onReplyAll: _replyAllToDetail,
@@ -2484,6 +2607,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         onAddAccount: _openAddAccount,
         onEditAccount: _openEditAccount,
         onDeleteAccount: (acc) => _confirmAndDeleteAccount(acc),
+        accountVaultSyncStatus: _accountVaultStatus,
+        onAccountsSyncedFromVault: _reloadAccountsAfterVaultSync,
+        onAccountVaultStatusUpdated: (st) {
+          if (mounted) setState(() => _accountVaultStatus = st);
+        },
         syncWindowDays: _syncWindowDays,
         onChangeSyncWindow: _changeSyncWindow,
         livePushStatusText: _livePushSettingsBadge(prefs),
@@ -3457,6 +3585,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 isInSpamFolder: _isInSpamFolder,
                 isInDraftsFolder: _isInDraftsFolder,
                 activeAccountEmail: _activeAccount?.email,
+                ownedAliases: _activeSendableAliasSet(_activeAccount),
                 folders: _folders,
                 onReply: (detail) {
                   Navigator.of(detailCtx).pop();

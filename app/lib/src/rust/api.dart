@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_mailcow_client`, `completed_map`, `compute_spam_burst_pacing`, `contact_row_to_vcard`, `detect_outgoing_mime_type`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `is_inline_embeddable_image_mime`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_single_attachment_bytes`, `load_spam_report_config_internal`, `move_messages_to_folder_internal`, `parse_email_addresses_json`, `prepare_outgoing_attachments`, `push_remembered_contacts_best_effort`, `reserve_spam_burst_pacing`, `resolve_dav_auth`, `resolve_imap_and_smtp_auth`, `resolve_outgoing_sender`, `sanitize_export_filename`, `sanitize_outgoing_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
+// These functions are ignored because they are not marked as `pub`: `build_account_sync_oauth_client`, `build_mailcow_client`, `completed_map`, `compute_spam_burst_pacing`, `contact_row_to_vcard`, `detect_outgoing_mime_type`, `effective_dav_home_urls`, `execute_rule_internal`, `extract_finding_titles`, `find_account_record`, `format_sync_summary`, `get_store`, `group_messages_by_folder`, `idle_backoff_secs`, `idle_watchers_map`, `ingest_raw_message_with_existing_blob`, `ingest_raw_message`, `is_inline_embeddable_image_mime`, `load_or_create_platform_key`, `load_or_fetch_raw_eml`, `load_single_attachment_bytes`, `load_spam_report_config_internal`, `move_messages_to_folder_internal`, `parse_email_addresses_json`, `prepare_outgoing_attachments`, `push_remembered_contacts_best_effort`, `reserve_spam_burst_pacing`, `resolve_dav_auth`, `resolve_hub_oauth_access_token`, `resolve_imap_and_smtp_auth`, `resolve_outgoing_sender`, `sanitize_export_filename`, `sanitize_outgoing_filename`, `send_email_and_archive_sent`, `sessions_map`, `store_cell`, `store_completed_oauth`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CompletedOAuthMemory`, `PendingAuthSession`, `SpamBurstTracker`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Return current Rust security engine status and vault lock state.
 Future<EngineHealthDto> healthCheck() =>
@@ -929,6 +929,68 @@ Future<String> respondToCalendarInvite({
   partstat: partstat,
 );
 
+/// Generate a high-entropy 120-bit recovery passphrase (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`)
+/// from the OS CSPRNG for Zero-Knowledge Account Vault Sync.
+Future<String> generateStrongSyncPassphrase() =>
+    MailMasterBridge.instance.api.crateApiGenerateStrongSyncPassphrase();
+
+/// Inspect local and (optionally) remote Zero-Knowledge Account Vault Sync status.
+/// When `check_remote` is `true`, probes `GET /mailmaster-user-api/v1/get/account-vault/self`
+/// so newly signed-in devices automatically detect an existing encrypted vault.
+Future<AccountVaultSyncStatusDto> getAccountVaultSyncStatus({
+  String? hubAccountId,
+  required bool checkRemote,
+}) => MailMasterBridge.instance.api.crateApiGetAccountVaultSyncStatus(
+  hubAccountId: hubAccountId,
+  checkRemote: checkRemote,
+);
+
+/// Enable Zero-Knowledge E2EE Account Vault Sync (on the first device) OR unlock & import
+/// an existing encrypted sync vault (on additional devices) using the user's Sync Passphrase.
+/// The passphrase never leaves Rust; only the Argon2id-derived key is sealed inside SQLCipher.
+Future<AccountVaultSyncResultDto> setupOrUnlockAccountVaultSync({
+  required String hubAccountId,
+  required String passphrase,
+  required String deviceName,
+}) => MailMasterBridge.instance.api.crateApiSetupOrUnlockAccountVaultSync(
+  hubAccountId: hubAccountId,
+  passphrase: passphrase,
+  deviceName: deviceName,
+);
+
+/// Run a bidirectional E2EE Account Vault Sync using the locally unlocked key in SQLCipher.
+Future<AccountVaultSyncResultDto> syncAccountVaultNow({
+  String? hubAccountId,
+  required String deviceName,
+}) => MailMasterBridge.instance.api.crateApiSyncAccountVaultNow(
+  hubAccountId: hubAccountId,
+  deviceName: deviceName,
+);
+
+/// Wipe the locally cached E2EE Account Vault Sync key from this device without touching
+/// local email accounts or the remote encrypted server vault.
+Future<bool> lockAccountVaultSyncLocally() =>
+    MailMasterBridge.instance.api.crateApiLockAccountVaultSyncLocally();
+
+/// Atomically rotate the user's Zero-Knowledge Account Vault Sync passphrase (fresh 32-byte salt +
+/// re-encrypted ciphertext uploaded via CAS). Other devices will prompt for the new passphrase.
+Future<AccountVaultSyncResultDto> rotateAccountVaultPassphrase({
+  required String hubAccountId,
+  required String newPassphrase,
+  required String deviceName,
+}) => MailMasterBridge.instance.api.crateApiRotateAccountVaultPassphrase(
+  hubAccountId: hubAccountId,
+  newPassphrase: newPassphrase,
+  deviceName: deviceName,
+);
+
+/// Permanently delete the user's encrypted sync vault blob from the server and clear local sync state.
+/// Does NOT remove any email accounts already saved locally on devices.
+Future<bool> deleteRemoteAccountVault({required String hubAccountId}) =>
+    MailMasterBridge.instance.api.crateApiDeleteRemoteAccountVault(
+      hubAccountId: hubAccountId,
+    );
+
 class AccountDto {
   final String id;
   final String displayName;
@@ -1113,6 +1175,120 @@ class AccountThreatHitDto {
           hasAttachments == other.hasAttachments &&
           findingTitles == other.findingTitles &&
           isDeepScanned == other.isDeepScanned;
+}
+
+class AccountVaultSyncResultDto {
+  final PlatformInt64 revision;
+  final int importedCount;
+  final int updatedCount;
+  final int removedCount;
+  final bool pushedRemote;
+  final int totalSyncedAccounts;
+  final String summary;
+
+  const AccountVaultSyncResultDto({
+    required this.revision,
+    required this.importedCount,
+    required this.updatedCount,
+    required this.removedCount,
+    required this.pushedRemote,
+    required this.totalSyncedAccounts,
+    required this.summary,
+  });
+
+  @override
+  int get hashCode =>
+      revision.hashCode ^
+      importedCount.hashCode ^
+      updatedCount.hashCode ^
+      removedCount.hashCode ^
+      pushedRemote.hashCode ^
+      totalSyncedAccounts.hashCode ^
+      summary.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountVaultSyncResultDto &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          importedCount == other.importedCount &&
+          updatedCount == other.updatedCount &&
+          removedCount == other.removedCount &&
+          pushedRemote == other.pushedRemote &&
+          totalSyncedAccounts == other.totalSyncedAccounts &&
+          summary == other.summary;
+}
+
+class AccountVaultSyncStatusDto {
+  final bool hubAvailable;
+  final String? hubAccountId;
+  final String? hubEmail;
+  final String? hubHost;
+  final bool enabledLocally;
+  final bool? remoteExists;
+  final PlatformInt64 remoteRevision;
+  final PlatformInt64 localRevision;
+  final PlatformInt64? lastSyncedAt;
+  final int syncedAccountCount;
+  final int localSyncableAccountCount;
+  final String? remoteUpdatedByDevice;
+  final PlatformInt64? remoteUpdatedAt;
+  final String? statusNote;
+
+  const AccountVaultSyncStatusDto({
+    required this.hubAvailable,
+    this.hubAccountId,
+    this.hubEmail,
+    this.hubHost,
+    required this.enabledLocally,
+    this.remoteExists,
+    required this.remoteRevision,
+    required this.localRevision,
+    this.lastSyncedAt,
+    required this.syncedAccountCount,
+    required this.localSyncableAccountCount,
+    this.remoteUpdatedByDevice,
+    this.remoteUpdatedAt,
+    this.statusNote,
+  });
+
+  @override
+  int get hashCode =>
+      hubAvailable.hashCode ^
+      hubAccountId.hashCode ^
+      hubEmail.hashCode ^
+      hubHost.hashCode ^
+      enabledLocally.hashCode ^
+      remoteExists.hashCode ^
+      remoteRevision.hashCode ^
+      localRevision.hashCode ^
+      lastSyncedAt.hashCode ^
+      syncedAccountCount.hashCode ^
+      localSyncableAccountCount.hashCode ^
+      remoteUpdatedByDevice.hashCode ^
+      remoteUpdatedAt.hashCode ^
+      statusNote.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountVaultSyncStatusDto &&
+          runtimeType == other.runtimeType &&
+          hubAvailable == other.hubAvailable &&
+          hubAccountId == other.hubAccountId &&
+          hubEmail == other.hubEmail &&
+          hubHost == other.hubHost &&
+          enabledLocally == other.enabledLocally &&
+          remoteExists == other.remoteExists &&
+          remoteRevision == other.remoteRevision &&
+          localRevision == other.localRevision &&
+          lastSyncedAt == other.lastSyncedAt &&
+          syncedAccountCount == other.syncedAccountCount &&
+          localSyncableAccountCount == other.localSyncableAccountCount &&
+          remoteUpdatedByDevice == other.remoteUpdatedByDevice &&
+          remoteUpdatedAt == other.remoteUpdatedAt &&
+          statusNote == other.statusNote;
 }
 
 class AddressBookDto {

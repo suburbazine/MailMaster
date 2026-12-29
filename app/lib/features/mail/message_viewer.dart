@@ -10,6 +10,7 @@ import '../../core/theme.dart';
 import '../../core/ui_preferences.dart';
 import '../../src/rust/api.dart' as rust_api;
 import 'link_interstitial_dialog.dart';
+import 'reply_helpers.dart';
 
 /// Zero-WebView Hardened Email Viewer + Security Threat Inspection Drawer.
 ///
@@ -22,6 +23,7 @@ class MessageViewer extends StatefulWidget {
   final bool isInSpamFolder;
   final bool isInDraftsFolder;
   final String? activeAccountEmail;
+  final Set<String> ownedAliases;
   final List<rust_api.FolderDto> folders;
   final void Function(rust_api.MessageDetailDto detail)? onReply;
   final void Function(rust_api.MessageDetailDto detail)? onReplyAll;
@@ -42,6 +44,7 @@ class MessageViewer extends StatefulWidget {
     this.isInSpamFolder = false,
     this.isInDraftsFolder = false,
     this.activeAccountEmail,
+    this.ownedAliases = const {},
     this.folders = const [],
     this.onReply,
     this.onReplyAll,
@@ -165,25 +168,16 @@ class _MessageViewerState extends State<MessageViewer> {
 
   /// True when the email involves more than one other participant (group email),
   /// making **Reply All** the default primary action.
+  /// Per RFC 5322 §3.6.2, `Reply-To:` supersedes `From:` instead of adding a second participant.
   bool _isGroupConversation(rust_api.MessageDetailDto detail) {
-    final own = (widget.activeAccountEmail ?? '').trim().toLowerCase();
-    final others = <String>{};
-    void addAddr(String? raw) {
-      final clean = (raw ?? '').trim().toLowerCase();
-      if (clean.isNotEmpty && clean != own) {
-        others.add(clean);
-      }
-    }
-
-    addAddr(detail.replyTo ?? detail.fromAddress);
-    addAddr(detail.fromAddress);
-    for (final a in detail.toAddresses) {
-      addAddr(a);
-    }
-    for (final a in detail.ccAddresses) {
-      addAddr(a);
-    }
-    return others.length > 1;
+    return isGroupConversation(
+      fromAddress: detail.fromAddress,
+      replyTo: detail.replyTo,
+      toAddresses: detail.toAddresses,
+      ccAddresses: detail.ccAddresses,
+      activeAccountEmail: widget.activeAccountEmail,
+      ownedAliases: widget.ownedAliases,
+    );
   }
 
   Future<void> _loadRemoteImage(String url) async {

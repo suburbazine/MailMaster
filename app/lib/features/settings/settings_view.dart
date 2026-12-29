@@ -4,6 +4,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/theme.dart';
 import '../../core/ui_preferences.dart';
 import '../../src/rust/api.dart' as rust_api;
+import 'account_vault_sync_card.dart';
 
 /// Live Appearance, Typography, and Layout Settings pane persisted in encrypted SQLCipher.
 class SettingsView extends StatelessWidget {
@@ -14,6 +15,9 @@ class SettingsView extends StatelessWidget {
     this.onAddAccount,
     this.onEditAccount,
     this.onDeleteAccount,
+    this.accountVaultSyncStatus,
+    this.onAccountsSyncedFromVault,
+    this.onAccountVaultStatusUpdated,
     this.syncWindowDays,
     this.onChangeSyncWindow,
     this.livePushStatusText,
@@ -33,6 +37,9 @@ class SettingsView extends StatelessWidget {
   final VoidCallback? onAddAccount;
   final ValueChanged<rust_api.AccountDto>? onEditAccount;
   final ValueChanged<rust_api.AccountDto>? onDeleteAccount;
+  final rust_api.AccountVaultSyncStatusDto? accountVaultSyncStatus;
+  final Future<void> Function()? onAccountsSyncedFromVault;
+  final ValueChanged<rust_api.AccountVaultSyncStatusDto>? onAccountVaultStatusUpdated;
   final int? syncWindowDays;
   final ValueChanged<int>? onChangeSyncWindow;
   final String? livePushStatusText;
@@ -194,6 +201,12 @@ class SettingsView extends StatelessWidget {
                         ],
                       ],
                     ),
+                  ),
+                  const SizedBox(height: 16),
+                  AccountVaultSyncCard(
+                    initialStatus: accountVaultSyncStatus,
+                    onAccountsChanged: onAccountsSyncedFromVault,
+                    onStatusUpdated: onAccountVaultStatusUpdated,
                   ),
                   const SizedBox(height: 16),
                 ],

@@ -75,13 +75,27 @@ impl MasterKey {
         &self.0
     }
 
-    /// Derive a 256-bit MasterKey from a user passphrase and 16+ byte random salt using Argon2id.
-    pub fn derive_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Result<Self, CryptoError> {
+    /// Derive a 256-bit MasterKey from a user passphrase and 16+ byte random salt using Argon2id
+    /// with explicit bounded parameters (used for cross-device E2EE vault sync compatibility).
+    pub fn derive_from_passphrase_params(
+        passphrase: &[u8],
+        salt: &[u8],
+        mem_kib: u32,
+        iters: u32,
+        lanes: u32,
+    ) -> Result<Self, CryptoError> {
         if salt.len() < 16 {
             return Err(CryptoError::Kdf("salt must be at least 16 bytes".into()));
         }
-        // OWASP-aligned interactive desktop/mobile parameters: 64 MiB, 3 iterations, 1 lane
-        let params = Params::new(65_536, 3, 1, Some(MASTER_KEY_LEN))
+        if !(16_384..=524_288).contains(&mem_kib)
+            || !(1..=20).contains(&iters)
+            || !(1..=8).contains(&lanes)
+        {
+            return Err(CryptoError::Kdf(
+                "Argon2id parameters out of safe interactive bounds".into(),
+            ));
+        }
+        let params = Params::new(mem_kib, iters, lanes, Some(MASTER_KEY_LEN))
             .map_err(|e| CryptoError::Kdf(e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut out = [0u8; MASTER_KEY_LEN];
@@ -89,6 +103,12 @@ impl MasterKey {
             .hash_password_into(passphrase, salt, &mut out)
             .map_err(|e| CryptoError::Kdf(e.to_string()))?;
         Ok(Self(out))
+    }
+
+    /// Derive a 256-bit MasterKey from a user passphrase and 16+ byte random salt using Argon2id.
+    pub fn derive_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Result<Self, CryptoError> {
+        // OWASP-aligned interactive desktop/mobile parameters: 64 MiB, 3 iterations, 1 lane
+        Self::derive_from_passphrase_params(passphrase, salt, 65_536, 3, 1)
     }
 
     /// Derive a domain-separated 32-byte subkey via HKDF-SHA256.

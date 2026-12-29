@@ -5,6 +5,7 @@
 //!   NEVER cross back to Flutter. Even during OAuth2 onboarding, tokens stay strictly
 //!   inside Rust memory under an ephemeral `pending_oauth_id` until sealed into SQLCipher.
 
+use crate::account_sync;
 use crate::frb_generated::StreamSink;
 use core_crypto::MasterKey;
 use core_mailcow::{discover_mailcow_endpoints, run_live_diagnostics, MailcowApiClient, MailcowError};
@@ -1033,7 +1034,18 @@ pub fn update_account(
 pub fn delete_account(account_id: String) -> Result<bool, String> {
     let _ = stop_account_idle_watch(Some(account_id.clone()), None);
     let store = get_store()?;
-    store.delete_account(&account_id).map_err(|e| e.to_string())
+    let removed_email = store
+        .list_accounts()
+        .ok()
+        .and_then(|list| list.into_iter().find(|a| a.id == account_id))
+        .map(|a| a.email);
+    let deleted = store.delete_account(&account_id).map_err(|e| e.to_string())?;
+    if deleted {
+        if let Some(email) = removed_email {
+            account_sync::record_local_account_deletion_tombstone(&store, &account_id, &email);
+        }
+    }
+    Ok(deleted)
 }
 
 pub fn list_account_folders(account_id: String) -> Result<Vec<FolderDto>, String> {
@@ -2004,6 +2016,7 @@ async fn resolve_imap_and_smtp_auth(
                 refresh,
             )
             .await?;
+            let rotated_rt = refreshed.refresh_token.is_some();
             store
                 .update_oauth_tokens(
                     &acc.id,
@@ -2012,6 +2025,23 @@ async fn resolve_imap_and_smtp_auth(
                     refreshed.expires_at_unix,
                 )
                 .map_err(|e| e.to_string())?;
+            if rotated_rt {
+                // Propagate rotated external OAuth2 refresh tokens to other devices if E2EE Account Sync is active.
+                if let Some(meta) = account_sync::load_local_sync_meta(store) {
+                    if meta.hub_account_id != acc.id
+                        && !meta.hub_email.eq_ignore_ascii_case(acc.email.trim())
+                    {
+                        let hub_id = meta.hub_account_id;
+                        tokio::spawn(async move {
+                            let _ = sync_account_vault_now(
+                                Some(hub_id),
+                                "Token Rotation Sync".to_owned(),
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
             refreshed.access_token
         } else {
             creds
@@ -6786,6 +6816,523 @@ pub async fn respond_to_calendar_invite(
     }
 
     Ok(format!("Updated event status to {norm_stat}"))
+}
+
+// ============================================================================
+// Zero-Knowledge End-to-End Encrypted (E2EE) Cross-Device Account Vault Sync
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountVaultSyncStatusDto {
+    pub hub_available: bool,
+    pub hub_account_id: Option<String>,
+    pub hub_email: Option<String>,
+    pub hub_host: Option<String>,
+    pub enabled_locally: bool,
+    pub remote_exists: Option<bool>,
+    pub remote_revision: i64,
+    pub local_revision: i64,
+    pub last_synced_at: Option<i64>,
+    pub synced_account_count: u32,
+    pub local_syncable_account_count: u32,
+    pub remote_updated_by_device: Option<String>,
+    pub remote_updated_at: Option<i64>,
+    pub status_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountVaultSyncResultDto {
+    pub revision: i64,
+    pub imported_count: u32,
+    pub updated_count: u32,
+    pub removed_count: u32,
+    pub pushed_remote: bool,
+    pub total_synced_accounts: u32,
+    pub summary: String,
+}
+
+async fn resolve_hub_oauth_access_token(
+    store: &EncryptedStore,
+    hub_acc: &AccountRecord,
+) -> Result<String, String> {
+    let creds = store
+        .get_oauth_credentials(&hub_acc.id)
+        .map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    let needs_refresh = creds.expires_at.map(|e| e <= now + 120).unwrap_or(false)
+        || creds.access_token.is_none();
+
+    if needs_refresh {
+        let refresh = creds
+            .refresh_token
+            .as_ref()
+            .ok_or_else(|| {
+                "Hub OAuth2 token expired and no refresh token is stored — please sign in again"
+                    .to_owned()
+            })?;
+        let token_url = hub_acc
+            .oauth_token_url
+            .as_deref()
+            .ok_or_else(|| "Missing OAuth2 token URL on sync hub account".to_owned())?;
+        let client_id = hub_acc
+            .oauth_client_id
+            .as_deref()
+            .ok_or_else(|| "Missing OAuth2 client ID on sync hub account".to_owned())?;
+        let refreshed = oauth2::refresh_access_token(
+            token_url,
+            client_id,
+            creds.client_secret.as_deref().map(|s| s.as_str()),
+            refresh,
+        )
+        .await?;
+        store
+            .update_oauth_tokens(
+                &hub_acc.id,
+                &refreshed.access_token,
+                refreshed.refresh_token.as_deref(),
+                refreshed.expires_at_unix,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(refreshed.access_token)
+    } else {
+        Ok(creds
+            .access_token
+            .ok_or_else(|| "Missing sealed OAuth2 access token on sync hub account".to_owned())?
+            .to_string())
+    }
+}
+
+async fn build_account_sync_oauth_client(
+    store: &EncryptedStore,
+    hub_acc: &AccountRecord,
+) -> Result<MailcowApiClient, String> {
+    if !account_sync::is_eligible_sync_hub(hub_acc) {
+        return Err(
+            "Cross-device Encrypted Account Sync requires an OAuth2 Mailcow mailbox (e.g. Xtremission)."
+                .to_owned(),
+        );
+    }
+    let base_url = hub_acc
+        .mailcow_base_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("https://{}", hub_acc.imap_host.trim()));
+    let access_token = resolve_hub_oauth_access_token(store, hub_acc).await?;
+    MailcowApiClient::new_oauth(&base_url, &access_token).map_err(|e| e.to_string())
+}
+
+fn format_sync_summary(
+    rev: i64,
+    imported: u32,
+    updated: u32,
+    removed: u32,
+    pushed: bool,
+    total: u32,
+) -> String {
+    let mut parts = Vec::new();
+    if imported > 0 {
+        parts.push(format!("{imported} imported"));
+    }
+    if updated > 0 {
+        parts.push(format!("{updated} updated"));
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    if pushed {
+        parts.push(format!("pushed rev {rev}"));
+    }
+    if parts.is_empty() {
+        format!("Up to date (rev {rev} · {total} synced account{})", if total == 1 { "" } else { "s" })
+    } else {
+        format!(
+            "Synced ({}) · {total} account{} in vault",
+            parts.join(", "),
+            if total == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// Generate a high-entropy 120-bit recovery passphrase (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`)
+/// from the OS CSPRNG for Zero-Knowledge Account Vault Sync.
+pub fn generate_strong_sync_passphrase() -> String {
+    account_sync::generate_strong_passphrase()
+}
+
+/// Inspect local and (optionally) remote Zero-Knowledge Account Vault Sync status.
+/// When `check_remote` is `true`, probes `GET /mailmaster-user-api/v1/get/account-vault/self`
+/// so newly signed-in devices automatically detect an existing encrypted vault.
+pub async fn get_account_vault_sync_status(
+    hub_account_id: Option<String>,
+    check_remote: bool,
+) -> Result<AccountVaultSyncStatusDto, String> {
+    let store = get_store()?;
+    let hub_opt = account_sync::resolve_hub_account(&store, hub_account_id.as_deref())?;
+    let local_meta = account_sync::load_local_sync_meta(&store);
+    let has_local_key = account_sync::load_local_sync_key(&store)?.is_some();
+
+    let Some(hub) = hub_opt else {
+        return Ok(AccountVaultSyncStatusDto {
+            hub_available: false,
+            hub_account_id: None,
+            hub_email: None,
+            hub_host: None,
+            enabled_locally: false,
+            remote_exists: None,
+            remote_revision: 0,
+            local_revision: 0,
+            last_synced_at: None,
+            synced_account_count: 0,
+            local_syncable_account_count: 0,
+            remote_updated_by_device: None,
+            remote_updated_at: None,
+            status_note: Some(
+                "Sign in to your Xtremission / Mailcow OAuth2 account first to enable cross-device account sync."
+                    .to_owned(),
+            ),
+        });
+    };
+
+    let local_syncable = account_sync::export_local_syncable_accounts(
+        &store,
+        &hub.id,
+        &hub.email,
+        local_meta.as_ref(),
+    )
+    .map(|v| v.len() as u32)
+    .unwrap_or(0);
+
+    let enabled_locally = has_local_key
+        && local_meta
+            .as_ref()
+            .map(|m| m.hub_account_id == hub.id || m.hub_email.eq_ignore_ascii_case(&hub.email))
+            .unwrap_or(false);
+
+    let mut remote_exists = None;
+    let mut remote_revision = 0;
+    let mut remote_updated_by_device = None;
+    let mut remote_updated_at = None;
+    let mut status_note = None;
+
+    if check_remote {
+        match build_account_sync_oauth_client(&store, &hub).await {
+            Ok(client) => match client.get_account_vault().await {
+                Ok(env) => {
+                    remote_exists = Some(env.exists);
+                    if env.exists {
+                        remote_revision = env.revision;
+                        if !env.updated_by_device.trim().is_empty() {
+                            remote_updated_by_device = Some(env.updated_by_device);
+                        }
+                        if env.updated_at > 0 {
+                            remote_updated_at = Some(env.updated_at);
+                        }
+                    }
+                }
+                Err(e) => {
+                    status_note = Some(format!("Could not check server vault: {e}"));
+                }
+            },
+            Err(e) => {
+                status_note = Some(e);
+            }
+        }
+    }
+
+    Ok(AccountVaultSyncStatusDto {
+        hub_available: true,
+        hub_account_id: Some(hub.id),
+        hub_email: Some(hub.email),
+        hub_host: Some(hub.imap_host),
+        enabled_locally,
+        remote_exists,
+        remote_revision,
+        local_revision: local_meta.as_ref().map(|m| m.last_revision).unwrap_or(0),
+        last_synced_at: local_meta.as_ref().map(|m| m.last_synced_at),
+        synced_account_count: local_meta.as_ref().map(|m| m.synced_account_count).unwrap_or(0),
+        local_syncable_account_count: local_syncable,
+        remote_updated_by_device,
+        remote_updated_at,
+        status_note,
+    })
+}
+
+/// Enable Zero-Knowledge E2EE Account Vault Sync (on the first device) OR unlock & import
+/// an existing encrypted sync vault (on additional devices) using the user's Sync Passphrase.
+/// The passphrase never leaves Rust; only the Argon2id-derived key is sealed inside SQLCipher.
+pub async fn setup_or_unlock_account_vault_sync(
+    hub_account_id: String,
+    passphrase: String,
+    device_name: String,
+) -> Result<AccountVaultSyncResultDto, String> {
+    account_sync::validate_passphrase(&passphrase)?;
+    let store = get_store()?;
+    let hub = account_sync::resolve_hub_account(&store, Some(&hub_account_id))?
+        .ok_or_else(|| "Sync hub Mailcow OAuth2 account not found.".to_owned())?;
+    let client = build_account_sync_oauth_client(&store, &hub).await?;
+
+    let remote_env = client.get_account_vault().await.map_err(|e| e.to_string())?;
+    let (salt_b64, mem_kib, iters, lanes) = if remote_env.exists {
+        (
+            remote_env.kdf_salt_b64.clone(),
+            remote_env.kdf_mem_kib.max(16_384),
+            remote_env.kdf_iters.max(1),
+            remote_env.kdf_lanes.max(1),
+        )
+    } else {
+        use base64::Engine as _;
+        let salt = core_crypto::random_bytes(32);
+        (
+            base64::engine::general_purpose::STANDARD.encode(salt),
+            account_sync::DEFAULT_KDF_MEM_KIB,
+            account_sync::DEFAULT_KDF_ITERS,
+            account_sync::DEFAULT_KDF_LANES,
+        )
+    };
+
+    let pass_owned = passphrase;
+    let salt_for_kdf = salt_b64.clone();
+    let sync_key = tokio::task::spawn_blocking(move || {
+        account_sync::derive_sync_key(&pass_owned, &salt_for_kdf, mem_kib, iters, lanes)
+    })
+    .await
+    .map_err(|e| format!("KDF worker error: {e}"))??;
+
+    // Verify decryption BEFORE saving sync_key locally when unlocking an existing server vault!
+    if remote_env.exists {
+        let _ = account_sync::decrypt_vault_envelope(&sync_key, &hub.email, &remote_env)?;
+    }
+
+    let (rev, imported, updated, removed, pushed, total) = account_sync::run_sync_loop(
+        &client,
+        &store,
+        &hub,
+        &sync_key,
+        &salt_b64,
+        mem_kib,
+        iters,
+        lanes,
+        &device_name,
+        !remote_env.exists,
+    )
+    .await?;
+
+    account_sync::save_local_sync_key(&store, &sync_key)?;
+    let summary = format_sync_summary(rev, imported, updated, removed, pushed, total);
+    Ok(AccountVaultSyncResultDto {
+        revision: rev,
+        imported_count: imported,
+        updated_count: updated,
+        removed_count: removed,
+        pushed_remote: pushed,
+        total_synced_accounts: total,
+        summary,
+    })
+}
+
+/// Run a bidirectional E2EE Account Vault Sync using the locally unlocked key in SQLCipher.
+pub async fn sync_account_vault_now(
+    hub_account_id: Option<String>,
+    device_name: String,
+) -> Result<AccountVaultSyncResultDto, String> {
+    let store = get_store()?;
+    let meta = account_sync::load_local_sync_meta(&store).ok_or_else(|| {
+        "Encrypted Account Vault Sync is not enabled on this device yet.".to_owned()
+    })?;
+    let sync_key = account_sync::load_local_sync_key(&store)?.ok_or_else(|| {
+        "Encrypted Account Vault Sync is locked on this device — please unlock with your Sync Passphrase."
+            .to_owned()
+    })?;
+    let target_hub = hub_account_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&meta.hub_account_id);
+    let hub = account_sync::resolve_hub_account(&store, Some(target_hub))?
+        .ok_or_else(|| "Sync hub account not found.".to_owned())?;
+    let client = build_account_sync_oauth_client(&store, &hub).await?;
+
+    let (rev, imported, updated, removed, pushed, total) = account_sync::run_sync_loop(
+        &client,
+        &store,
+        &hub,
+        &sync_key,
+        &meta.kdf_salt_b64,
+        meta.kdf_mem_kib,
+        meta.kdf_iters,
+        meta.kdf_lanes,
+        &device_name,
+        false,
+    )
+    .await?;
+
+    let summary = format_sync_summary(rev, imported, updated, removed, pushed, total);
+    Ok(AccountVaultSyncResultDto {
+        revision: rev,
+        imported_count: imported,
+        updated_count: updated,
+        removed_count: removed,
+        pushed_remote: pushed,
+        total_synced_accounts: total,
+        summary,
+    })
+}
+
+/// Wipe the locally cached E2EE Account Vault Sync key from this device without touching
+/// local email accounts or the remote encrypted server vault.
+pub fn lock_account_vault_sync_locally() -> Result<bool, String> {
+    let store = get_store()?;
+    account_sync::clear_local_sync_state(&store)?;
+    Ok(true)
+}
+
+/// Atomically rotate the user's Zero-Knowledge Account Vault Sync passphrase (fresh 32-byte salt +
+/// re-encrypted ciphertext uploaded via CAS). Other devices will prompt for the new passphrase.
+pub async fn rotate_account_vault_passphrase(
+    hub_account_id: String,
+    new_passphrase: String,
+    device_name: String,
+) -> Result<AccountVaultSyncResultDto, String> {
+    account_sync::validate_passphrase(&new_passphrase)?;
+    let store = get_store()?;
+    let hub = account_sync::resolve_hub_account(&store, Some(&hub_account_id))?
+        .ok_or_else(|| "Sync hub Mailcow OAuth2 account not found.".to_owned())?;
+    let client = build_account_sync_oauth_client(&store, &hub).await?;
+
+    // Pull & merge latest revision with the OLD key first if unlocked locally, so zero accounts are lost.
+    if let (Some(meta), Some(old_key)) = (
+        account_sync::load_local_sync_meta(&store),
+        account_sync::load_local_sync_key(&store)?,
+    ) {
+        let _ = account_sync::run_sync_loop(
+            &client,
+            &store,
+            &hub,
+            &old_key,
+            &meta.kdf_salt_b64,
+            meta.kdf_mem_kib,
+            meta.kdf_iters,
+            meta.kdf_lanes,
+            &device_name,
+            false,
+        )
+        .await;
+    }
+
+    use base64::Engine as _;
+    let new_salt_b64 =
+        base64::engine::general_purpose::STANDARD.encode(core_crypto::random_bytes(32));
+    let mem_kib = account_sync::DEFAULT_KDF_MEM_KIB;
+    let iters = account_sync::DEFAULT_KDF_ITERS;
+    let lanes = account_sync::DEFAULT_KDF_LANES;
+    let salt_for_kdf = new_salt_b64.clone();
+    let new_key = tokio::task::spawn_blocking(move || {
+        account_sync::derive_sync_key(&new_passphrase, &salt_for_kdf, mem_kib, iters, lanes)
+    })
+    .await
+    .map_err(|e| format!("KDF worker error: {e}"))??;
+
+    let remote_env = client.get_account_vault().await.map_err(|e| e.to_string())?;
+    let expected_rev = if remote_env.exists {
+        remote_env.revision
+    } else {
+        0
+    };
+    let next_rev = expected_rev + 1;
+    let now_unix = chrono::Utc::now().timestamp();
+    let local_meta = account_sync::load_local_sync_meta(&store);
+    let merged_accounts = account_sync::export_local_syncable_accounts(
+        &store,
+        &hub.id,
+        &hub.email,
+        local_meta.as_ref(),
+    )?;
+    let clean_device = if device_name.trim().is_empty() {
+        "MailMaster Device".to_owned()
+    } else {
+        device_name.trim().chars().take(120).collect()
+    };
+    let payload = account_sync::SyncedAccountVaultPayload {
+        schema_version: account_sync::VAULT_SCHEMA_VERSION,
+        revision: next_rev,
+        updated_at: now_unix,
+        updated_by_device: clean_device,
+        accounts: merged_accounts.clone(),
+        deleted_emails: Vec::new(),
+    };
+    let put_req = account_sync::encrypt_vault_payload(
+        &new_key,
+        &hub.email,
+        &new_salt_b64,
+        mem_kib,
+        iters,
+        lanes,
+        expected_rev,
+        &payload,
+    )?;
+
+    let saved = match client
+        .put_account_vault(&put_req)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        core_mailcow::AccountVaultPutOutcome::Saved(env) => env,
+        core_mailcow::AccountVaultPutOutcome::Conflict { .. } => {
+            return Err("Vault changed concurrently during passphrase rotation; please retry.".to_owned());
+        }
+    };
+
+    account_sync::save_local_sync_key(&store, &new_key)?;
+    let mut ts_map = HashMap::with_capacity(merged_accounts.len());
+    for a in &merged_accounts {
+        ts_map.insert(a.email.trim().to_ascii_lowercase(), a.updated_at);
+    }
+    account_sync::save_local_sync_meta(
+        &store,
+        &account_sync::LocalSyncMeta {
+            hub_account_id: hub.id,
+            hub_email: hub.email,
+            kdf_alg: account_sync::KDF_ALG_ARGON2ID.to_owned(),
+            kdf_salt_b64: new_salt_b64,
+            kdf_mem_kib: mem_kib,
+            kdf_iters: iters,
+            kdf_lanes: lanes,
+            last_revision: saved.revision,
+            last_synced_at: chrono::Utc::now().timestamp(),
+            synced_account_count: merged_accounts.len() as u32,
+            synced_emails_updated_at: ts_map,
+            pending_tombstones: Vec::new(),
+        },
+    )?;
+
+    let total = merged_accounts.len() as u32;
+    Ok(AccountVaultSyncResultDto {
+        revision: saved.revision,
+        imported_count: 0,
+        updated_count: 0,
+        removed_count: 0,
+        pushed_remote: true,
+        total_synced_accounts: total,
+        summary: format!(
+            "Rotated Sync Passphrase and re-encrypted {total} account{} (rev {})",
+            if total == 1 { "" } else { "s" },
+            saved.revision
+        ),
+    })
+}
+
+/// Permanently delete the user's encrypted sync vault blob from the server and clear local sync state.
+/// Does NOT remove any email accounts already saved locally on devices.
+pub async fn delete_remote_account_vault(hub_account_id: String) -> Result<bool, String> {
+    let store = get_store()?;
+    let hub = account_sync::resolve_hub_account(&store, Some(&hub_account_id))?
+        .ok_or_else(|| "Sync hub Mailcow OAuth2 account not found.".to_owned())?;
+    let client = build_account_sync_oauth_client(&store, &hub).await?;
+    let deleted = client
+        .delete_account_vault()
+        .await
+        .map_err(|e| e.to_string())?;
+    account_sync::clear_local_sync_state(&store)?;
+    Ok(deleted)
 }
 
 #[cfg(test)]

@@ -49,6 +49,16 @@ abstract class MailMasterBridgeApiImplPlatform
   AccountThreatHitDto dco_decode_account_threat_hit_dto(dynamic raw);
 
   @protected
+  AccountVaultSyncResultDto dco_decode_account_vault_sync_result_dto(
+    dynamic raw,
+  );
+
+  @protected
+  AccountVaultSyncStatusDto dco_decode_account_vault_sync_status_dto(
+    dynamic raw,
+  );
+
+  @protected
   AddressBookDto dco_decode_address_book_dto(dynamic raw);
 
   @protected
@@ -79,6 +89,9 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   double dco_decode_box_autoadd_f_64(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
   MailRuleDto dco_decode_box_autoadd_mail_rule_dto(dynamic raw);
@@ -232,6 +245,9 @@ abstract class MailMasterBridgeApiImplPlatform
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
 
   @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
   MessageCalendarInviteDto?
   dco_decode_opt_box_autoadd_message_calendar_invite_dto(dynamic raw);
 
@@ -315,6 +331,16 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  AccountVaultSyncResultDto sse_decode_account_vault_sync_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  AccountVaultSyncStatusDto sse_decode_account_vault_sync_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   AddressBookDto sse_decode_address_book_dto(SseDeserializer deserializer);
 
   @protected
@@ -351,6 +377,9 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   double sse_decode_box_autoadd_f_64(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
   MailRuleDto sse_decode_box_autoadd_mail_rule_dto(
@@ -536,6 +565,9 @@ abstract class MailMasterBridgeApiImplPlatform
   double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
 
   @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
   MessageCalendarInviteDto?
   sse_decode_opt_box_autoadd_message_calendar_invite_dto(
     SseDeserializer deserializer,
@@ -642,6 +674,18 @@ abstract class MailMasterBridgeApiImplPlatform
   );
 
   @protected
+  void sse_encode_account_vault_sync_result_dto(
+    AccountVaultSyncResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_account_vault_sync_status_dto(
+    AccountVaultSyncStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_address_book_dto(
     AddressBookDto self,
     SseSerializer serializer,
@@ -691,6 +735,12 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_i_64(
+    PlatformInt64 self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_mail_rule_dto(
@@ -931,6 +981,12 @@ abstract class MailMasterBridgeApiImplPlatform
 
   @protected
   void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(
+    PlatformInt64? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_message_calendar_invite_dto(

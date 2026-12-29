@@ -594,6 +594,12 @@ impl EncryptedStore {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<(), StorageError> {
+        let db = self.db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        db.execute("DELETE FROM app_settings WHERE key = ?1", &[key.into()])?;
+        Ok(())
+    }
+
     /// Store an XChaCha20-Poly1305 sealed secret inside encrypted `app_settings`
     /// (e.g., opt-in AbuseIPDB API key). Empty string deletes the secret cleanly.
     pub fn set_sealed_setting(&self, key: &str, secret: &str) -> Result<(), StorageError> {
@@ -1035,6 +1041,19 @@ impl EncryptedStore {
                 has_mailcow_api_key: r.get_bool(27)?,
                 has_oauth_tokens: r.get_bool(28)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Map of `account_id -> updated_at` timestamps for cross-device account vault conflict merging.
+    pub fn list_account_updated_timestamps(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, StorageError> {
+        let db = self.read_db.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let rows = db.query("SELECT id, updated_at FROM accounts", &[])?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            out.insert(r.get_text(0)?, r.get_i64(1)?);
         }
         Ok(out)
     }

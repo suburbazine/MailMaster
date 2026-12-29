@@ -121,6 +121,59 @@ pub struct MailboxPolicyEntry {
     pub is_domain_inherited: bool,
 }
 
+/// Zero-knowledge opaque encrypted account-sync vault stored per mailbox on Mailcow.
+/// The server never receives plaintext passwords, OAuth refresh tokens, or the sync passphrase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteAccountVaultEnvelope {
+    pub exists: bool,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub kdf_alg: String,
+    #[serde(default)]
+    pub kdf_salt_b64: String,
+    #[serde(default)]
+    pub kdf_mem_kib: u32,
+    #[serde(default)]
+    pub kdf_iters: u32,
+    #[serde(default)]
+    pub kdf_lanes: u32,
+    #[serde(default)]
+    pub ciphertext_b64: String,
+    #[serde(default)]
+    pub ciphertext_sha256: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub updated_by_device: String,
+}
+
+/// Compare-and-swap (CAS) upload payload for `POST /mailmaster-user-api/v1/edit/account-vault`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountVaultPutRequest {
+    pub expected_revision: i64,
+    pub kdf_alg: String,
+    pub kdf_salt_b64: String,
+    pub kdf_mem_kib: u32,
+    pub kdf_iters: u32,
+    pub kdf_lanes: u32,
+    pub ciphertext_b64: String,
+    pub ciphertext_sha256: String,
+    pub updated_by_device: String,
+}
+
+/// Outcome of an optimistic CAS update to the user's encrypted sync vault.
+#[derive(Debug, Clone)]
+pub enum AccountVaultPutOutcome {
+    Saved(RemoteAccountVaultEnvelope),
+    Conflict {
+        current_revision: i64,
+        latest: RemoteAccountVaultEnvelope,
+    },
+}
+
 /// Derive all standard Mailcow endpoints from a single server hostname and user email.
 pub fn discover_mailcow_endpoints(hostname: &str, email: &str) -> MailcowDiscoveredConfig {
     let clean_host = hostname
@@ -686,6 +739,104 @@ impl MailcowApiClient {
         let payload = serde_json::json!([prefid]);
         let res = self.post_json("delete/mailbox-policy", &payload).await?;
         Ok(res.to_string())
+    }
+
+    /// Fetch the authenticated mailbox owner's opaque zero-knowledge E2EE account sync blob.
+    pub async fn get_account_vault(&self) -> Result<RemoteAccountVaultEnvelope, MailcowError> {
+        if !self.is_oauth_user_scoped() {
+            return Err(MailcowError::InvalidUrl(
+                "Encrypted Account Vault Sync requires OAuth2 per-mailbox authentication".into(),
+            ));
+        }
+        let val = self.get_json("get/account-vault/self").await?;
+        serde_json::from_value(val).map_err(|e| MailcowError::ApiError {
+            status: 200,
+            body: format!("Invalid account-vault envelope JSON: {e}"),
+        })
+    }
+
+    /// Atomically upload an updated opaque E2EE account sync blob using `expected_revision` CAS.
+    /// Returns `Ok(AccountVaultPutOutcome::Conflict { .. })` on HTTP 409 so the client can merge & retry.
+    pub async fn put_account_vault(
+        &self,
+        req: &AccountVaultPutRequest,
+    ) -> Result<AccountVaultPutOutcome, MailcowError> {
+        if !self.is_oauth_user_scoped() {
+            return Err(MailcowError::InvalidUrl(
+                "Encrypted Account Vault Sync requires OAuth2 per-mailbox authentication".into(),
+            ));
+        }
+        let url = self.endpoint_url("edit/account-vault");
+        let resp = self
+            .apply_auth(self.http.post(&url).header("Accept", "application/json"))
+            .json(req)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        if status == 409 {
+            let val: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| MailcowError::ApiError {
+                    status,
+                    body: format!("Invalid 409 conflict JSON: {e}"),
+                })?;
+            let current_revision = val
+                .get("current_revision")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let latest: RemoteAccountVaultEnvelope = val
+                .get("vault")
+                .cloned()
+                .ok_or_else(|| MailcowError::ApiError {
+                    status,
+                    body: "409 conflict response missing latest vault".into(),
+                })
+                .and_then(|v| {
+                    serde_json::from_value(v).map_err(|e| MailcowError::ApiError {
+                        status,
+                        body: format!("Invalid conflict vault JSON: {e}"),
+                    })
+                })?;
+            return Ok(AccountVaultPutOutcome::Conflict {
+                current_revision,
+                latest,
+            });
+        }
+        if status >= 400 {
+            return Err(MailcowError::ApiError { status, body: text });
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| MailcowError::ApiError {
+                status,
+                body: format!("Invalid JSON from account-vault update: {e}"),
+            })?;
+        let saved: RemoteAccountVaultEnvelope = val
+            .get("vault")
+            .cloned()
+            .ok_or_else(|| MailcowError::ApiError {
+                status,
+                body: "Account-vault save response missing vault payload".into(),
+            })
+            .and_then(|v| {
+                serde_json::from_value(v).map_err(|e| MailcowError::ApiError {
+                    status,
+                    body: format!("Invalid saved vault JSON: {e}"),
+                })
+            })?;
+        Ok(AccountVaultPutOutcome::Saved(saved))
+    }
+
+    /// Permanently delete the authenticated mailbox owner's encrypted sync blob from the server.
+    pub async fn delete_account_vault(&self) -> Result<bool, MailcowError> {
+        if !self.is_oauth_user_scoped() {
+            return Err(MailcowError::InvalidUrl(
+                "Encrypted Account Vault Sync requires OAuth2 per-mailbox authentication".into(),
+            ));
+        }
+        let val = self
+            .post_json("delete/account-vault", &serde_json::json!({}))
+            .await?;
+        Ok(val.get("deleted").and_then(|v| v.as_bool()).unwrap_or(true))
     }
 }
 
